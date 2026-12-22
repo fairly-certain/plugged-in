@@ -41,6 +41,12 @@ pub const VIEWPORT_FLAG_PREDICTED_CURSOR: u32 = 1 << 3;
 pub const VIEWPORT_FLAG_TRANSFORM_CHANGED: u32 = 1 << 4;
 /// Snapshot bitflag: user is actively pinching (show transient zoom badge).
 pub const VIEWPORT_FLAG_PINCH_ACTIVE: u32 = 1 << 5;
+/// Snapshot bitflag: one-shot flag set when a remote mouse button press was emitted.
+/// Cleared when taken (like [`VIEWPORT_FLAG_HAPTIC`]); never set on local pinch, pan, or hover.
+pub const VIEWPORT_FLAG_REMOTE_POINTER_CLICK: u32 = 1 << 6;
+/// Snapshot bitflag: continuous animation or edge auto-pan requires display-rate ticks.
+/// [`VIEWPORT_FLAG_NEEDS_TICK`] remains set for both continuous ticks and stationary deadlines.
+pub const VIEWPORT_FLAG_CONTINUOUS_TICK: u32 = 1 << 7;
 
 const EPS: f32 = 1e-4;
 const SNAP_ANIM_DURATION_US: u64 = 140_000;
@@ -319,6 +325,7 @@ pub struct ViewportTouchEngine {
     held_buttons_mask: u16,
     scroll_open: bool,
     pending_haptic: bool,
+    pending_remote_pointer_click: bool,
     next_seq: u64,
 }
 
@@ -375,6 +382,7 @@ impl ViewportTouchEngine {
             held_buttons_mask: 0,
             scroll_open: false,
             pending_haptic: false,
+            pending_remote_pointer_click: false,
             next_seq: 0,
         }
     }
@@ -418,6 +426,7 @@ impl ViewportTouchEngine {
             return 0;
         }
         let n = self.cancel_all(ts_us, out);
+        self.invalidate_direct_tap();
         self.config.mode = mode;
         n
     }
@@ -541,13 +550,15 @@ impl ViewportTouchEngine {
         }
 
         self.clamp_origin();
+        self.invalidate_direct_tap();
         self.transform_dirty = true;
     }
 
     /// Update decoded remote video dimensions in pixels.
     ///
     /// - First video size sets fit geometry cleanly.
-    /// - Same aspect ratio (within 1%, e.g. ABR downscale/upscale) preserves zoom and pan.
+    /// - Same aspect ratio (within 1%, e.g. ABR downscale/upscale) preserves zoom and pan,
+    ///   re-clamping any active zoom animation to the new `max_zoom`.
     /// - Aspect change over 1% resets cleanly to fit.
     pub fn set_video_size(&mut self, video_w: u32, video_h: u32) {
         if video_w == 0 || video_h == 0 {
@@ -576,9 +587,11 @@ impl ViewportTouchEngine {
             self.origin_y = 0.0;
         } else {
             self.zoom = self.zoom.clamp(MIN_ZOOM, self.max_zoom);
+            self.reclamp_animation_bounds();
         }
 
         self.clamp_origin();
+        self.invalidate_direct_tap();
         self.transform_dirty = true;
     }
 
@@ -643,9 +656,21 @@ impl ViewportTouchEngine {
             }
             self.animate_or_set_zoom(MIN_ZOOM, self.safe_center(), (0.5, 0.5), ts_us);
         } else {
-            let target = self
-                .last_nonzero_zoom
-                .clamp(self.config.default_toggle_zoom, self.max_zoom);
+            let min_restore = self
+                .config
+                .snap_to_fit_threshold
+                .max(MIN_ZOOM)
+                .min(self.max_zoom);
+            let fallback = self
+                .config
+                .default_toggle_zoom
+                .clamp(min_restore, self.max_zoom);
+            let target =
+                if self.last_nonzero_zoom.is_finite() && self.last_nonzero_zoom >= min_restore {
+                    self.last_nonzero_zoom.clamp(min_restore, self.max_zoom)
+                } else {
+                    fallback
+                };
             let anchor_norm = (self.cursor_x.clamp(0.0, 1.0), self.cursor_y.clamp(0.0, 1.0));
             let safe_center = self.safe_center();
             self.animate_or_set_zoom(target, safe_center, anchor_norm, ts_us);
@@ -686,51 +711,28 @@ impl ViewportTouchEngine {
         self.origin_x += dx_pt;
         self.origin_y += dy_pt;
         self.clamp_origin();
+        self.invalidate_direct_tap();
         self.transform_dirty = true;
     }
 
     /// Take the latest render-ready [`ViewportSnapshot`], clearing one-shot edge flags
-    /// (`HAPTIC`, `TRANSFORM_CHANGED`).
+    /// (`HAPTIC`, `TRANSFORM_CHANGED`, `REMOTE_POINTER_CLICK`).
     pub fn take_snapshot(&mut self) -> ViewportSnapshot {
-        let mut flags = 0u32;
-        if self.zoom > MIN_ZOOM + 0.001 {
-            flags |= VIEWPORT_FLAG_ZOOMED;
-        }
-        if self.needs_tick() {
-            flags |= VIEWPORT_FLAG_NEEDS_TICK;
-        }
-        if self.pending_haptic {
-            flags |= VIEWPORT_FLAG_HAPTIC;
-            self.pending_haptic = false;
-        }
-        if self.is_predicting_cursor() {
-            flags |= VIEWPORT_FLAG_PREDICTED_CURSOR;
-        }
-        if self.transform_dirty {
-            flags |= VIEWPORT_FLAG_TRANSFORM_CHANGED;
-            self.transform_dirty = false;
-        }
-        if self.state == InteractionState::Pinch {
-            flags |= VIEWPORT_FLAG_PINCH_ACTIVE;
-        }
-        ViewportSnapshot {
-            origin_x: self.origin_x,
-            origin_y: self.origin_y,
-            content_w: self.content_w(),
-            content_h: self.content_h(),
-            fit_w: self.fit_w,
-            fit_h: self.fit_h,
-            zoom: self.zoom,
-            max_zoom: self.max_zoom,
-            cursor_norm_x: self.cursor_x,
-            cursor_norm_y: self.cursor_y,
-            flags,
-        }
+        let flags = self.snapshot_flags();
+        self.pending_haptic = false;
+        self.transform_dirty = false;
+        self.pending_remote_pointer_click = false;
+        self.build_snapshot(flags)
     }
 
     /// Read-only peek of the current [`ViewportSnapshot`] without clearing one-shot flags.
     #[must_use]
     pub fn peek_snapshot(&self) -> ViewportSnapshot {
+        self.build_snapshot(self.snapshot_flags())
+    }
+
+    #[inline]
+    fn snapshot_flags(&self) -> u32 {
         let mut flags = 0u32;
         if self.zoom > MIN_ZOOM + 0.001 {
             flags |= VIEWPORT_FLAG_ZOOMED;
@@ -750,6 +752,17 @@ impl ViewportTouchEngine {
         if self.state == InteractionState::Pinch {
             flags |= VIEWPORT_FLAG_PINCH_ACTIVE;
         }
+        if self.pending_remote_pointer_click {
+            flags |= VIEWPORT_FLAG_REMOTE_POINTER_CLICK;
+        }
+        if self.needs_continuous_tick() {
+            flags |= VIEWPORT_FLAG_CONTINUOUS_TICK;
+        }
+        flags
+    }
+
+    #[inline]
+    fn build_snapshot(&self, flags: u32) -> ViewportSnapshot {
         ViewportSnapshot {
             origin_x: self.origin_x,
             origin_y: self.origin_y,
@@ -786,8 +799,10 @@ impl ViewportTouchEngine {
             return sink.len;
         }
 
-        // Flush an expired Trackpad tap-release timer before handling a new frame.
-        self.flush_expired_tap_release(ts_us, &mut sink);
+        // Advance expired deadlines (Trackpad delayed tap-release and Direct hold-arm timer)
+        // BEFORE processing finger movement so a contact held >= hold_arm_us that moves slightly
+        // before the next display tick arms Drag rather than falling into pan/hover.
+        self.advance_deadlines(ts_us, &mut sink);
 
         // Advance any in-flight snap/toggle animation without aborting it on taps or staggered
         // pinch lifts; only viewport-taking gestures (Pan, Pinch, cursor-follow) cancel it.
@@ -921,28 +936,12 @@ impl ViewportTouchEngine {
             self.cursor_predict_until_us = 0;
         }
 
-        // 1. Trackpad delayed tap-release expiry.
-        self.flush_expired_tap_release(ts_us, &mut sink);
+        // 1. Trackpad delayed tap-release expiry and Direct hold-to-arm timer.
+        self.advance_deadlines(ts_us, &mut sink);
 
         // 2. Smooth snap / toggle zoom animation.
         if self.animation.is_some() {
             self.step_animation(ts_us);
-        }
-
-        // 3. Direct mode 400 ms hold-to-arm drag (no host events yet; haptic only).
-        if self.config.mode == TouchMode::Direct
-            && self.state == InteractionState::OnePending
-            && self.active_contact_count() == 1
-            && let Some(c) = self.first_contact()
-        {
-            let elapsed = ts_us.saturating_sub(self.gesture_start_ts_us);
-            if c.started_in_video
-                && elapsed >= self.config.hold_arm_us
-                && c.max_travel_pt < self.config.tap_slop_pt
-            {
-                self.state = InteractionState::HoldArmed;
-                self.pending_haptic = true;
-            }
         }
 
         // 4. Edge auto-pan while actively dragging an object near the safe-rect boundary.
@@ -969,6 +968,7 @@ impl ViewportTouchEngine {
                     let moved_x = self.origin_x - old_ox;
                     let moved_y = self.origin_y - old_oy;
                     if moved_x.abs() > EPS || moved_y.abs() > EPS {
+                        self.invalidate_direct_tap();
                         self.transform_dirty = true;
                         match self.config.mode {
                             TouchMode::Direct => {
@@ -1052,14 +1052,8 @@ impl ViewportTouchEngine {
                 }
             }
             _ => {
-                // 3+ fingers: end scroll if open, release any held buttons, consume until all lift.
-                self.pending_tap_release_deadline_us = None;
-                self.tap_drag_holding = false;
-                if self.scroll_open {
-                    self.push_scroll(ts_us, ScrollPhase::Ended, 0, 0, sink);
-                    self.scroll_open = false;
-                }
-                self.release_all_buttons(ts_us, sink);
+                // 3+ fingers: finish any active pinch/scroll/drag cleanly and consume until all lift.
+                self.finish_active_interaction(ts_us, ScrollPhase::Ended, sink);
                 self.state = InteractionState::Consumed;
             }
         }
@@ -1417,20 +1411,55 @@ impl ViewportTouchEngine {
     }
 
     fn cancel_all_into(&mut self, ts_us: u64, sink: &mut EventSink<'_>) {
+        self.finish_active_interaction(ts_us, ScrollPhase::Cancelled, sink);
+        self.pending_remote_pointer_click = false;
+        self.contacts = [None; MAX_TOUCH_FINGERS];
+        self.reset_gesture_tracking();
+    }
+
+    /// Centralised termination path for active gestures (pinch snap-to-fit, open scroll closure,
+    /// drag button release, delayed tap-release teardown, and pending haptic cleanup).
+    fn finish_active_interaction(
+        &mut self,
+        ts_us: u64,
+        scroll_end_phase: ScrollPhase,
+        sink: &mut EventSink<'_>,
+    ) {
         self.pending_tap_release_deadline_us = None;
         self.tap_drag_holding = false;
         self.primary_drag_id = None;
         self.pending_haptic = false;
         if self.scroll_open {
-            self.push_scroll(ts_us, ScrollPhase::Cancelled, 0, 0, sink);
+            self.push_scroll(ts_us, scroll_end_phase, 0, 0, sink);
             self.scroll_open = false;
         }
         if self.state == InteractionState::Pinch {
             self.finish_pinch(ts_us);
         }
         self.release_all_buttons(ts_us, sink);
-        self.contacts = [None; MAX_TOUCH_FINGERS];
-        self.reset_gesture_tracking();
+    }
+
+    fn advance_deadlines(&mut self, ts_us: u64, sink: &mut EventSink<'_>) {
+        self.flush_expired_tap_release(ts_us, sink);
+        if self.config.mode == TouchMode::Direct
+            && self.state == InteractionState::OnePending
+            && self.active_contact_count() == 1
+            && let Some(c) = self.first_contact()
+        {
+            let elapsed = ts_us.saturating_sub(self.gesture_start_ts_us);
+            if c.started_in_video
+                && elapsed >= self.config.hold_arm_us
+                && c.max_travel_pt < self.config.tap_slop_pt
+            {
+                self.state = InteractionState::HoldArmed;
+                self.pending_haptic = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_direct_tap(&mut self) {
+        self.has_last_direct_tap = false;
     }
 
     fn flush_expired_tap_release(&mut self, ts_us: u64, sink: &mut EventSink<'_>) {
@@ -1469,6 +1498,7 @@ impl ViewportTouchEngine {
         self.origin_y += dy_pt;
         self.clamp_origin();
         if (self.origin_x - old_ox).abs() > EPS || (self.origin_y - old_oy).abs() > EPS {
+            self.invalidate_direct_tap();
             self.transform_dirty = true;
         }
     }
@@ -1482,10 +1512,12 @@ impl ViewportTouchEngine {
         self.origin_x = centroid.0 - self.pinch_anchor_norm.0 * cw;
         self.origin_y = centroid.1 - self.pinch_anchor_norm.1 * ch;
         self.clamp_origin();
+        self.invalidate_direct_tap();
         self.transform_dirty = true;
     }
 
     fn finish_pinch(&mut self, ts_us: u64) {
+        self.invalidate_direct_tap();
         if self.zoom < self.config.snap_to_fit_threshold {
             self.animate_or_set_zoom(MIN_ZOOM, self.safe_center(), (0.5, 0.5), ts_us);
         } else {
@@ -1649,6 +1681,7 @@ impl ViewportTouchEngine {
             self.insets.bottom,
         );
 
+        self.invalidate_direct_tap();
         if self.config.reduce_motion
             || ts_us == 0
             || ((self.zoom - clamped_z).abs() < EPS
@@ -1675,20 +1708,77 @@ impl ViewportTouchEngine {
         }
     }
 
+    fn reclamp_animation_bounds(&mut self) {
+        let Some(mut anim) = self.animation else {
+            return;
+        };
+        let old_to_zoom = anim.to_zoom;
+        let clamped_to_zoom = old_to_zoom.clamp(MIN_ZOOM, self.max_zoom);
+        anim.from_zoom = anim.from_zoom.clamp(MIN_ZOOM, self.max_zoom);
+        let to_cw = self.fit_w * clamped_to_zoom;
+        let to_ch = self.fit_h * clamped_to_zoom;
+        if clamped_to_zoom < old_to_zoom - EPS {
+            let old_cw = self.fit_w * old_to_zoom;
+            let old_ch = self.fit_h * old_to_zoom;
+            let safe_c = self.safe_center();
+            let (anchor_nx, anchor_ny) = if old_cw > EPS && old_ch > EPS {
+                (
+                    (safe_c.0 - anim.to_ox) / old_cw,
+                    (safe_c.1 - anim.to_oy) / old_ch,
+                )
+            } else {
+                (0.5, 0.5)
+            };
+            anim.to_zoom = clamped_to_zoom;
+            anim.to_ox = safe_c.0 - anchor_nx * to_cw;
+            anim.to_oy = safe_c.1 - anchor_ny * to_ch;
+        }
+        anim.to_ox = clamp_axis(
+            anim.to_ox,
+            to_cw,
+            self.view_w,
+            self.insets.left,
+            self.insets.right,
+        );
+        anim.to_oy = clamp_axis(
+            anim.to_oy,
+            to_ch,
+            self.view_h,
+            self.insets.top,
+            self.insets.bottom,
+        );
+        anim.from_ox = clamp_axis(
+            anim.from_ox,
+            self.fit_w * anim.from_zoom,
+            self.view_w,
+            self.insets.left,
+            self.insets.right,
+        );
+        anim.from_oy = clamp_axis(
+            anim.from_oy,
+            self.fit_h * anim.from_zoom,
+            self.view_h,
+            self.insets.top,
+            self.insets.bottom,
+        );
+        self.animation = Some(anim);
+    }
+
     fn step_animation(&mut self, ts_us: u64) {
         let Some(anim) = self.animation else {
             return;
         };
         let elapsed = ts_us.saturating_sub(anim.start_ts_us);
         if elapsed >= anim.duration_us || anim.duration_us == 0 {
-            self.zoom = anim.to_zoom;
+            self.zoom = anim.to_zoom.clamp(MIN_ZOOM, self.max_zoom);
             self.origin_x = anim.to_ox;
             self.origin_y = anim.to_oy;
             self.animation = None;
         } else {
             let t = (elapsed as f32) / (anim.duration_us as f32);
             let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-            self.zoom = anim.from_zoom + (anim.to_zoom - anim.from_zoom) * eased;
+            self.zoom = (anim.from_zoom + (anim.to_zoom - anim.from_zoom) * eased)
+                .clamp(MIN_ZOOM, self.max_zoom);
             self.origin_x = anim.from_ox + (anim.to_ox - anim.from_ox) * eased;
             self.origin_y = anim.from_oy + (anim.to_oy - anim.from_oy) * eased;
         }
@@ -1780,14 +1870,18 @@ impl ViewportTouchEngine {
     }
 
     #[inline]
+    fn needs_continuous_tick(&self) -> bool {
+        self.animation.is_some() || (self.state == InteractionState::Drag && self.can_pan())
+    }
+
+    #[inline]
     fn needs_tick(&self) -> bool {
-        self.animation.is_some()
+        self.needs_continuous_tick()
             || self.pending_tap_release_deadline_us.is_some()
             || (self.cursor_predict_until_us > self.last_event_ts_us)
             || (self.config.mode == TouchMode::Direct
                 && self.state == InteractionState::OnePending
                 && self.active_contact_count() == 1)
-            || (self.state == InteractionState::Drag && self.can_pan())
     }
 
     #[inline]
@@ -1890,6 +1984,9 @@ impl ViewportTouchEngine {
         val_b: i32,
         ts_us: u64,
     ) {
+        if kind == InputKind::MouseButton && val_a != 0 {
+            self.pending_remote_pointer_click = true;
+        }
         let seq = self.alloc_seq();
         sink.push(InputEvent::new(seq, ts_us, kind, code, val_a, val_b));
     }
@@ -3110,7 +3207,25 @@ mod tests {
             } else if op < 7 {
                 active = [None; MAX_TOUCH_FINGERS];
                 vp.cancel_all(ts_us, &mut out)
-            } else if op < 22 {
+            } else if op < 10 {
+                // Random video-size / resolution / aspect changes (including ABR drops mid-animation).
+                match next_u32() % 5 {
+                    0 => vp.set_video_size(3840, 2160),
+                    1 => vp.set_video_size(1920, 1080),
+                    2 => vp.set_video_size(1280, 720),
+                    3 => vp.set_video_size(640, 360),
+                    _ => vp.set_video_size(1920, 1200),
+                }
+                0
+            } else if op < 13 {
+                // Random layout / orientation / inset change.
+                if (next_u32() & 1) == 0 {
+                    vp.set_layout(844.0, 390.0, ViewportInsets::new(24.0, 80.0, 32.0, 32.0));
+                } else {
+                    vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+                }
+                0
+            } else if op < 26 {
                 vp.tick(ts_us, &mut out)
             } else {
                 let mut frame =
@@ -3166,6 +3281,17 @@ mod tests {
                     );
                 }
             }
+            let snap = vp.peek_snapshot();
+            assert!(
+                snap.zoom.is_finite() && snap.zoom >= MIN_ZOOM && snap.zoom <= snap.max_zoom + 1e-4,
+                "step {step}: zoom {} out of [1.0, {}]",
+                snap.zoom,
+                snap.max_zoom
+            );
+            assert!(
+                snap.origin_x.is_finite() && snap.origin_y.is_finite(),
+                "step {step}: non-finite origin"
+            );
             if vp.state == InteractionState::Idle && vp.pending_tap_release_deadline_us.is_none() {
                 assert_eq!(vp.held_buttons_mask(), 0, "step {step}");
                 assert_eq!(open_scroll_depth, 0, "step {step}");
@@ -3184,5 +3310,365 @@ mod tests {
         }
         assert_eq!(vp.held_buttons_mask(), 0);
         assert_eq!(open_scroll_depth, 0);
+    }
+
+    #[test]
+    fn resolution_reduction_during_animation_clamps_target_zoom_and_origin() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: false,
+            ..ViewportConfig::default()
+        });
+        vp.set_video_size(3840, 2160);
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mut out = empty_viewport_event_buf();
+
+        // Start an animated zoom toward 8.0x (valid at 4K where max_zoom ~ 9.85x).
+        vp.zoom_by(8.0, 1_000_000);
+        assert!(vp.animation.is_some());
+        vp.tick(1_020_000, &mut out);
+
+        // ABR drops to 1280x720 (same 16:9 aspect) where max_zoom clamps down to MIN_MAX_ZOOM (4.0x).
+        vp.set_video_size(1280, 720);
+        let new_max = vp.max_zoom();
+        assert!((new_max - MIN_MAX_ZOOM).abs() < 1e-4);
+
+        // Advance past animation end -> zoom MUST settle <= new max_zoom and never restore 8.0x.
+        vp.tick(1_200_000, &mut out);
+        let snap = vp.take_snapshot();
+        assert!(
+            snap.zoom <= new_max + 1e-4,
+            "animated zoom {} exceeded reduced max_zoom {}",
+            snap.zoom,
+            new_max
+        );
+        assert!(snap.origin_x.is_finite() && snap.origin_y.is_finite());
+    }
+
+    #[test]
+    fn third_finger_during_small_pinch_finishes_pinch_and_snaps_to_fit() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        let mut out = empty_viewport_event_buf();
+        let s0 = vp.take_snapshot();
+        let cx = s0.origin_x + s0.content_w * 0.5;
+        let cy = s0.origin_y + s0.content_h * 0.5;
+
+        // Pinch from 300 pt span -> 315 pt (1.05x, delta 15 >= 12 pt, below 1.08x snap threshold).
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 150.0, cy, TouchPhase::Down),
+                TouchFramePoint::new(2, cx + 150.0, cy, TouchPhase::Down),
+            ],
+            100_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 157.5, cy, TouchPhase::Move),
+                TouchFramePoint::new(2, cx + 157.5, cy, TouchPhase::Move),
+            ],
+            120_000,
+            &mut out,
+        );
+        assert!(vp.zoom() > 1.03 && vp.zoom() < 1.08);
+
+        // Third finger lands -> must call finish_pinch before Consumed, snapping 1.05x -> 1.0x!
+        let n = vp.process_frame(
+            &[
+                TouchFramePoint::new(1, cx - 157.5, cy, TouchPhase::Move),
+                TouchFramePoint::new(2, cx + 157.5, cy, TouchPhase::Move),
+                TouchFramePoint::new(3, cx, cy + 40.0, TouchPhase::Down),
+            ],
+            140_000,
+            &mut out,
+        );
+        assert_eq!(n, 0);
+        assert!(
+            (vp.zoom() - MIN_ZOOM).abs() < 1e-5,
+            "expected snap-to-fit after 3rd finger, got zoom={}",
+            vp.zoom()
+        );
+        assert_eq!(vp.held_buttons_mask(), 0);
+        assert!(!vp.is_scroll_open());
+    }
+
+    #[test]
+    fn rapid_tap_after_pan_pinch_toggle_layout_or_video_size_does_not_reuse_old_anchor() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        vp.zoom_by(2.0, 100_000);
+        let mut out = empty_viewport_event_buf();
+        let s = vp.take_snapshot();
+        let tx = s.origin_x + 120.0;
+        let ty = s.origin_y + 120.0;
+
+        let tap_at = |vp: &mut ViewportTouchEngine, x: f32, y: f32, ts: u64| -> (i32, i32) {
+            let mut local_out = empty_viewport_event_buf();
+            vp.process_frame(
+                &[TouchFramePoint::new(1, x, y, TouchPhase::Down)],
+                ts,
+                &mut local_out,
+            );
+            let n = vp.process_frame(
+                &[TouchFramePoint::new(1, x, y, TouchPhase::Up)],
+                ts + 20_000,
+                &mut local_out,
+            );
+            assert_eq!(n, 4);
+            (local_out[0].val_a, local_out[0].val_b)
+        };
+
+        // 1. After pan: second tap within 300 ms and 24 pt must NOT snap to pre-pan norm.
+        let before_pan = tap_at(&mut vp, tx, ty, 200_000);
+        vp.pan_by(-100.0, 0.0);
+        let after_pan = tap_at(&mut vp, tx + 4.0, ty, 260_000);
+        assert_ne!(
+            after_pan, before_pan,
+            "pan must invalidate double-tap anchor"
+        );
+
+        // 2. After zoom toggle: must NOT snap to pre-toggle norm.
+        let before_toggle = tap_at(&mut vp, tx, ty, 400_000);
+        vp.toggle_zoom(440_000);
+        let s_fit = vp.take_snapshot();
+        let tx_fit = (s_fit.origin_x + 120.0)
+            .clamp(s_fit.origin_x + 5.0, s_fit.origin_x + s_fit.content_w - 5.0);
+        let ty_fit = (s_fit.origin_y + 120.0)
+            .clamp(s_fit.origin_y + 5.0, s_fit.origin_y + s_fit.content_h - 5.0);
+        let after_toggle = tap_at(&mut vp, tx_fit, ty_fit, 460_000);
+        assert_ne!(
+            after_toggle, before_toggle,
+            "toggle_zoom must invalidate double-tap anchor"
+        );
+
+        // 3. After pinch: must NOT snap to pre-pinch norm.
+        let before_pinch = tap_at(&mut vp, tx_fit, ty_fit, 600_000);
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, tx_fit - 30.0, ty_fit, TouchPhase::Down),
+                TouchFramePoint::new(2, tx_fit + 30.0, ty_fit, TouchPhase::Down),
+            ],
+            640_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, tx_fit - 90.0, ty_fit, TouchPhase::Move),
+                TouchFramePoint::new(2, tx_fit + 90.0, ty_fit, TouchPhase::Move),
+            ],
+            660_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(1, tx_fit - 90.0, ty_fit, TouchPhase::Up),
+                TouchFramePoint::new(2, tx_fit + 90.0, ty_fit, TouchPhase::Up),
+            ],
+            680_000,
+            &mut out,
+        );
+        let after_pinch = tap_at(&mut vp, tx_fit + 2.0, ty_fit, 700_000);
+        assert_ne!(
+            after_pinch, before_pinch,
+            "pinch must invalidate double-tap anchor"
+        );
+
+        // 4. After layout change: must NOT snap to pre-layout norm.
+        let before_layout = tap_at(&mut vp, 200.0, 400.0, 900_000);
+        vp.set_layout(844.0, 390.0, ViewportInsets::new(20.0, 40.0, 30.0, 30.0));
+        let after_layout = tap_at(&mut vp, 202.0, 200.0, 950_000);
+        assert_ne!(
+            after_layout, before_layout,
+            "set_layout must invalidate double-tap anchor"
+        );
+
+        // 5. After video-size change (aspect change): must NOT snap to pre-resize norm.
+        let s_v = vp.take_snapshot();
+        let vx = s_v.origin_x + s_v.content_w * 0.4;
+        let vy = s_v.origin_y + s_v.content_h * 0.5;
+        let before_video = tap_at(&mut vp, vx, vy, 1_100_000);
+        vp.set_video_size(1920, 1200);
+        let after_video = tap_at(&mut vp, vx + 2.0, vy, 1_150_000);
+        assert_ne!(
+            after_video, before_video,
+            "set_video_size must invalidate double-tap anchor"
+        );
+    }
+
+    #[test]
+    fn toggle_zoom_restores_remembered_zoom_below_2x() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        // Set zoom to 1.5x (below DEFAULT_TOGGLE_ZOOM=2.0x, above snap_to_fit_threshold=1.08x).
+        vp.zoom_by(1.5, 100_000);
+        assert!((vp.zoom() - 1.5).abs() < 1e-4);
+
+        // Reset to fit, then toggle zoom -> must restore 1.5x, NOT jump to 2.0x!
+        vp.reset_fit(200_000);
+        assert!((vp.zoom() - 1.0).abs() < 1e-4);
+
+        vp.toggle_zoom(300_000);
+        assert!(
+            (vp.zoom() - 1.5).abs() < 1e-4,
+            "expected remembered 1.5x zoom, got {}",
+            vp.zoom()
+        );
+
+        // If no valid remembered zoom exists, fall back to default_toggle_zoom (2.0x).
+        vp.last_nonzero_zoom = 1.02;
+        vp.reset_fit(400_000);
+        vp.last_nonzero_zoom = 1.02;
+        vp.toggle_zoom(500_000);
+        assert!(
+            (vp.zoom() - DEFAULT_TOGGLE_ZOOM).abs() < 1e-4,
+            "expected fallback 2.0x zoom, got {}",
+            vp.zoom()
+        );
+    }
+
+    #[test]
+    fn direct_hold_past_400ms_moving_before_tick_arms_drag_not_pan_or_hover() {
+        let mut vp = phone_portrait_4k(TouchMode::Direct);
+        // Zoomed so a non-armed move would fall into local Pan instead of Drag.
+        vp.zoom_by(2.5, 100_000);
+        let before = vp.take_snapshot();
+        let mut out = empty_viewport_event_buf();
+
+        let x0 = before.origin_x + before.content_w * 0.5;
+        let y0 = before.origin_y + before.content_h * 0.5;
+
+        assert_eq!(
+            vp.process_frame(
+                &[TouchFramePoint::new(1, x0, y0, TouchPhase::Down)],
+                1_000_000,
+                &mut out,
+            ),
+            0
+        );
+
+        // No tick() call! Move 12 pt at +420 ms (>= hold_arm_us=400 ms, >= hold_drag_slop_pt=6 pt).
+        let n = vp.process_frame(
+            &[TouchFramePoint::new(1, x0 + 12.0, y0, TouchPhase::Move)],
+            1_420_000,
+            &mut out,
+        );
+        assert!(n >= 4, "expected MouseAbs x2 + Left Down + MouseAbs");
+        assert_eq!(vp.held_buttons_mask(), 1 << MOUSE_BUTTON_LEFT);
+        assert_eq!(vp.state, InteractionState::Drag);
+
+        let snap = vp.take_snapshot();
+        assert_ne!(snap.flags & VIEWPORT_FLAG_HAPTIC, 0);
+        assert_ne!(snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+        assert!(
+            (snap.origin_x - before.origin_x).abs() < 1e-4,
+            "must NOT pan"
+        );
+    }
+
+    #[test]
+    fn remote_pointer_click_and_continuous_tick_flags_match_lifecycle() {
+        let mut vp = ViewportTouchEngine::new(ViewportConfig {
+            mode: TouchMode::Direct,
+            reduce_motion: false,
+            ..ViewportConfig::default()
+        });
+        vp.set_video_size(3840, 2160);
+        vp.set_layout(390.0, 844.0, ViewportInsets::new(54.0, 84.0, 0.0, 0.0));
+        let mut out = empty_viewport_event_buf();
+        let s0 = vp.take_snapshot();
+        let cx = s0.origin_x + s0.content_w * 0.5;
+        let cy = s0.origin_y + s0.content_h * 0.5;
+
+        // 1. Direct stationary hold sets NEEDS_TICK, NOT CONTINUOUS_TICK, and NOT REMOTE_POINTER_CLICK.
+        vp.process_frame(
+            &[TouchFramePoint::new(1, cx, cy, TouchPhase::Down)],
+            1_000_000,
+            &mut out,
+        );
+        let hold_snap = vp.take_snapshot();
+        assert_ne!(hold_snap.flags & VIEWPORT_FLAG_NEEDS_TICK, 0);
+        assert_eq!(hold_snap.flags & VIEWPORT_FLAG_CONTINUOUS_TICK, 0);
+        assert_eq!(hold_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+
+        // 2. Direct tap emits MouseButton press -> sets REMOTE_POINTER_CLICK once, cleared on next take.
+        vp.process_frame(
+            &[TouchFramePoint::new(1, cx, cy, TouchPhase::Up)],
+            1_080_000,
+            &mut out,
+        );
+        let click_snap = vp.take_snapshot();
+        assert_ne!(click_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+        let next_snap = vp.take_snapshot();
+        assert_eq!(next_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+
+        // 3. Direct hover move must NOT set REMOTE_POINTER_CLICK.
+        vp.process_frame(
+            &[TouchFramePoint::new(2, cx, cy, TouchPhase::Down)],
+            1_200_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(2, cx + 30.0, cy, TouchPhase::Move)],
+            1_220_000,
+            &mut out,
+        );
+        let hover_snap = vp.take_snapshot();
+        assert_eq!(hover_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+        vp.process_frame(
+            &[TouchFramePoint::new(2, cx + 30.0, cy, TouchPhase::Up)],
+            1_240_000,
+            &mut out,
+        );
+
+        // 4. Local pinch must NOT set REMOTE_POINTER_CLICK.
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(3, cx - 40.0, cy, TouchPhase::Down),
+                TouchFramePoint::new(4, cx + 40.0, cy, TouchPhase::Down),
+            ],
+            1_300_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(3, cx - 100.0, cy, TouchPhase::Move),
+                TouchFramePoint::new(4, cx + 100.0, cy, TouchPhase::Move),
+            ],
+            1_320_000,
+            &mut out,
+        );
+        let pinch_snap = vp.take_snapshot();
+        assert_eq!(pinch_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+        vp.process_frame(
+            &[
+                TouchFramePoint::new(3, cx - 100.0, cy, TouchPhase::Up),
+                TouchFramePoint::new(4, cx + 100.0, cy, TouchPhase::Up),
+            ],
+            1_340_000,
+            &mut out,
+        );
+
+        // 5. Local pan while zoomed must NOT set REMOTE_POINTER_CLICK.
+        vp.process_frame(
+            &[TouchFramePoint::new(5, cx, cy, TouchPhase::Down)],
+            1_400_000,
+            &mut out,
+        );
+        vp.process_frame(
+            &[TouchFramePoint::new(5, cx + 40.0, cy, TouchPhase::Move)],
+            1_420_000,
+            &mut out,
+        );
+        let pan_snap = vp.take_snapshot();
+        assert_eq!(pan_snap.flags & VIEWPORT_FLAG_REMOTE_POINTER_CLICK, 0);
+        vp.process_frame(
+            &[TouchFramePoint::new(5, cx + 40.0, cy, TouchPhase::Up)],
+            1_440_000,
+            &mut out,
+        );
+
+        // 6. Active zoom animation sets BOTH NEEDS_TICK and CONTINUOUS_TICK.
+        vp.reset_fit(1_500_000);
+        let anim_snap = vp.take_snapshot();
+        assert_ne!(anim_snap.flags & VIEWPORT_FLAG_NEEDS_TICK, 0);
+        assert_ne!(anim_snap.flags & VIEWPORT_FLAG_CONTINUOUS_TICK, 0);
     }
 }

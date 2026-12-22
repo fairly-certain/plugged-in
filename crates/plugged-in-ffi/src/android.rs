@@ -582,6 +582,7 @@ struct AndroidViewerHandle {
     decoder_factory: Arc<AndroidSurfaceDecoderFactory>,
     state: Arc<Mutex<ProbeState>>,
     pending_vsync_frames: Arc<Mutex<VecDeque<(u32, u64)>>>,
+    vsync_drain_buf: Mutex<VecDeque<(u32, u64)>>,
     cursor_packed: Arc<AtomicU64>,
     video_size_packed: Arc<AtomicU64>,
     input_seq: AtomicU64,
@@ -906,6 +907,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         decoder_factory,
         state,
         pending_vsync_frames,
+        vsync_drain_buf: Mutex::new(VecDeque::with_capacity(32)),
         cursor_packed,
         video_size_packed,
         input_seq: AtomicU64::new(0),
@@ -1031,6 +1033,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         decoder_factory,
         state,
         pending_vsync_frames,
+        vsync_drain_buf: Mutex::new(VecDeque::with_capacity(32)),
         cursor_packed,
         video_size_packed,
         input_seq: AtomicU64::new(0),
@@ -1115,12 +1118,13 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         return;
     };
 
-    let drained: VecDeque<(u32, u64)> = viewer
-        .pending_vsync_frames
-        .lock()
-        .ok()
-        .map(|mut q| std::mem::take(&mut *q))
-        .unwrap_or_default();
+    let Ok(mut drained) = viewer.vsync_drain_buf.lock() else {
+        return;
+    };
+    drained.clear();
+    if let Ok(mut q) = viewer.pending_vsync_frames.lock() {
+        std::mem::swap(&mut *q, &mut *drained);
+    }
 
     if drained.is_empty() && last_frame_id <= 0 {
         return;
@@ -1132,7 +1136,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         return;
     }
 
-    for (fid, render_us) in drained {
+    for (fid, render_us) in drained.drain(..) {
         // Clamp only if `frameTimeNanos` slightly precedes `render_us` due to vsync phase.
         let present_ts_us = vsync_us.max(render_us);
         session.frame_presented(fid, present_ts_us);
@@ -1177,7 +1181,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 {
+    let gesture_ts_us = if ts_us > 0 {
         ts_us as u64
     } else {
         now_monotonic_us()
@@ -1192,14 +1196,19 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
             st.gesture.process_touch(
                 TouchPoint::new(pointer_id, norm_x, norm_y),
                 phase,
-                event_ts_us,
+                gesture_ts_us,
                 &mut events,
             )
         })
         .unwrap_or(0);
 
+    let forward_ts_us = now_monotonic_us();
     for ev in &events[..count] {
-        session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
+        session.forward_input(crate::stamp_event_seq_and_time(
+            &viewer.input_seq,
+            *ev,
+            forward_ts_us,
+        ));
     }
 }
 
@@ -1224,22 +1233,25 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     } else {
         TouchMode::Direct
     };
+    let forward_ts_us = now_monotonic_us();
     let mut cancel_events = empty_gesture_event_buf();
     let cancel_count = viewer
         .state
         .lock()
         .ok()
         .map(|mut st| {
-            let n = st
-                .gesture
-                .cancel_all(now_monotonic_us(), &mut cancel_events);
+            let n = st.gesture.cancel_all(forward_ts_us, &mut cancel_events);
             st.gesture.set_mode(target);
             n
         })
         .unwrap_or(0);
     if let Some(ref session) = viewer.session {
         for ev in &cancel_events[..cancel_count] {
-            session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
+            session.forward_input(crate::stamp_event_seq_and_time(
+                &viewer.input_seq,
+                *ev,
+                forward_ts_us,
+            ));
         }
     }
 }
@@ -1255,7 +1267,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     handle: JLong,
     norm_x: JFloat,
     norm_y: JFloat,
-    ts_us: JLong,
+    _ts_us: JLong,
 ) {
     if handle == 0 {
         return;
@@ -1265,16 +1277,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 {
-        ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
     session.forward_input(make_pointer_move_event(
         &viewer.input_seq,
         norm_x,
         norm_y,
-        event_ts_us,
+        now_monotonic_us(),
     ));
 }
 
@@ -1289,7 +1296,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     handle: JLong,
     button: JInt,
     pressed: JBoolean,
-    ts_us: JLong,
+    _ts_us: JLong,
 ) {
     if handle == 0 {
         return;
@@ -1299,16 +1306,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 {
-        ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
     session.forward_input(make_mouse_button_event(
         &viewer.input_seq,
         button.clamp(0, 15) as u16,
         pressed != 0,
-        event_ts_us,
+        now_monotonic_us(),
     ));
 }
 
@@ -1324,7 +1326,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     dx_px: JFloat,
     dy_px: JFloat,
     phase: JInt,
-    ts_us: JLong,
+    _ts_us: JLong,
 ) {
     if handle == 0 {
         return;
@@ -1334,17 +1336,12 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 {
-        ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
     session.forward_input(make_scroll_continuous_event(
         &viewer.input_seq,
         dx_px,
         dy_px,
         phase,
-        event_ts_us,
+        now_monotonic_us(),
     ));
 }
 
@@ -1359,7 +1356,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     handle: JLong,
     android_keycode: JInt,
     pressed: JBoolean,
-    ts_us: JLong,
+    _ts_us: JLong,
 ) -> JBoolean {
     if handle == 0 {
         return 0;
@@ -1372,16 +1369,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return 0;
     };
-    let event_ts_us = if ts_us > 0 {
-        ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
     session.forward_input(make_key_event(
         &viewer.input_seq,
         hid,
         pressed != 0,
-        event_ts_us,
+        now_monotonic_us(),
     ));
     1
 }
@@ -1397,7 +1389,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     handle: JLong,
     hid_usage: JInt,
     pressed: JBoolean,
-    ts_us: JLong,
+    _ts_us: JLong,
 ) {
     if handle == 0 || hid_usage <= 0 || hid_usage > i32::from(u16::MAX) {
         return;
@@ -1407,16 +1399,11 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 {
-        ts_us as u64
-    } else {
-        now_monotonic_us()
-    };
     session.forward_input(make_key_event(
         &viewer.input_seq,
         hid_usage as u16,
         pressed != 0,
-        event_ts_us,
+        now_monotonic_us(),
     ));
 }
 
@@ -2218,8 +2205,13 @@ unsafe fn jni_forward_viewport_events(
     // SAFETY: Caller guarantees `session_handle` is a live `AndroidViewerHandle` pointer.
     let viewer = unsafe { &*(session_handle as *const AndroidViewerHandle) };
     if let Some(ref session) = viewer.session {
+        let forward_ts_us = now_monotonic_us();
         for ev in events {
-            session.forward_input(crate::stamp_event_seq(&viewer.input_seq, *ev));
+            session.forward_input(crate::stamp_event_seq_and_time(
+                &viewer.input_seq,
+                *ev,
+                forward_ts_us,
+            ));
         }
     }
 }

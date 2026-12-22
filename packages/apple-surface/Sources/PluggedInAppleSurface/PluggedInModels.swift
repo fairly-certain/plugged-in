@@ -71,6 +71,7 @@ public struct PinnedReadyAdvertisement: Equatable, Sendable {
     public let controlAddr: String
     public let mediaAddr: String
     public let rawJson: String
+    public let preparationId: UInt64
 
     private struct WirePayload: Decodable {
         let role: String
@@ -80,7 +81,7 @@ public struct PinnedReadyAdvertisement: Equatable, Sendable {
         let media_addr: String
     }
 
-    public init?(rawJson: String) {
+    public init?(rawJson: String, preparationId: UInt64 = 0) {
         guard let data = rawJson.data(using: .utf8),
               let wire = try? JSONDecoder().decode(WirePayload.self, from: data)
         else {
@@ -92,6 +93,7 @@ public struct PinnedReadyAdvertisement: Equatable, Sendable {
         self.controlAddr = wire.control_addr
         self.mediaAddr = wire.media_addr
         self.rawJson = rawJson
+        self.preparationId = preparationId
     }
 }
 

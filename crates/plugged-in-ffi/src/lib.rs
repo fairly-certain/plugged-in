@@ -735,6 +735,9 @@ impl PinnedReadyPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CursorSnapshot {
     pub visible: bool,
+    /// `true` when `norm_x` and `norm_y` carry a valid remote cursor position, independent of
+    /// overlay visibility (so embedded-cursor hosts can still sync viewport cursor tracking).
+    pub has_position: bool,
     pub norm_x: f32,
     pub norm_y: f32,
     pub shape_id: u32,
@@ -746,12 +749,27 @@ pub struct CursorSnapshot {
 }
 
 impl CursorSnapshot {
+    /// Bit `40` in [`Self::pack_u64`]: render the overlay (`visible && owner.picr_renders_overlay()`).
+    pub const PACKED_BIT_VISIBLE: u64 = 1 << 40;
+    /// Bit `41` in [`Self::pack_u64`]: `norm_x`/`norm_y` carry a valid remote cursor position
+    /// even when the host composites the cursor into video.
+    pub const PACKED_BIT_HAS_POSITION: u64 = 1 << 41;
+
+    #[inline]
+    fn has_position_for(update: CursorUpdate) -> bool {
+        update.shape != CursorShape::Hidden
+            && update.norm_x.is_finite()
+            && update.norm_y.is_finite()
+    }
+
     /// Convert a `plugged-in-session` [`CursorUpdate`], enforcing the single-owner rule
-    /// (`visible` is only true when `CursorOwner::picr_renders_overlay()` is true).
+    /// (`visible` is only true when `CursorOwner::picr_renders_overlay()` is true) while keeping
+    /// position validity decoupled in `has_position`.
     #[must_use]
     pub fn from_update(update: CursorUpdate) -> Self {
         Self {
             visible: update.visible && update.owner.picr_renders_overlay(),
+            has_position: Self::has_position_for(update),
             norm_x: update.norm_x,
             norm_y: update.norm_y,
             shape_id: update.shape_id,
@@ -763,22 +781,29 @@ impl CursorSnapshot {
         }
     }
 
-    /// Pack cursor position, shape, visibility, and low 23-bit sequence counter into a single
-    /// lock-free 64-bit integer for zero-alloc JNI/C polling at 120 Hz:
+    /// Pack cursor position, shape, visibility, position-validity, and low 22-bit sequence
+    /// counter into a single lock-free 64-bit integer for zero-alloc JNI/C polling at 120 Hz:
     /// - bits `0..=15`: `norm_x` quantized `0..=65535`
     /// - bits `16..=31`: `norm_y` quantized `0..=65535`
     /// - bits `32..=39`: `CursorShape` wire id (`0..=255`)
     /// - bit `40`: `visible` (`1` iff `visible && owner.picr_renders_overlay()`)
-    /// - bits `41..=63`: low 23 bits of `seq`
+    /// - bit `41`: `has_position` (`1` iff `shape != Hidden` and coordinates are finite)
+    /// - bits `42..=63`: low 22 bits of `seq`
     #[must_use]
     pub fn pack_u64(update: CursorUpdate) -> u64 {
         let visible = update.visible && update.owner.picr_renders_overlay();
+        let has_position = Self::has_position_for(update);
         let x = (update.norm_x.clamp(0.0, 1.0) * 65535.0).round() as u64;
         let y = (update.norm_y.clamp(0.0, 1.0) * 65535.0).round() as u64;
         let shape = u64::from(update.shape.as_u16().min(255));
-        let vis = u64::from(visible);
-        let seq = u64::from(update.seq) & 0x007F_FFFF;
-        x | (y << 16) | (shape << 32) | (vis << 40) | (seq << 41)
+        let vis = if visible { Self::PACKED_BIT_VISIBLE } else { 0 };
+        let pos = if has_position {
+            Self::PACKED_BIT_HAS_POSITION
+        } else {
+            0
+        };
+        let seq = u64::from(update.seq) & 0x003F_FFFF;
+        x | (y << 16) | (shape << 32) | vis | pos | (seq << 42)
     }
 }
 
@@ -1202,6 +1227,17 @@ pub fn stamp_event_seq(seq: &AtomicU64, mut ev: InputEvent) -> InputEvent {
     ev
 }
 
+/// Assign the next shared monotonic sequence number from `seq` and overwrite `ts_us` with the
+/// shared [`now_monotonic_us`] session clock timestamp so forwarded gesture events share one
+/// clock origin with direct keyboard and pointer telemetry.
+#[inline]
+#[must_use]
+pub fn stamp_event_seq_and_time(seq: &AtomicU64, mut ev: InputEvent, ts_us: u64) -> InputEvent {
+    ev.seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
+    ev.ts_us = ts_us;
+    ev
+}
+
 /// Construct a normalized absolute pointer move (`MouseAbs`, `0..=65535`).
 #[must_use]
 pub fn make_pointer_move_event(
@@ -1413,13 +1449,48 @@ mod tests {
         let mut upd = CursorUpdate::new(true, 0.25, 0.75, CursorShape::IBeam, 4.0, 8.0, 2.0, 7);
         let snap = CursorSnapshot::from_update(upd);
         assert!(snap.visible);
+        assert!(snap.has_position);
         assert_eq!(snap.shape, "ibeam");
         assert_eq!(snap.seq, 7);
+        let packed_vis = CursorSnapshot::pack_u64(upd);
+        assert_ne!(packed_vis & CursorSnapshot::PACKED_BIT_VISIBLE, 0);
+        assert_ne!(packed_vis & CursorSnapshot::PACKED_BIT_HAS_POSITION, 0);
+        assert_eq!((packed_vis >> 42) & 0x003F_FFFF, 7);
 
+        // Embedded-in-video with real coordinates keeps overlay hidden while preserving position.
         upd.owner = CursorOwner::EmbeddedInVideo;
         let hidden = CursorSnapshot::from_update(upd);
         assert!(!hidden.visible);
-        assert_eq!((CursorSnapshot::pack_u64(upd) >> 40) & 1, 0);
+        assert!(hidden.has_position);
+        let packed_embedded = CursorSnapshot::pack_u64(upd);
+        assert_eq!(packed_embedded & CursorSnapshot::PACKED_BIT_VISIBLE, 0);
+        assert_ne!(packed_embedded & CursorSnapshot::PACKED_BIT_HAS_POSITION, 0);
+        assert_eq!(packed_embedded & 0xFFFF, (0.25f32 * 65535.0).round() as u64);
+        assert_eq!(
+            (packed_embedded >> 16) & 0xFFFF,
+            (0.75f32 * 65535.0).round() as u64
+        );
+
+        // Embedded sentinel with CursorShape::Hidden carries neither overlay visibility nor position.
+        let sentinel = CursorUpdate::embedded_in_video(9);
+        let sentinel_snap = CursorSnapshot::from_update(sentinel);
+        assert!(!sentinel_snap.visible);
+        assert!(!sentinel_snap.has_position);
+        let packed_sentinel = CursorSnapshot::pack_u64(sentinel);
+        assert_eq!(packed_sentinel & CursorSnapshot::PACKED_BIT_VISIBLE, 0);
+        assert_eq!(packed_sentinel & CursorSnapshot::PACKED_BIT_HAS_POSITION, 0);
+        assert_eq!((packed_sentinel >> 42) & 0x003F_FFFF, 9);
+    }
+
+    #[test]
+    fn stamp_event_seq_and_time_aligns_timestamp_to_session_clock() {
+        let seq = AtomicU64::new(10);
+        let ev = InputEvent::new(1, 999_999, InputKind::MouseAbs, 0, 100, 200);
+        let stamped = stamp_event_seq_and_time(&seq, ev, 42_000);
+        assert_eq!(stamped.seq, 11);
+        assert_eq!(stamped.ts_us, 42_000);
+        assert_eq!(stamped.val_a, 100);
+        assert_eq!(stamped.val_b, 200);
     }
 
     #[test]

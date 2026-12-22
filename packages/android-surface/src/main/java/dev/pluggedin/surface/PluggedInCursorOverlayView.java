@@ -27,6 +27,8 @@ public final class PluggedInCursorOverlayView extends View {
     public PluggedInCursorOverlayView(Context context) {
         super(context);
         this.dp = context.getResources().getDisplayMetrics().density;
+        // Keep cursor overlay strictly physical left-to-right regardless of app RTL settings.
+        setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         setLayerType(View.LAYER_TYPE_HARDWARE, null);
         setClickable(false);
         setFocusable(false);

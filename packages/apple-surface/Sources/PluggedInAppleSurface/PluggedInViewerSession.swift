@@ -7,6 +7,21 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// Per-session FFI callback box tagging incoming frame and cursor callbacks with their owning
+/// `PluggedInSessionCore.sessionGeneration` so delayed callbacks from a stopped session can never
+/// leak into a newly started session.
+private final class PluggedInSessionCallbackContext: @unchecked Sendable {
+    weak var core: PluggedInSessionCore?
+    let generation: UInt64
+    let rendererGeneration: UInt64
+
+    init(core: PluggedInSessionCore, generation: UInt64, rendererGeneration: UInt64) {
+        self.core = core
+        self.generation = generation
+        self.rendererGeneration = rendererGeneration
+    }
+}
+
 /// C-compatible trampoline invoked from Rust's hardware decode thread on every decoded frame.
 private func pluggedInSurfaceFrameTrampoline(
     ctx: UnsafeMutableRawPointer?,
@@ -19,12 +34,14 @@ private func pluggedInSurfaceFrameTrampoline(
     // Take ownership of the +1 CFRetain immediately so ARC releases it even if `ctx` is nil.
     let surface: IOSurfaceRef = Unmanaged<IOSurfaceRef>.fromOpaque(iosurfaceRetained).takeRetainedValue()
     guard let ctx else { return }
-    let core = Unmanaged<PluggedInSessionCore>.fromOpaque(ctx).takeUnretainedValue()
-    core.handleDecodedFrame(
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    cbCtx.core?.handleDecodedFrame(
         frameId: frameId,
         width: Int(width),
         height: Int(height),
-        iosurface: surface
+        iosurface: surface,
+        generation: cbCtx.generation,
+        rendererGeneration: cbCtx.rendererGeneration
     )
 }
 
@@ -40,8 +57,8 @@ private func pluggedInSurfaceCursorTrampoline(
     scale: Float
 ) {
     guard let ctx else { return }
-    let core = Unmanaged<PluggedInSessionCore>.fromOpaque(ctx).takeUnretainedValue()
-    core.handleCursorUpdate(
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    cbCtx.core?.handleCursorUpdate(
         PluggedInCursorSnapshot(
             visible: visible != 0,
             normX: normX,
@@ -50,7 +67,8 @@ private func pluggedInSurfaceCursorTrampoline(
             hotspotX: hotspotX,
             hotspotY: hotspotY,
             scale: scale
-        )
+        ),
+        generation: cbCtx.generation
     )
 }
 
@@ -58,7 +76,7 @@ private func pluggedInSurfaceCursorTrampoline(
 /// and GPU `addPresentedHandler` closures never hop onto `@MainActor` on the video hot path.
 final class PluggedInSessionCore: @unchecked Sendable {
     let renderer: PluggedInMetalRenderer?
-    var onCursorUpdate: ((PluggedInCursorSnapshot) -> Void)?
+    var onCursorUpdate: ((PluggedInCursorSnapshot, UInt64) -> Void)?
 
     private enum AudioSessionMode {
         case inactive
@@ -73,16 +91,27 @@ final class PluggedInSessionCore: @unchecked Sendable {
     private var audioSessionNeedsReconcile: Bool = false
     private var micSessionEnabled: Bool = false
     private var preparedHandle: UnsafeMutableRawPointer?
+    private var preparedId: UInt64 = 0
+    private var nextPreparationId: UInt64 = 0
     private var viewerHandle: UnsafeMutableRawPointer?
+    private var activeCallbackContext: Unmanaged<PluggedInSessionCallbackContext>?
     private var sessionGeneration: UInt64 = 0
+    private var startingGeneration: UInt64?
     private var inFlightCount: Int = 0
     private var isStopping: Bool = true
     private var currentTouchMode: PluggedInTouchMode = .direct
 
     @discardableResult
-    private func withActiveHandle<T>(_ body: (UnsafeMutableRawPointer) -> T, fallback: () -> T) -> T {
+    private func withActiveHandle<T>(
+        expectedGeneration: UInt64? = nil,
+        _ body: (UnsafeMutableRawPointer) -> T,
+        fallback: () -> T
+    ) -> T {
         condition.lock()
-        guard !isStopping, let handle = viewerHandle else {
+        guard !isStopping,
+              let handle = viewerHandle,
+              (expectedGeneration == nil || sessionGeneration == expectedGeneration)
+        else {
             condition.unlock()
             return fallback()
         }
@@ -100,8 +129,19 @@ final class PluggedInSessionCore: @unchecked Sendable {
         return body(handle)
     }
 
-    private func withActiveHandle(_ body: (UnsafeMutableRawPointer) -> Void) {
-        withActiveHandle(body, fallback: {})
+    private func withActiveHandle(
+        expectedGeneration: UInt64? = nil,
+        _ body: (UnsafeMutableRawPointer) -> Void
+    ) {
+        withActiveHandle(expectedGeneration: expectedGeneration, body, fallback: {})
+    }
+
+    private func acceptsCallback(forGeneration generation: UInt64) -> Bool {
+        condition.lock()
+        let accepted = (sessionGeneration == generation)
+            && ((!isStopping && viewerHandle != nil) || startingGeneration == generation)
+        condition.unlock()
+        return accepted
     }
 
     /// Invoke `body` with the live viewer handle (or `nil` when stopped/disconnected) while holding
@@ -180,11 +220,20 @@ final class PluggedInSessionCore: @unchecked Sendable {
 
     init() {
         self.renderer = PluggedInMetalRenderer()
-        self.renderer?.onFramePresented = { [weak self] frameId, presentedTime in
-            self?.notifyFramePresented(frameId: frameId, presentedTime: presentedTime)
+        self.renderer?.onFramePresentedWithSession = { [weak self] expectedGeneration, frameId, presentedTime in
+            guard let self, let expectedGeneration else { return }
+            self.notifyFramePresented(
+                frameId: frameId,
+                presentedTime: presentedTime,
+                expectedGeneration: expectedGeneration
+            )
         }
-        self.renderer?.onFrameOverwritten = { [weak self] frameId in
-            self?.notifyFrameOverwritten(frameId: frameId)
+        self.renderer?.onFrameOverwrittenWithSession = { [weak self] expectedGeneration, frameId in
+            guard let self, let expectedGeneration else { return }
+            self.notifyFrameOverwritten(
+                frameId: frameId,
+                expectedGeneration: expectedGeneration
+            )
         }
     }
 
@@ -204,26 +253,37 @@ final class PluggedInSessionCore: @unchecked Sendable {
         let rawJson = String(cString: readyCStr)
         plugged_in_ios_free_string(readyCStr)
 
-        guard let advert = PinnedReadyAdvertisement(rawJson: rawJson) else {
+        guard PinnedReadyAdvertisement(rawJson: rawJson) != nil else {
             plugged_in_ios_cancel_prepared_pinned_viewer(prepared)
             return nil
         }
 
         condition.lock()
+        nextPreparationId &+= 1
+        if nextPreparationId == 0 {
+            nextPreparationId = 1
+        }
+        let assignedPreparationId = nextPreparationId
         let stale = preparedHandle
         preparedHandle = prepared
+        preparedId = assignedPreparationId
         condition.unlock()
 
         if let stale {
             plugged_in_ios_cancel_prepared_pinned_viewer(stale)
         }
-        return advert
+        return PinnedReadyAdvertisement(rawJson: rawJson, preparationId: assignedPreparationId)
     }
 
-    func cancelPreparedPinnedViewer() {
+    func cancelPreparedPinnedViewer(preparationId: UInt64? = nil) {
         condition.lock()
+        if let preparationId, preparedId != preparationId {
+            condition.unlock()
+            return
+        }
         let old = preparedHandle
         preparedHandle = nil
+        preparedId = 0
         condition.unlock()
 
         if let old {
@@ -231,20 +291,63 @@ final class PluggedInSessionCore: @unchecked Sendable {
         }
     }
 
-    func startPinnedViewer(grantJson: String, tracePath: String?, flightPath: String?) -> (started: Bool, deactivationNotice: String?) {
+    func startPinnedViewer(
+        grantJson: String,
+        tracePath: String?,
+        flightPath: String?,
+        preparationId: UInt64? = nil
+    ) -> (started: Bool, deactivationNotice: String?) {
+        if let preparationId {
+            condition.lock()
+            let matches = (preparedHandle != nil && preparedId == preparationId)
+            condition.unlock()
+            if !matches {
+                return (false, nil)
+            }
+        }
+
         let (_, _, deactivationNotice) = stopViewer()
 
         condition.lock()
+        if let preparationId, preparedId != preparationId {
+            condition.unlock()
+            return (false, deactivationNotice)
+        }
+        sessionGeneration &+= 1
+        let startGeneration = sessionGeneration
+        startingGeneration = startGeneration
         let prepared = preparedHandle
         preparedHandle = nil
+        preparedId = 0
         let mode = currentTouchMode
+        let rendererGeneration: UInt64
+        if prepared != nil {
+            // Advance renderer generation under `condition.lock()` so a concurrent `stopViewer()`
+            // cannot invalidate this new session's generation after releasing the lock.
+            rendererGeneration = renderer?.clearRetainedFrame() ?? 0
+        } else {
+            rendererGeneration = 0
+        }
         condition.unlock()
 
-        guard let prepared else { return (false, deactivationNotice) }
+        guard let prepared else {
+            condition.lock()
+            if startingGeneration == startGeneration {
+                startingGeneration = nil
+            }
+            condition.unlock()
+            return (false, deactivationNotice)
+        }
 
+        let cbContext = PluggedInSessionCallbackContext(
+            core: self,
+            generation: startGeneration,
+            rendererGeneration: rendererGeneration
+        )
+        let cbRetained = Unmanaged.passRetained(cbContext)
+        let cbPtr = cbRetained.toOpaque()
         let traceStr = tracePath ?? ""
         let flightStr = flightPath ?? ""
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let rawHandle: UnsafeMutableRawPointer? = grantJson.withCString { grantCStr in
             traceStr.withCString { traceCStr in
                 flightStr.withCString { flightCStr in
@@ -254,22 +357,42 @@ final class PluggedInSessionCore: @unchecked Sendable {
                         traceStr.isEmpty ? nil : traceCStr,
                         flightStr.isEmpty ? nil : flightCStr,
                         pluggedInSurfaceFrameTrampoline,
-                        selfPtr
+                        cbPtr
                     )
                 }
             }
         }
 
         if let rawHandle {
-            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, selfPtr)
+            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
+        var supersededHandle: UnsafeMutableRawPointer?
         condition.lock()
-        sessionGeneration &+= 1
-        viewerHandle = rawHandle
-        isStopping = (rawHandle == nil)
+        if startingGeneration == startGeneration {
+            startingGeneration = nil
+        }
+        if let rawHandle, sessionGeneration == startGeneration {
+            activeCallbackContext = cbRetained
+            viewerHandle = rawHandle
+            isStopping = false
+        } else {
+            supersededHandle = rawHandle
+            if sessionGeneration == startGeneration {
+                isStopping = true
+            }
+        }
         condition.unlock()
+
+        if let supersededHandle {
+            plugged_in_ios_stop_viewer(supersededHandle)
+            cbRetained.release()
+            return (false, deactivationNotice)
+        }
+        if rawHandle == nil {
+            cbRetained.release()
+        }
 
         return (rawHandle != nil, deactivationNotice)
     }
@@ -278,12 +401,22 @@ final class PluggedInSessionCore: @unchecked Sendable {
         let (_, _, deactivationNotice) = stopViewer()
 
         condition.lock()
+        sessionGeneration &+= 1
+        let startGeneration = sessionGeneration
+        startingGeneration = startGeneration
         let mode = currentTouchMode
+        let rendererGeneration = renderer?.clearRetainedFrame() ?? 0
         condition.unlock()
 
+        let cbContext = PluggedInSessionCallbackContext(
+            core: self,
+            generation: startGeneration,
+            rendererGeneration: rendererGeneration
+        )
+        let cbRetained = Unmanaged.passRetained(cbContext)
+        let cbPtr = cbRetained.toOpaque()
         let trimmedDial = (dialHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let traceStr = tracePath ?? ""
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let rawHandle: UnsafeMutableRawPointer? = trimmedDial.withCString { dialCStr in
             traceStr.withCString { traceCStr in
                 plugged_in_ios_start_viewer(
@@ -291,21 +424,41 @@ final class PluggedInSessionCore: @unchecked Sendable {
                     trimmedDial.isEmpty ? nil : dialCStr,
                     traceStr.isEmpty ? nil : traceCStr,
                     pluggedInSurfaceFrameTrampoline,
-                    selfPtr
+                    cbPtr
                 )
             }
         }
 
         if let rawHandle {
-            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, selfPtr)
+            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
             plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
         }
 
+        var supersededHandle: UnsafeMutableRawPointer?
         condition.lock()
-        sessionGeneration &+= 1
-        viewerHandle = rawHandle
-        isStopping = (rawHandle == nil)
+        if startingGeneration == startGeneration {
+            startingGeneration = nil
+        }
+        if let rawHandle, sessionGeneration == startGeneration {
+            activeCallbackContext = cbRetained
+            viewerHandle = rawHandle
+            isStopping = false
+        } else {
+            supersededHandle = rawHandle
+            if sessionGeneration == startGeneration {
+                isStopping = true
+            }
+        }
         condition.unlock()
+
+        if let supersededHandle {
+            plugged_in_ios_stop_viewer(supersededHandle)
+            cbRetained.release()
+            return (false, deactivationNotice)
+        }
+        if rawHandle == nil {
+            cbRetained.release()
+        }
 
         return (rawHandle != nil, deactivationNotice)
     }
@@ -320,6 +473,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
         }
         let stoppedGeneration = sessionGeneration
         isStopping = true
+        startingGeneration = nil
         while inFlightCount > 0 {
             condition.wait()
         }
@@ -329,9 +483,14 @@ final class PluggedInSessionCore: @unchecked Sendable {
             return (false, current, nil)
         }
         let oldHandle = viewerHandle
+        let oldCbContext = activeCallbackContext
         viewerHandle = nil
+        activeCallbackContext = nil
         sessionGeneration &+= 1
         let postStopGeneration = sessionGeneration
+        // Serialise renderer generation bump with `sessionGeneration` under `condition.lock()`
+        // so an asynchronous stop can never invalidate a newer session's renderer generation.
+        renderer?.clearRetainedFrame()
         condition.unlock()
 
         audioSessionLock.lock()
@@ -341,6 +500,7 @@ final class PluggedInSessionCore: @unchecked Sendable {
         if let oldHandle {
             plugged_in_ios_stop_viewer(oldHandle)
         }
+        oldCbContext?.release()
         let notice = deactivateAudioSessionIfNeeded(forGeneration: expectedGeneration != nil ? stoppedGeneration : nil)
         return (true, postStopGeneration, notice)
     }
@@ -502,27 +662,42 @@ final class PluggedInSessionCore: @unchecked Sendable {
         #endif
     }
 
-    func handleDecodedFrame(frameId: UInt32, width: Int, height: Int, iosurface: IOSurfaceRef) {
+    func handleDecodedFrame(
+        frameId: UInt32,
+        width: Int,
+        height: Int,
+        iosurface: IOSurfaceRef,
+        generation: UInt64,
+        rendererGeneration: UInt64
+    ) {
+        guard acceptsCallback(forGeneration: generation) else { return }
         renderer?.enqueueFrame(
             frameId: frameId,
             width: width,
             height: height,
-            iosurface: iosurface
+            iosurface: iosurface,
+            sessionGeneration: generation,
+            expectedRendererGeneration: rendererGeneration
         )
     }
 
-    func handleCursorUpdate(_ snapshot: PluggedInCursorSnapshot) {
-        onCursorUpdate?(snapshot)
+    func handleCursorUpdate(_ snapshot: PluggedInCursorSnapshot, generation: UInt64) {
+        guard acceptsCallback(forGeneration: generation) else { return }
+        onCursorUpdate?(snapshot, generation)
     }
 
-    func notifyFramePresented(frameId: UInt32, presentedTime: Double) {
-        withActiveHandle { handle in
+    func notifyFramePresented(
+        frameId: UInt32,
+        presentedTime: Double,
+        expectedGeneration: UInt64
+    ) {
+        withActiveHandle(expectedGeneration: expectedGeneration) { handle in
             plugged_in_ios_frame_presented(handle, frameId, presentedTime)
         }
     }
 
-    func notifyFrameOverwritten(frameId: UInt32) {
-        withActiveHandle { handle in
+    func notifyFrameOverwritten(frameId: UInt32, expectedGeneration: UInt64) {
+        withActiveHandle(expectedGeneration: expectedGeneration) { handle in
             plugged_in_ios_frame_overwritten(handle, frameId)
         }
     }
@@ -752,18 +927,37 @@ public final class PluggedInViewerSession: ObservableObject {
     @Published public private(set) var micState: PluggedInMicState = .unavailable
     @Published public private(set) var cameraState: PluggedInCameraState = .unavailable
     @Published public private(set) var cameraFacing: PluggedInCameraFacing = .front
-    @Published public private(set) var cursorSnapshot = PluggedInCursorSnapshot.hidden
+    /// Latest separated 120 Hz `PICR` cursor snapshot. Intentionally non-`@Published` so high-rate
+    /// cursor moves update `PluggedInMetalVideoView` directly without invalidating SwiftUI bodies.
+    public private(set) var cursorSnapshot = PluggedInCursorSnapshot.hidden
     @Published public private(set) var isRunning = false
     /// 3-tier WAN HUD state (carrier tier, `Relayed · Low-Bandwidth` pill, stress counters).
     @Published public private(set) var wanHud = PluggedInWanHud()
     /// Rolling 10 Hz waterfall history (last ~10 s) for HUD overlays.
     @Published public private(set) var waterfallHistory: [PluggedInWaterfallSample] = []
-    /// Current local viewport zoom factor (`1.0` = aspect-fit).
-    @Published public private(set) var viewportZoom: Float = 1.0
+    /// Current local viewport zoom factor (`1.0` = aspect-fit). Intentionally non-`@Published`
+    /// so pinch deltas do not invalidate SwiftUI bodies every frame.
+    public private(set) var viewportZoom: Float = 1.0
+    /// Formatted viewport zoom label (`"Fit"` or `"%.1f×"`), published only when the text changes.
+    @Published public private(set) var viewportZoomLabel: String = "Fit"
     /// Whether the viewport is zoomed past aspect-fit (`viewportZoom > 1.001`).
     @Published public private(set) var isZoomed = false
     /// Whether the user is actively pinching (drives transient zoom badge).
     @Published public private(set) var isPinching = false
+    /// Invoked on the main actor whenever a remote pointer click/button press is emitted
+    /// (mouse/Pencil/touch click, never local pinch or pan) so software keyboards can cancel
+    /// pending bulk pastes cleanly.
+    public var onRemotePointerAction: (() -> Void)?
+    /// Controls telemetry polling cadence: when `false`, full stats JSON is polled at 1 Hz and
+    /// WAN HUD JSON decoding is skipped while lightweight media-state C getters reconcile at
+    /// 10 Hz. When `true`, both stats and WAN HUD JSON are polled at 10 Hz.
+    public var hudExpanded: Bool = false {
+        didSet {
+            if hudExpanded && !oldValue && isRunning {
+                refreshStats(fetchFullStats: true, fetchWanHud: true)
+            }
+        }
+    }
     @Published public var touchMode: PluggedInTouchMode = .direct {
         didSet {
             core.setTouchMode(touchMode)
@@ -775,8 +969,10 @@ public final class PluggedInViewerSession: ObservableObject {
     private let decoder = JSONDecoder()
     private weak var metalView: PluggedInMetalVideoView?
     private var pollTimer: Timer?
+    private var pollTickCount: UInt64 = 0
     private var viewportHandle: UnsafeMutableRawPointer?
     private var lastViewSize: CGSize = .zero
+    private var lastDisplayScale: CGFloat = 0
     private var viewportInsets = UIEdgeInsets.zero
 
     private struct UnpinnedConfig {
@@ -792,22 +988,30 @@ public final class PluggedInViewerSession: ObservableObject {
 
     public init() {
         self.viewportHandle = plugged_in_ios_viewport_create(PluggedInTouchMode.direct.rawValue)
-        core.renderer?.onVideoSizeChanged = { [weak self] width, height in
+        core.renderer?.onVideoSizeChangedWithSession = { [weak self] sessionGen, width, height in
             DispatchQueue.main.async { [weak self] in
-                self?.handleVideoSizeChanged(width: width, height: height)
+                guard let self, let sessionGen else { return }
+                guard self.core.activeSessionGeneration() == sessionGen else { return }
+                self.handleVideoSizeChanged(width: width, height: height)
             }
         }
-        core.onCursorUpdate = { [weak self] snapshot in
+        core.onCursorUpdate = { [weak self] snapshot, generation in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.cursorSnapshot = snapshot
-                if snapshot.visible, let vp = self.viewportHandle {
-                    var state = PluggedInViewportState()
-                    plugged_in_ios_viewport_sync_cursor(vp, snapshot.normX, snapshot.normY, &state)
-                    self.publishViewportState(state)
-                }
-                self.metalView?.updateCursor(snapshot)
+                guard self.core.activeSessionGeneration() == generation else { return }
+                self.applyCursorUpdate(snapshot)
             }
+        }
+    }
+
+    private func applyCursorUpdate(_ snapshot: PluggedInCursorSnapshot) {
+        cursorSnapshot = snapshot
+        if snapshot.visible, let vp = viewportHandle {
+            var state = PluggedInViewportState()
+            plugged_in_ios_viewport_sync_cursor(vp, snapshot.normX, snapshot.normY, &state)
+            publishViewportState(state, cursor: snapshot)
+        } else {
+            metalView?.updateCursor(snapshot)
         }
     }
 
@@ -832,11 +1036,14 @@ public final class PluggedInViewerSession: ObservableObject {
         }
         view.updateCursor(cursorSnapshot)
         let sessionCore = self.core
-        view.onLayoutChanged = { [weak self] size, _ in
-            self?.handleViewLayoutChanged(size: size)
+        view.onLayoutChanged = { [weak self] size, scale in
+            self?.handleViewLayoutChanged(size: size, scale: scale)
         }
         view.onTouchFrame = { [weak self] points, tsUs in
             self?.handleTouchFrame(points: points, tsUs: tsUs)
+        }
+        view.onCoalescedTouchBatch = { [weak self] samples in
+            self?.handleCoalescedTouchBatch(samples)
         }
         view.onViewportTick = { [weak self] tsUs in
             self?.handleViewportTick(tsUs: tsUs)
@@ -844,7 +1051,10 @@ public final class PluggedInViewerSession: ObservableObject {
         view.onPointerMove = { nx, ny in
             sessionCore.sendPointerMove(normX: nx, normY: ny)
         }
-        view.onMouseButton = { button, pressed in
+        view.onMouseButton = { [weak self] button, pressed in
+            if pressed {
+                self?.onRemotePointerAction?()
+            }
             sessionCore.sendMouseButton(button: button, pressed: pressed)
         }
         view.onScroll = { dx, dy, phase in
@@ -854,7 +1064,8 @@ public final class PluggedInViewerSession: ObservableObject {
             sessionCore.sendKey(hidUsage: hidUsage, pressed: pressed)
         }
         if view.bounds.width > 0, view.bounds.height > 0 {
-            handleViewLayoutChanged(size: view.bounds.size)
+            let scale = view.window?.screen.scale ?? view.contentScaleFactor
+            handleViewLayoutChanged(size: view.bounds.size, scale: scale > 0 ? scale : 1.0)
         }
     }
 
@@ -936,8 +1147,17 @@ public final class PluggedInViewerSession: ObservableObject {
         publishViewportState(state)
     }
 
-    private func handleViewLayoutChanged(size: CGSize) {
+    private func handleViewLayoutChanged(size: CGSize, scale: CGFloat) {
+        let scaleChanged = scale > 0 && scale != lastDisplayScale
+        let sizeChanged = size != lastViewSize
         lastViewSize = size
+        if scale > 0 {
+            lastDisplayScale = scale
+        }
+        guard sizeChanged || scaleChanged else { return }
+        if scaleChanged {
+            core.renderer?.setViewportContentsScale(scale)
+        }
         pushLayoutToViewport()
     }
 
@@ -983,6 +1203,40 @@ public final class PluggedInViewerSession: ObservableObject {
         publishViewportState(state)
     }
 
+    private func handleCoalescedTouchBatch(
+        _ samples: [(point: PluggedInTouchFramePoint, tsUs: UInt64)]
+    ) {
+        guard let vp = viewportHandle, !samples.isEmpty else { return }
+        let oneShotMask = UInt32(PLUGGED_IN_VIEWPORT_FLAG_HAPTIC)
+            | UInt32(PLUGGED_IN_VIEWPORT_FLAG_TRANSFORM_CHANGED)
+            | UInt32(PLUGGED_IN_VIEWPORT_FLAG_REMOTE_POINTER_CLICK)
+        var preservedOneShotFlags: UInt32 = 0
+        var finalState = PluggedInViewportState()
+        let fallbackTs = Self.viewportNowUs()
+
+        core.withOptionalActiveHandle { sessionHandle in
+            for sample in samples {
+                var point = sample.point
+                var sampleState = PluggedInViewportState()
+                let effectiveTs = sample.tsUs > 0 ? sample.tsUs : fallbackTs
+                withUnsafePointer(to: &point) { ptr in
+                    plugged_in_ios_viewport_touch_frame(
+                        vp,
+                        sessionHandle,
+                        ptr,
+                        1,
+                        effectiveTs,
+                        &sampleState
+                    )
+                }
+                preservedOneShotFlags |= sampleState.flags & oneShotMask
+                finalState = sampleState
+            }
+        }
+        finalState.flags |= preservedOneShotFlags
+        publishViewportState(finalState)
+    }
+
     private func handleViewportTick(tsUs: UInt64) {
         guard let vp = viewportHandle else { return }
         var state = PluggedInViewportState()
@@ -993,8 +1247,18 @@ public final class PluggedInViewerSession: ObservableObject {
         publishViewportState(state)
     }
 
-    private func publishViewportState(_ state: PluggedInViewportState) {
-        metalView?.applyViewportState(state)
+    private static func formatViewportZoomLabel(zoom: Float, isZoomed: Bool) -> String {
+        if !isZoomed || zoom < 1.05 {
+            return "Fit"
+        }
+        return String(format: "%.1f×", zoom)
+    }
+
+    private func publishViewportState(
+        _ state: PluggedInViewportState,
+        cursor: PluggedInCursorSnapshot? = nil
+    ) {
+        metalView?.applyViewportState(state, cursor: cursor)
         let nextZoom = max(1.0, state.zoom)
         if abs(viewportZoom - nextZoom) > 0.005 {
             viewportZoom = nextZoom
@@ -1003,9 +1267,16 @@ public final class PluggedInViewerSession: ObservableObject {
         if isZoomed != nextZoomed {
             isZoomed = nextZoomed
         }
+        let nextZoomLabel = Self.formatViewportZoomLabel(zoom: nextZoom, isZoomed: nextZoomed)
+        if viewportZoomLabel != nextZoomLabel {
+            viewportZoomLabel = nextZoomLabel
+        }
         let nextPinching = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_PINCH_ACTIVE)) != 0
         if isPinching != nextPinching {
             isPinching = nextPinching
+        }
+        if (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_REMOTE_POINTER_CLICK)) != 0 {
+            onRemotePointerAction?()
         }
     }
 
@@ -1018,26 +1289,34 @@ public final class PluggedInViewerSession: ObservableObject {
     }
 
     /// Cancel a previously prepared pinned viewer without starting a session.
-    public func cancelPreparedPinnedViewer() {
-        core.cancelPreparedPinnedViewer()
+    /// When `preparationId` is supplied, only cancels if it matches the currently prepared attempt.
+    public func cancelPreparedPinnedViewer(preparationId: UInt64? = nil) {
+        core.cancelPreparedPinnedViewer(preparationId: preparationId)
     }
 
     /// Consume the prepared pinned viewer and launch a Seat v2 mutually-pinned session using
     /// `grantJson` (`ViewerSessionGrant`).
+    /// When `preparationId` is supplied and does not match the currently prepared attempt, returns
+    /// `false` without touching the newer prepared handle.
     @discardableResult
     public func startPinnedViewer(
         grantJson: String,
         tracePath: String? = nil,
-        flightPath: String? = nil
+        flightPath: String? = nil,
+        preparationId: UInt64? = nil
     ) -> Bool {
-        shouldAutoResumeUnpinned = false
-        lastUnpinnedConfig = nil
-        defaultFlightPath = flightPath
         let (started, deactivationNotice) = core.startPinnedViewer(
             grantJson: grantJson,
             tracePath: tracePath,
-            flightPath: flightPath
+            flightPath: flightPath,
+            preparationId: preparationId
         )
+        if !started && preparationId != nil && isRunning {
+            return false
+        }
+        shouldAutoResumeUnpinned = false
+        lastUnpinnedConfig = nil
+        defaultFlightPath = flightPath
         audioSessionNotice = deactivationNotice
         isRunning = started
         if started {
@@ -1491,33 +1770,83 @@ public final class PluggedInViewerSession: ObservableObject {
 
     private func startPolling() {
         stopPolling()
-        // 10 Hz: drives the HUD waterfall cadence (each poll records one native sample).
+        pollTickCount = 1
+        // 10 Hz tick: reconciles lightweight media C getters on every tick. Full stats JSON
+        // polls at 1 Hz when `hudExpanded == false`, and stats + WAN HUD JSON poll at 10 Hz
+        // when `hudExpanded == true`.
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshStats()
+                self?.handlePollTick()
             }
         }
-        refreshStats()
+        refreshStats(fetchFullStats: true, fetchWanHud: hudExpanded)
     }
 
     private func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
+        pollTickCount = 0
     }
 
-    private func refreshStats() {
-        let jsonString = core.currentStatsJson()
-        guard let data = jsonString.data(using: .utf8),
-              let decoded = try? decoder.decode(PluggedInViewerStats.self, from: data)
-        else {
-            return
+    private func handlePollTick() {
+        let tick = pollTickCount
+        pollTickCount &+= 1
+        let fetchFull = hudExpanded || (tick % 10 == 0)
+        refreshStats(fetchFullStats: fetchFull, fetchWanHud: hudExpanded)
+    }
+
+    private func refreshStats(fetchFullStats: Bool, fetchWanHud: Bool) {
+        if fetchFullStats {
+            let jsonString = core.currentStatsJson()
+            if let data = jsonString.data(using: .utf8),
+               let decoded = try? decoder.decode(PluggedInViewerStats.self, from: data) {
+                var updated = decoded
+                if let notice = audioSessionNotice {
+                    updated.notice = notice
+                }
+                if stats != updated {
+                    stats = updated
+                }
+                let nextSound = decoded.typedSoundState
+                if soundState != nextSound { soundState = nextSound }
+                let nextQuality = decoded.typedQualityPreset
+                if qualityPreset != nextQuality { qualityPreset = nextQuality }
+                let nextMic = decoded.typedMicState
+                if micState != nextMic { micState = nextMic }
+                let nextCamera = decoded.typedCameraState
+                if cameraState != nextCamera { cameraState = nextCamera }
+                let nextFacing = decoded.typedCameraFacing
+                if cameraFacing != nextFacing { cameraFacing = nextFacing }
+            }
+        } else {
+            let nextSound = PluggedInSoundState(code: core.soundStateCode())
+            if soundState != nextSound { soundState = nextSound }
+            let nextMic = PluggedInMicState(code: core.micStateCode())
+            if micState != nextMic { micState = nextMic }
+            let nextCamera = PluggedInCameraState(code: core.cameraStateCode())
+            if cameraState != nextCamera { cameraState = nextCamera }
+            let nextFacing = PluggedInCameraFacing(code: core.cameraFacingCode())
+            if cameraFacing != nextFacing { cameraFacing = nextFacing }
         }
-        stats = decoded
-        soundState = decoded.typedSoundState
-        qualityPreset = decoded.typedQualityPreset
-        micState = decoded.typedMicState
-        cameraState = decoded.typedCameraState
-        cameraFacing = decoded.typedCameraFacing
+
+        reconcileAudioSessionIfNeeded()
+
+        if fetchWanHud,
+           let hudData = core.currentWanHudJson().data(using: .utf8),
+           let hud = try? decoder.decode(PluggedInWanHud.self, from: hudData) {
+            if wanHud != hud {
+                wanHud = hud
+            }
+            if let sample = hud.waterfall, sample.tsUs != waterfallHistory.last?.tsUs {
+                waterfallHistory.append(sample)
+                if waterfallHistory.count > 100 {
+                    waterfallHistory.removeFirst(waterfallHistory.count - 100)
+                }
+            }
+        }
+    }
+
+    private func reconcileAudioSessionIfNeeded() {
         if core.isMicSessionEnabled(), Self.isInactiveMicState(micState) {
             core.setMicSessionEnabled(false)
             core.setAudioSessionNeedsReconcile(true)
@@ -1533,18 +1862,8 @@ public final class PluggedInViewerSession: ObservableObject {
                 forGeneration: core.activeSessionGeneration(),
                 soundNeedsPlayback: soundNeedsPlayback
             )
-        }
-        if let notice = audioSessionNotice {
-            stats.notice = notice
-        }
-        if let hudData = core.currentWanHudJson().data(using: .utf8),
-           let hud = try? decoder.decode(PluggedInWanHud.self, from: hudData) {
-            wanHud = hud
-            if let sample = hud.waterfall, sample.tsUs != waterfallHistory.last?.tsUs {
-                waterfallHistory.append(sample)
-                if waterfallHistory.count > 100 {
-                    waterfallHistory.removeFirst(waterfallHistory.count - 100)
-                }
+            if let notice = audioSessionNotice, stats.notice != notice {
+                stats.notice = notice
             }
         }
     }

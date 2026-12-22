@@ -198,9 +198,18 @@ impl TouchGestureEngine {
         self.config
     }
 
-    /// Switch pointer mode (`Direct` vs `Trackpad`) at runtime.
+    /// Switch pointer mode (`Direct` vs `Trackpad`) at runtime, cancelling any active gesture
+    /// cleanly (matching [`crate::viewport::ViewportTouchEngine::set_mode`]).
+    /// Callers that need the emitted release/cancel wire events should call [`Self::cancel_all`]
+    /// first.
     #[inline]
     pub fn set_mode(&mut self, mode: TouchMode) {
+        if self.config.mode == mode {
+            return;
+        }
+        self.held_buttons_mask = 0;
+        self.fingers = [None; MAX_TOUCH_FINGERS];
+        self.reset_gesture_tracking();
         self.config.mode = mode;
     }
 
@@ -1031,5 +1040,40 @@ mod tests {
         assert_eq!(out[0].kind, InputKind::MouseAbs);
         assert_eq!(out[0].val_a, 0);
         assert_eq!(out[0].val_b, 0);
+    }
+
+    #[test]
+    fn set_mode_cancels_active_gesture_cleanly() {
+        let mut engine = TouchGestureEngine::new(TouchGestureConfig {
+            mode: TouchMode::Direct,
+            drag_holds_left_button: true,
+            ..TouchGestureConfig::default()
+        });
+        let mut out = empty_gesture_event_buf();
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.2, 0.2),
+            TouchPhase::Down,
+            1_000,
+            &mut out,
+        );
+        let _ = engine.process_touch(
+            TouchPoint::new(1, 0.5, 0.5),
+            TouchPhase::Move,
+            20_000,
+            &mut out,
+        );
+        assert_ne!(engine.held_buttons_mask(), 0);
+        assert_eq!(engine.active_finger_count(), 1);
+
+        // No-op when switching to the same mode.
+        engine.set_mode(TouchMode::Direct);
+        assert_ne!(engine.held_buttons_mask(), 0);
+
+        // Switching modes cancels active gesture cleanly.
+        engine.set_mode(TouchMode::Trackpad);
+        assert_eq!(engine.mode(), TouchMode::Trackpad);
+        assert_eq!(engine.held_buttons_mask(), 0);
+        assert_eq!(engine.active_finger_count(), 0);
+        assert_eq!(engine.state, GestureState::Idle);
     }
 }

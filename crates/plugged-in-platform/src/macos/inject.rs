@@ -310,12 +310,12 @@ impl InputInjector for MacInputInjector {
                 let now_us = self.epoch.elapsed().as_micros() as u64;
                 let click_count = if down {
                     self.click_state
-                        .on_down(event.code, self.cursor.x, self.cursor.y, now_us)
+                        .preview_down(event.code, self.cursor.x, self.cursor.y, now_us)
                 } else {
                     self.click_state.current_click_state(event.code)
                 };
                 // SAFETY: `self.source` is valid; creates and posts a tagged button event
-                // before committing local `buttons_down` state (OS-before-logical).
+                // before committing local `click_state` and `buttons_down` (OS-before-logical).
                 unsafe {
                     let ev = CGEventCreateMouseEvent(self.source, ev_type, self.cursor, btn);
                     if ev.is_null() {
@@ -329,8 +329,16 @@ impl InputInjector for MacInputInjector {
                     self.post_tagged(ev);
                 }
                 if down {
+                    self.click_state.commit_down(
+                        event.code,
+                        self.cursor.x,
+                        self.cursor.y,
+                        now_us,
+                        click_count,
+                    );
                     self.buttons_down |= btn_bit;
                 } else {
+                    let _ = self.click_state.on_up(event.code);
                     self.buttons_down &= !btn_bit;
                 }
             }

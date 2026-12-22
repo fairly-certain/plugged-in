@@ -113,6 +113,7 @@ public final class PluggedInMetalVideoView: UIView {
 
     weak var renderer: PluggedInMetalRenderer?
     var onTouchFrame: (([PluggedInTouchFramePoint], UInt64) -> Void)?
+    var onCoalescedTouchBatch: (([(point: PluggedInTouchFramePoint, tsUs: UInt64)]) -> Void)?
     var onViewportTick: ((UInt64) -> Void)?
     var onLayoutChanged: ((CGSize, CGFloat) -> Void)?
     var onPointerMove: ((Float, Float) -> Void)?
@@ -120,15 +121,21 @@ public final class PluggedInMetalVideoView: UIView {
     var onScroll: ((Float, Float, Int32) -> Void)?
     var onKey: ((UInt16, Bool) -> Void)?
 
+    private static let maxTouchFingers = 5
     private let cursorLayer = PluggedInCursorOverlayLayer()
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .medium)
     private var pointerIds: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerTouches: [ObjectIdentifier: UITouch] = [:]
     private var activePointerButtons: [ObjectIdentifier: UInt16] = [:]
+    private var scratchChangedTouches: [UITouch] = []
+    private var scratchIncludedIds: Set<ObjectIdentifier> = []
+    private var scratchFramePoints: [PluggedInTouchFramePoint] = []
+    private var scratchCoalescedSamples: [(point: PluggedInTouchFramePoint, tsUs: UInt64)] = []
     private var nextPointerId: UInt32 = 1
     private var lastScrollTranslation: CGPoint = .zero
 
     private var viewportRect: CGRect = .zero
+    private var lastViewportScale: CGFloat = 0
     private var lastViewportState = PluggedInViewportState()
     private var lastRemoteCursor = PluggedInCursorSnapshot.hidden
     private var displayLink: CADisplayLink?
@@ -141,6 +148,10 @@ public final class PluggedInMetalVideoView: UIView {
         isMultipleTouchEnabled = true
         clipsToBounds = true
         contentScaleFactor = UIScreen.main.scale
+        scratchChangedTouches.reserveCapacity(Self.maxTouchFingers)
+        scratchIncludedIds.reserveCapacity(Self.maxTouchFingers)
+        scratchFramePoints.reserveCapacity(Self.maxTouchFingers)
+        scratchCoalescedSamples.reserveCapacity(16)
         layer.addSublayer(cursorLayer)
 
         // Apple Pencil hover + Magic Keyboard trackpad pointer hover.
@@ -168,16 +179,43 @@ public final class PluggedInMetalVideoView: UIView {
         if window != nil {
             _ = becomeFirstResponder()
             hapticGenerator.prepare()
-            reportLayoutIfNeeded(force: true)
+            updateDrawableMetrics(forceLayoutReport: true)
         } else {
             stopDisplayLink()
         }
     }
 
+    public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.displayScale != traitCollection.displayScale {
+            updateDrawableMetrics()
+        }
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = window?.screen.scale ?? UIScreen.main.scale
-        metalLayer.contentsScale = scale
+        updateDrawableMetrics()
+    }
+
+    private func currentDisplayScale() -> CGFloat {
+        let candidate = window?.screen.scale ?? traitCollection.displayScale
+        if candidate > 0 {
+            return candidate
+        }
+        return UIScreen.main.scale
+    }
+
+    private func updateDrawableMetrics(forceLayoutReport: Bool = false) {
+        let scale = currentDisplayScale()
+        let scaleChanged = (lastReportedScale > 0 && scale != lastReportedScale)
+            || metalLayer.contentsScale != scale
+            || contentScaleFactor != scale
+        if contentScaleFactor != scale {
+            contentScaleFactor = scale
+        }
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+        }
         let width = max(1.0, bounds.width * scale)
         let height = max(1.0, bounds.height * scale)
         let drawableChanged =
@@ -185,7 +223,12 @@ public final class PluggedInMetalVideoView: UIView {
         if drawableChanged {
             metalLayer.drawableSize = CGSize(width: width, height: height)
         }
-        reportLayoutIfNeeded(force: drawableChanged)
+        let changed = scaleChanged || drawableChanged
+        reportLayoutIfNeeded(force: forceLayoutReport || changed)
+        if scaleChanged {
+            lastViewportScale = scale
+            renderer?.setViewportContentsScale(scale)
+        }
         if drawableChanged {
             renderer?.requestStaticRedraw()
         }
@@ -193,9 +236,16 @@ public final class PluggedInMetalVideoView: UIView {
 
     /// Apply a viewport snapshot returned by Rust `ViewportTouchEngine`: updates Metal quad,
     /// cursor overlay position, on-demand `CADisplayLink`, and one-shot haptics.
-    func applyViewportState(_ state: PluggedInViewportState) {
+    func applyViewportState(
+        _ state: PluggedInViewportState,
+        cursor: PluggedInCursorSnapshot? = nil
+    ) {
+        if let cursor {
+            lastRemoteCursor = cursor
+        }
         lastViewportState = state
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let scale = currentDisplayScale()
+        let scaleChanged = scale != lastViewportScale
         if state.content_w > 0, state.content_h > 0 {
             let rect = CGRect(
                 x: CGFloat(state.origin_x),
@@ -205,10 +255,15 @@ public final class PluggedInMetalVideoView: UIView {
             )
             let changed = (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_TRANSFORM_CHANGED)) != 0
                 || rect != viewportRect
+                || scaleChanged
             viewportRect = rect
+            lastViewportScale = scale
             if changed {
                 renderer?.setViewportRect(rect, contentsScale: scale)
             }
+        } else if scaleChanged {
+            lastViewportScale = scale
+            renderer?.setViewportContentsScale(scale)
         }
 
         if (state.flags & UInt32(PLUGGED_IN_VIEWPORT_FLAG_HAPTIC)) != 0 {
@@ -260,7 +315,7 @@ public final class PluggedInMetalVideoView: UIView {
     }
 
     private func reportLayoutIfNeeded(force: Bool) {
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let scale = currentDisplayScale()
         guard bounds.width > 0, bounds.height > 0 else { return }
         if force || bounds.size != lastReportedBoundsSize || scale != lastReportedScale {
             lastReportedBoundsSize = bounds.size
@@ -383,8 +438,9 @@ public final class PluggedInMetalVideoView: UIView {
     /// jitter across separate finger callbacks. Caps tracked contacts at 5 and orders changed
     /// contacts first so an `Up` event can never be truncated by the 5-finger FFI cap (B5).
     private func dispatchFingerTouches(_ changedTouches: Set<UITouch>, action: Int32, with event: UIEvent?) {
-        let maxTouchFingers = 5
-        var fingerChanged: [UITouch] = []
+        scratchChangedTouches.removeAll(keepingCapacity: true)
+        defer { scratchChangedTouches.removeAll(keepingCapacity: true) }
+
         for touch in changedTouches {
             if touch.type == .pencil || touch.type == .indirectPointer {
                 handleDirectPointerTouch(touch, action: action, with: event)
@@ -392,80 +448,94 @@ public final class PluggedInMetalVideoView: UIView {
             }
             let key = ObjectIdentifier(touch)
             if action == Int32(PLUGGED_IN_TOUCH_DOWN) {
-                if activeFingerTouches[key] == nil, activeFingerTouches.count >= maxTouchFingers {
+                if activeFingerTouches[key] == nil, activeFingerTouches.count >= Self.maxTouchFingers {
                     // Cap tracked fingers at 5 so every tracked contact always receives its Up.
                     continue
                 }
                 activeFingerTouches[key] = touch
-                fingerChanged.append(touch)
+                scratchChangedTouches.append(touch)
             } else if action == Int32(PLUGGED_IN_TOUCH_MOVE) {
                 guard activeFingerTouches[key] != nil else { continue }
                 activeFingerTouches[key] = touch
-                fingerChanged.append(touch)
+                scratchChangedTouches.append(touch)
             } else {
                 // Up or Cancel: only dispatch if tracked (or always allow Cancel).
                 if action == Int32(PLUGGED_IN_TOUCH_CANCEL) || activeFingerTouches[key] != nil {
-                    fingerChanged.append(touch)
+                    scratchChangedTouches.append(touch)
                 }
             }
         }
-        guard !fingerChanged.isEmpty else { return }
+        guard !scratchChangedTouches.isEmpty else { return }
 
         if action == Int32(PLUGGED_IN_TOUCH_CANCEL) {
-            let tsUs = Self.timestampToUs(event?.timestamp ?? fingerChanged[0].timestamp)
-            let cancelPt = PluggedInTouchFramePoint(
+            let tsUs = Self.timestampToUs(event?.timestamp ?? scratchChangedTouches[0].timestamp)
+            scratchFramePoints.removeAll(keepingCapacity: true)
+            scratchFramePoints.append(PluggedInTouchFramePoint(
                 id: 0,
                 x_pt: 0,
                 y_pt: 0,
                 phase: Int32(PLUGGED_IN_TOUCH_CANCEL)
-            )
-            activeFingerTouches.removeAll()
-            pointerIds.removeAll()
-            onTouchFrame?([cancelPt], tsUs)
+            ))
+            activeFingerTouches.removeAll(keepingCapacity: true)
+            pointerIds.removeAll(keepingCapacity: true)
+            onTouchFrame?(scratchFramePoints, tsUs)
             return
         }
 
-        // For 1-finger move, replay coalesced high-rate samples chronologically so Trackpad
-        // velocity curves see true inter-sample timing. For multi-finger moves, emit one atomic
-        // frame at the synchronized event timestamp so two-finger span never jitters.
+        // For 1-finger move, replay coalesced high-rate samples chronologically in one batch so
+        // Trackpad velocity curves see true inter-sample timing while applying the final viewport
+        // snapshot once. For multi-finger moves, emit one atomic frame at the synchronized event
+        // timestamp so two-finger span never jitters.
         if action == Int32(PLUGGED_IN_TOUCH_MOVE),
            activeFingerTouches.count == 1,
-           let sole = fingerChanged.first,
+           let sole = scratchChangedTouches.first,
            let coalesced = event?.coalescedTouches(for: sole),
            coalesced.count > 1 {
             let pid = pointerId(for: sole)
+            scratchCoalescedSamples.removeAll(keepingCapacity: true)
+            defer { scratchCoalescedSamples.removeAll(keepingCapacity: true) }
             for sample in coalesced {
                 let pt = sample.location(in: self)
-                let framePt = PluggedInTouchFramePoint(
-                    id: pid,
-                    x_pt: Float(pt.x),
-                    y_pt: Float(pt.y),
-                    phase: Int32(PLUGGED_IN_TOUCH_MOVE)
-                )
-                onTouchFrame?([framePt], Self.timestampToUs(sample.timestamp))
+                scratchCoalescedSamples.append((
+                    point: PluggedInTouchFramePoint(
+                        id: pid,
+                        x_pt: Float(pt.x),
+                        y_pt: Float(pt.y),
+                        phase: Int32(PLUGGED_IN_TOUCH_MOVE)
+                    ),
+                    tsUs: Self.timestampToUs(sample.timestamp)
+                ))
+            }
+            if let onCoalescedTouchBatch {
+                onCoalescedTouchBatch(scratchCoalescedSamples)
+            } else {
+                for entry in scratchCoalescedSamples {
+                    scratchFramePoints.removeAll(keepingCapacity: true)
+                    scratchFramePoints.append(entry.point)
+                    onTouchFrame?(scratchFramePoints, entry.tsUs)
+                }
             }
             return
         }
 
-        var frame: [PluggedInTouchFramePoint] = []
-        frame.reserveCapacity(maxTouchFingers)
+        scratchFramePoints.removeAll(keepingCapacity: true)
+        scratchIncludedIds.removeAll(keepingCapacity: true)
 
         // Put changed touches FIRST so an Up/Down is never dropped past the 5-contact FFI cap.
-        var included = Set<ObjectIdentifier>()
-        for touch in fingerChanged where frame.count < maxTouchFingers {
+        for touch in scratchChangedTouches where scratchFramePoints.count < Self.maxTouchFingers {
             let key = ObjectIdentifier(touch)
-            included.insert(key)
+            scratchIncludedIds.insert(key)
             let pt = touch.location(in: self)
-            frame.append(PluggedInTouchFramePoint(
+            scratchFramePoints.append(PluggedInTouchFramePoint(
                 id: pointerId(for: touch),
                 x_pt: Float(pt.x),
                 y_pt: Float(pt.y),
                 phase: action
             ))
         }
-        for (key, touch) in activeFingerTouches where !included.contains(key) && frame.count < maxTouchFingers {
+        for (key, touch) in activeFingerTouches where !scratchIncludedIds.contains(key) && scratchFramePoints.count < Self.maxTouchFingers {
             let pt = touch.location(in: self)
-            frame.append(PluggedInTouchFramePoint(
+            scratchFramePoints.append(PluggedInTouchFramePoint(
                 id: pointerId(for: touch),
                 x_pt: Float(pt.x),
                 y_pt: Float(pt.y),
@@ -473,17 +543,17 @@ public final class PluggedInMetalVideoView: UIView {
             ))
         }
 
-        let tsUs = Self.timestampToUs(event?.timestamp ?? fingerChanged[0].timestamp)
-        onTouchFrame?(frame, tsUs)
+        let tsUs = Self.timestampToUs(event?.timestamp ?? scratchChangedTouches[0].timestamp)
+        onTouchFrame?(scratchFramePoints, tsUs)
 
         if action == Int32(PLUGGED_IN_TOUCH_UP) {
-            for touch in fingerChanged {
+            for touch in scratchChangedTouches {
                 let key = ObjectIdentifier(touch)
                 activeFingerTouches.removeValue(forKey: key)
                 pointerIds.removeValue(forKey: key)
             }
             if activeFingerTouches.isEmpty {
-                pointerIds.removeAll()
+                pointerIds.removeAll(keepingCapacity: true)
             }
         }
     }

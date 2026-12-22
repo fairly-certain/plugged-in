@@ -27,6 +27,53 @@ public final class PluggedInViewportMath {
         return Float.floatToRawIntBits(state[IDX_FLAGS_BITS]);
     }
 
+    /** Accumulate masked one-shot viewport flags across batched historical touch samples. */
+    public static int accumulateOneShotFlags(int accumulatedFlags, int currentFlags, int oneShotMask) {
+        return accumulatedFlags | (currentFlags & oneShotMask);
+    }
+
+    /**
+     * {@code true} when a packed cursor word carries valid remote cursor coordinates
+     * (bit 41 {@code PACKED_BIT_HAS_POSITION} or bit 40 {@code PACKED_BIT_VISIBLE} set).
+     * Keeps hidden-without-position updates (such as {@code CursorUpdate::embedded_in_video(seq)})
+     * from feeding stale {@code (0, 0)} coordinates into Trackpad anchoring.
+     */
+    public static boolean hasValidCursorSnapshot(long packed) {
+        return ((packed >>> 41) & 1L) != 0L || ((packed >>> 40) & 1L) != 0L;
+    }
+
+    /** {@code true} when the packed cursor word requests drawing the local cursor overlay. */
+    public static boolean isCursorOverlayVisible(long packed) {
+        return ((packed >>> 40) & 1L) != 0L;
+    }
+
+    /**
+     * Gate remote mouse button events against the mapped video content rectangle: accept PRESS only
+     * inside the video rect, and always allow RELEASE for previously accepted buttons even when
+     * released outside (never emitting a stray release for a letterbox press).
+     */
+    public static boolean shouldForwardMouseButton(
+            boolean pressed, int wireButton, boolean insideVideoRect, int heldButtonMask) {
+        if (wireButton < 0 || wireButton >= 16) {
+            return false;
+        }
+        if (pressed) {
+            return insideVideoRect;
+        }
+        int bit = 1 << wireButton;
+        return (heldButtonMask & bit) != 0;
+    }
+
+    /** Return the updated held mouse button bitmask after deciding whether to forward an event. */
+    public static int nextHeldMouseButtonMask(
+            boolean pressed, int wireButton, boolean forwarded, int heldButtonMask) {
+        if (!forwarded || wireButton < 0 || wireButton >= 16) {
+            return heldButtonMask;
+        }
+        int bit = 1 << wireButton;
+        return pressed ? (heldButtonMask | bit) : (heldButtonMask & ~bit);
+    }
+
     /** Extract decoded video width from packed {@code (width << 32) | height}. */
     public static int unpackVideoWidth(long packed) {
         return (int) ((packed >>> 32) & 0xFFFF_FFFFL);

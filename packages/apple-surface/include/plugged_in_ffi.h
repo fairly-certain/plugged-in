@@ -302,6 +302,8 @@ uint8_t plugged_in_ios_push_camera_nv12(
 #define PLUGGED_IN_VIEWPORT_FLAG_PREDICTED_CURSOR (1u << 3)
 #define PLUGGED_IN_VIEWPORT_FLAG_TRANSFORM_CHANGED (1u << 4)
 #define PLUGGED_IN_VIEWPORT_FLAG_PINCH_ACTIVE (1u << 5)
+#define PLUGGED_IN_VIEWPORT_FLAG_REMOTE_POINTER_CLICK (1u << 6)
+#define PLUGGED_IN_VIEWPORT_FLAG_CONTINUOUS_TICK (1u << 7)
 
 typedef struct {
     float origin_x;

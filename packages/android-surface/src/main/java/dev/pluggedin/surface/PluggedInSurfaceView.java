@@ -58,6 +58,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object surfaceWaitLock = new Object();
+    private final Object pointerStateLock = new Object();
     private final AtomicBoolean vsyncScheduled = new AtomicBoolean(false);
 
     private final SurfaceView surfaceView;
@@ -85,12 +86,19 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
     private int videoWidth = 0;
     private int videoHeight = 0;
-    private long lastPackedVideoSize = 0L;
-    private long lastPackedCursor = 0L;
+    private volatile long lastPackedVideoSize = 0L;
+    private volatile long lastPackedCursor = 0L;
+    private volatile boolean hasReceivedCursor = false;
     private boolean cursorVisible = false;
+    private boolean activeFingerGesture = false;
     private float remoteCursorNormX = 0.5f;
     private float remoteCursorNormY = 0.5f;
     private int remoteCursorShape = 1;
+
+    // Guarded by pointerStateLock (read/updated on UI thread and cleared safely on detach).
+    private int heldMouseButtonMask = 0;
+    private boolean heldStylusDown = false;
+    private int heldStylusPointerId = -1;
 
     private float insetTopDp = 0f;
     private float insetBottomDp = 0f;
@@ -106,6 +114,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     private boolean lastNotifiedPinching = false;
     private float lastNotifiedZoom = 1f;
     private OnViewportChangeListener viewportListener;
+    private Runnable remotePointerActionListener;
 
     private int touchMode = PluggedInNativeBridge.TOUCH_MODE_DIRECT;
 
@@ -113,25 +122,39 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         @Override
         public void doFrame(long frameTimeNanos) {
             vsyncScheduled.set(false);
-            PluggedInViewerSession s = session;
-            long gen = sessionGeneration;
-            if (s != null && gen != 0L && PluggedInNativeBridge.isLoaded()) {
-                s.withActiveHandleIfGeneration(gen, h -> {
+            final PluggedInViewerSession expectedSession = session;
+            final long expectedGen = sessionGeneration;
+            if (expectedSession != null && expectedGen != 0L && PluggedInNativeBridge.isLoaded()) {
+                expectedSession.withActiveHandleIfGeneration(expectedGen, h -> {
                     PluggedInNativeBridge.notifyVsync(h, 0, frameTimeNanos);
                     long packedSize = PluggedInNativeBridge.getVideoSizePacked(h);
-                    if (packedSize != 0L && packedSize != lastPackedVideoSize) {
+                    if (packedSize != 0L
+                            && packedSize != lastPackedVideoSize
+                            && session == expectedSession
+                            && sessionGeneration == expectedGen) {
                         lastPackedVideoSize = packedSize;
                         final int vw = PluggedInViewportMath.unpackVideoWidth(packedSize);
                         final int vh = PluggedInViewportMath.unpackVideoHeight(packedSize);
                         if (vw > 0 && vh > 0) {
-                            mainHandler.post(() -> setVideoSize(vw, vh));
+                            mainHandler.post(() -> {
+                                if (session == expectedSession && sessionGeneration == expectedGen) {
+                                    setVideoSize(vw, vh);
+                                }
+                            });
                         }
                     }
                     long packed = PluggedInNativeBridge.getCursorPacked(h);
-                    if (packed != lastPackedCursor) {
+                    if ((!hasReceivedCursor || packed != lastPackedCursor)
+                            && session == expectedSession
+                            && sessionGeneration == expectedGen) {
                         lastPackedCursor = packed;
+                        hasReceivedCursor = true;
                         final long cursorBits = packed;
-                        mainHandler.post(() -> applyRemoteCursorUpdate(cursorBits));
+                        mainHandler.post(() -> {
+                            if (session == expectedSession && sessionGeneration == expectedGen) {
+                                applyRemoteCursorUpdate(cursorBits);
+                            }
+                        });
                     }
                 });
             }
@@ -174,14 +197,18 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         surfaceView.setPivotX(0f);
         surfaceView.setPivotY(0f);
         surfaceView.getHolder().addCallback(this);
+        // Use explicit physical Gravity.LEFT so RTL locales never flip the (0, 0) transform origin.
         addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.TOP | Gravity.START));
+                Gravity.TOP | Gravity.LEFT));
 
         cursorView = new PluggedInCursorOverlayView(context);
         int cursorPx = cursorView.getCursorSizePx();
-        addView(cursorView, new FrameLayout.LayoutParams(cursorPx, cursorPx));
+        addView(cursorView, new FrameLayout.LayoutParams(
+                cursorPx,
+                cursorPx,
+                Gravity.TOP | Gravity.LEFT));
 
         // Attach touch and generic motion listeners on the container (NOT surfaceView) to avoid
         // coordinate feedback loops while panning/scaling and to make the letterbox usable as a
@@ -271,6 +298,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     @Override
     protected void onDetachedFromWindow() {
         stopViewportTick();
+        releaseHeldPointerInputs(session, sessionGeneration);
         super.onDetachedFromWindow();
     }
 
@@ -279,6 +307,23 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         this.viewportListener = listener;
         if (listener != null) {
             listener.onViewportChanged(appliedZoom, appliedZoom > 1.001f, lastNotifiedPinching);
+        }
+    }
+
+    /**
+     * Register a callback invoked on the UI thread whenever a remote pointer click is accepted
+     * (mouse button press inside the video rect, stylus down inside the video rect, or
+     * {@link PluggedInNativeBridge#VIEWPORT_FLAG_REMOTE_POINTER_CLICK}). Never invoked for local
+     * pinch, pan, or hover.
+     */
+    public void setOnRemotePointerActionListener(Runnable listener) {
+        this.remotePointerActionListener = listener;
+    }
+
+    private void notifyRemotePointerAction() {
+        Runnable listener = this.remotePointerActionListener;
+        if (listener != null) {
+            listener.run();
         }
     }
 
@@ -346,6 +391,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
     /** Cancel any active touch gesture and release held buttons/scroll cleanly. */
     public void cancelViewportGesture() {
+        activeFingerGesture = false;
         if (viewportHandle == 0L) {
             return;
         }
@@ -466,6 +512,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         session = newSession;
         sessionGeneration = generation;
         lastPackedCursor = 0L;
+        hasReceivedCursor = false;
         lastPackedVideoSize = 0L;
         final int mode = touchMode;
         newSession.withActiveHandleIfGeneration(
@@ -491,6 +538,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
      */
     void detachSession() {
         cancelViewportGesture();
+        releaseHeldPointerInputs(session, sessionGeneration);
         session = null;
         sessionGeneration = 0L;
         vsyncScheduled.set(false);
@@ -501,11 +549,16 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         if (vh != null) {
             vh.post(() -> Choreographer.getInstance().removeFrameCallback(vsyncCallback));
         }
+        final PluggedInViewerSession expectedSession = null;
+        final long expectedGen = 0L;
         mainHandler.post(() -> {
-            lastPackedCursor = 0L;
-            lastPackedVideoSize = 0L;
-            cursorVisible = false;
-            cursorView.hide();
+            if (session == expectedSession && sessionGeneration == expectedGen) {
+                lastPackedCursor = 0L;
+                hasReceivedCursor = false;
+                lastPackedVideoSize = 0L;
+                cursorVisible = false;
+                cursorView.hide();
+            }
         });
     }
 
@@ -668,6 +721,10 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     }
 
     private void applyViewportSnapshot() {
+        applyViewportSnapshot(PluggedInViewportMath.unpackFlags(vpState));
+    }
+
+    private void applyViewportSnapshot(int flags) {
         float fitWPx = PluggedInViewportMath.dpToPx(vpState[PluggedInViewportMath.IDX_FIT_W], density);
         float fitHPx = PluggedInViewportMath.dpToPx(vpState[PluggedInViewportMath.IDX_FIT_H], density);
         float originXPx = PluggedInViewportMath.dpToPx(vpState[PluggedInViewportMath.IDX_ORIGIN_X], density);
@@ -675,7 +732,6 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         float contentWPx = PluggedInViewportMath.dpToPx(vpState[PluggedInViewportMath.IDX_CONTENT_W], density);
         float contentHPx = PluggedInViewportMath.dpToPx(vpState[PluggedInViewportMath.IDX_CONTENT_H], density);
         float zoom = Math.max(1f, vpState[PluggedInViewportMath.IDX_ZOOM]);
-        int flags = PluggedInViewportMath.unpackFlags(vpState);
 
         if (fitWPx >= 1f && fitHPx >= 1f) {
             int targetFitW = Math.max(1, Math.round(fitWPx));
@@ -684,10 +740,10 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             // Resize LayoutParams ONLY when base aspect-fit size changes (rotation / aspect change),
             // NEVER during pinch/pan zoom!
             if (lp.width != targetFitW || lp.height != targetFitH
-                    || lp.gravity != (Gravity.TOP | Gravity.START)) {
+                    || lp.gravity != (Gravity.TOP | Gravity.LEFT)) {
                 lp.width = targetFitW;
                 lp.height = targetFitH;
-                lp.gravity = Gravity.TOP | Gravity.START;
+                lp.gravity = Gravity.TOP | Gravity.LEFT;
                 surfaceView.setLayoutParams(lp);
             }
 
@@ -709,6 +765,10 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
         if ((flags & PluggedInNativeBridge.VIEWPORT_FLAG_HAPTIC) != 0) {
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        }
+
+        if ((flags & PluggedInNativeBridge.VIEWPORT_FLAG_REMOTE_POINTER_CLICK) != 0) {
+            notifyRemotePointerAction();
         }
 
         boolean needsTick = (flags & PluggedInNativeBridge.VIEWPORT_FLAG_NEEDS_TICK) != 0;
@@ -748,8 +808,11 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
     }
 
     private void applyRemoteCursorUpdate(long packed) {
-        cursorVisible = ((packed >>> 40) & 1L) != 0L;
-        if (cursorVisible) {
+        cursorVisible = PluggedInViewportMath.isCursorOverlayVisible(packed);
+        // Sync cursor coordinates into the viewport whenever valid coordinates are present
+        // (even if the overlay is hidden for host-composited cursors), while still applying
+        // visibility changes for sentinel 0L and hidden-without-position updates.
+        if (PluggedInViewportMath.hasValidCursorSnapshot(packed)) {
             int xQ16 = (int) (packed & 0xFFFFL);
             int yQ16 = (int) ((packed >>> 16) & 0xFFFFL);
             remoteCursorShape = (int) ((packed >>> 32) & 0xFFL);
@@ -829,10 +892,10 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             fitW = Math.max(1, (int) Math.round(containerH * videoAspect));
         }
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
-        if (lp.width != fitW || lp.height != fitH || lp.gravity != (Gravity.TOP | Gravity.START)) {
+        if (lp.width != fitW || lp.height != fitH || lp.gravity != (Gravity.TOP | Gravity.LEFT)) {
             lp.width = fitW;
             lp.height = fitH;
-            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
             surfaceView.setLayoutParams(lp);
         }
         float ox = (containerW - fitW) * 0.5f;
@@ -853,6 +916,201 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         float w = appliedContentWPx > 0f ? appliedContentWPx : surfaceView.getWidth();
         float h = appliedContentHPx > 0f ? appliedContentHPx : surfaceView.getHeight();
         return PluggedInViewportMath.inverseMapPixelToNorm(xPx, yPx, left, top, w, h, normScratch);
+    }
+
+    private static int mapMouseButtonToWire(int androidButton) {
+        switch (androidButton) {
+            case MotionEvent.BUTTON_PRIMARY:
+            case MotionEvent.BUTTON_STYLUS_PRIMARY:
+                return 0;
+            case MotionEvent.BUTTON_SECONDARY:
+            case MotionEvent.BUTTON_STYLUS_SECONDARY:
+                return 1;
+            case MotionEvent.BUTTON_TERTIARY:
+                return 2;
+            case MotionEvent.BUTTON_BACK:
+                return 3;
+            case MotionEvent.BUTTON_FORWARD:
+                return 4;
+            default:
+                return -1;
+        }
+    }
+
+    private void releaseHeldPointerInputs(PluggedInViewerSession targetSession, long targetGen) {
+        final int mouseMask;
+        final boolean stylusDown;
+        synchronized (pointerStateLock) {
+            mouseMask = heldMouseButtonMask;
+            stylusDown = heldStylusDown;
+            heldMouseButtonMask = 0;
+            heldStylusDown = false;
+            heldStylusPointerId = -1;
+        }
+        if (targetSession != null && targetGen != 0L && (mouseMask != 0 || stylusDown)) {
+            final long tsUs = currentTimestampUs();
+            targetSession.withActiveHandleIfGeneration(targetGen, h -> {
+                int mask = mouseMask;
+                while (mask != 0) {
+                    int wireBtn = Integer.numberOfTrailingZeros(mask);
+                    mask &= mask - 1;
+                    PluggedInNativeBridge.sendMouseButton(h, wireBtn, false, tsUs);
+                }
+                if (stylusDown) {
+                    PluggedInNativeBridge.sendMouseButton(h, 0, false, tsUs);
+                }
+            });
+        }
+    }
+
+    private int findActiveOrAnyStylusPointerIndex(MotionEvent event) {
+        final boolean down;
+        final int heldId;
+        synchronized (pointerStateLock) {
+            down = heldStylusDown;
+            heldId = heldStylusPointerId;
+        }
+        if (down && heldId != -1) {
+            int heldIdx = event.findPointerIndex(heldId);
+            if (heldIdx >= 0) {
+                return heldIdx;
+            }
+        }
+        final int count = event.getPointerCount();
+        for (int i = 0; i < count; i++) {
+            int toolType = event.getToolType(i);
+            if (toolType == MotionEvent.TOOL_TYPE_STYLUS
+                    || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int resolveStylusPointerIndex(MotionEvent event, int fallbackIndex) {
+        final int heldId;
+        synchronized (pointerStateLock) {
+            heldId = heldStylusPointerId;
+        }
+        if (heldId != -1) {
+            int idx = event.findPointerIndex(heldId);
+            if (idx >= 0) {
+                return idx;
+            }
+        }
+        return Math.max(0, Math.min(fallbackIndex, event.getPointerCount() - 1));
+    }
+
+    private boolean handleStylusTouch(MotionEvent event, int stylusPointerIndex) {
+        final int action = event.getActionMasked();
+        final int actionIndex = event.getActionIndex();
+        final long tsUs = event.getEventTime() * 1000L;
+        final PluggedInViewerSession s = session;
+        final long gen = sessionGeneration;
+        if (s == null || gen == 0L) {
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_POINTER_UP) {
+                synchronized (pointerStateLock) {
+                    if (action != MotionEvent.ACTION_POINTER_UP
+                            || event.getPointerId(actionIndex) == heldStylusPointerId) {
+                        heldStylusDown = false;
+                        heldStylusPointerId = -1;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_MOVE) {
+            s.withActiveHandleIfGeneration(gen, h -> {
+                final int moveIdx = resolveStylusPointerIndex(event, stylusPointerIndex);
+                final int historySize = event.getHistorySize();
+                for (int hist = 0; hist < historySize; hist++) {
+                    if (mapContainerPointToNorm(
+                            event.getHistoricalX(moveIdx, hist),
+                            event.getHistoricalY(moveIdx, hist))) {
+                        PluggedInNativeBridge.sendPointerMove(
+                                h,
+                                normScratch[0],
+                                normScratch[1],
+                                event.getHistoricalEventTime(hist) * 1000L);
+                    }
+                }
+                if (mapContainerPointToNorm(event.getX(moveIdx), event.getY(moveIdx))) {
+                    PluggedInNativeBridge.sendPointerMove(h, normScratch[0], normScratch[1], tsUs);
+                }
+            });
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_DOWN
+                || (action == MotionEvent.ACTION_POINTER_DOWN && actionIndex == stylusPointerIndex)) {
+            final int downIdx = (action == MotionEvent.ACTION_POINTER_DOWN) ? actionIndex : stylusPointerIndex;
+            final int downPointerId = event.getPointerId(downIdx);
+            boolean clicked = Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
+                if (mapContainerPointToNorm(event.getX(downIdx), event.getY(downIdx))) {
+                    PluggedInNativeBridge.sendPointerMove(h, normScratch[0], normScratch[1], tsUs);
+                    boolean shouldPress;
+                    synchronized (pointerStateLock) {
+                        shouldPress = !heldStylusDown;
+                        if (shouldPress) {
+                            heldStylusDown = true;
+                            heldStylusPointerId = downPointerId;
+                        }
+                    }
+                    if (shouldPress) {
+                        PluggedInNativeBridge.sendMouseButton(h, 0, true, tsUs);
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            }, Boolean.FALSE));
+            if (clicked) {
+                notifyRemotePointerAction();
+            }
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
+            final int releaseIdx = (action == MotionEvent.ACTION_POINTER_UP) ? actionIndex : 0;
+            final int releasedId = event.getPointerId(releaseIdx);
+            s.withActiveHandleIfGeneration(gen, h -> {
+                boolean shouldRelease;
+                synchronized (pointerStateLock) {
+                    shouldRelease = heldStylusDown
+                            && (action == MotionEvent.ACTION_UP || releasedId == heldStylusPointerId);
+                    if (shouldRelease) {
+                        heldStylusDown = false;
+                        heldStylusPointerId = -1;
+                    }
+                }
+                if (shouldRelease) {
+                    if (mapContainerPointToNorm(event.getX(releaseIdx), event.getY(releaseIdx))) {
+                        PluggedInNativeBridge.sendPointerMove(h, normScratch[0], normScratch[1], tsUs);
+                    }
+                    PluggedInNativeBridge.sendMouseButton(h, 0, false, tsUs);
+                }
+            });
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_CANCEL) {
+            s.withActiveHandleIfGeneration(gen, h -> {
+                boolean shouldRelease;
+                synchronized (pointerStateLock) {
+                    shouldRelease = heldStylusDown;
+                    heldStylusDown = false;
+                    heldStylusPointerId = -1;
+                }
+                if (shouldRelease) {
+                    PluggedInNativeBridge.sendMouseButton(h, 0, false, tsUs);
+                }
+            });
+            return true;
+        }
+
+        return true;
     }
 
     private boolean handleGenericMotion(View view, MotionEvent event) {
@@ -890,17 +1148,33 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
         }
         if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
             final boolean pressed = (action == MotionEvent.ACTION_BUTTON_PRESS);
-            final int btn = event.getActionButton();
-            final int wireBtn = (btn == MotionEvent.BUTTON_SECONDARY) ? 1
-                    : (btn == MotionEvent.BUTTON_TERTIARY) ? 2 : 0;
-            return Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
-                if (mapContainerPointToNorm(event.getX(), event.getY())) {
-                    PluggedInNativeBridge.sendPointerMove(
-                            h, normScratch[0], normScratch[1], event.getEventTime() * 1000L);
+            final int wireBtn = mapMouseButtonToWire(event.getActionButton());
+            if (wireBtn < 0) {
+                return false;
+            }
+            final long tsUs = event.getEventTime() * 1000L;
+            boolean acceptedPress = Boolean.TRUE.equals(s.withActiveHandleIfGeneration(gen, h -> {
+                final boolean inside = mapContainerPointToNorm(event.getX(), event.getY());
+                final boolean shouldForward;
+                synchronized (pointerStateLock) {
+                    shouldForward = PluggedInViewportMath.shouldForwardMouseButton(
+                            pressed, wireBtn, inside, heldMouseButtonMask);
+                    heldMouseButtonMask = PluggedInViewportMath.nextHeldMouseButtonMask(
+                            pressed, wireBtn, shouldForward, heldMouseButtonMask);
                 }
-                PluggedInNativeBridge.sendMouseButton(h, wireBtn, pressed, event.getEventTime() * 1000L);
-                return Boolean.TRUE;
+                if (!shouldForward) {
+                    return Boolean.FALSE;
+                }
+                if (inside) {
+                    PluggedInNativeBridge.sendPointerMove(h, normScratch[0], normScratch[1], tsUs);
+                }
+                PluggedInNativeBridge.sendMouseButton(h, wireBtn, pressed, tsUs);
+                return Boolean.valueOf(pressed);
             }, Boolean.FALSE));
+            if (acceptedPress) {
+                notifyRemotePointerAction();
+            }
+            return true;
         }
         return false;
     }
@@ -911,26 +1185,44 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             return true;
         }
 
-        // Physical mouse drag/press arrives via both ACTION_BUTTON_PRESS (generic motion) and
-        // onTouch (TOOL_TYPE_MOUSE). Forward pointer movement only here so clicks are never doubled,
-        // and release held inputs cleanly on ACTION_CANCEL.
-        if (event.getPointerCount() > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
-            PluggedInViewerSession s = session;
-            long gen = sessionGeneration;
-            int mouseAction = event.getActionMasked();
-            if (s != null && gen != 0L) {
-                if (mouseAction == MotionEvent.ACTION_MOVE) {
+        if (event.getPointerCount() > 0) {
+            final int primaryToolType = event.getToolType(0);
+            // Physical mouse drag/press arrives via both ACTION_BUTTON_PRESS (generic motion) and
+            // onTouch (TOOL_TYPE_MOUSE). Forward pointer movement only here so clicks are never
+            // doubled, and release held inputs cleanly on ACTION_CANCEL.
+            if (primaryToolType == MotionEvent.TOOL_TYPE_MOUSE) {
+                PluggedInViewerSession s = session;
+                long gen = sessionGeneration;
+                int mouseAction = event.getActionMasked();
+                if (mouseAction == MotionEvent.ACTION_CANCEL) {
+                    synchronized (pointerStateLock) {
+                        heldMouseButtonMask = 0;
+                        heldStylusDown = false;
+                        heldStylusPointerId = -1;
+                    }
+                    if (s != null && gen != 0L) {
+                        s.withActiveHandleIfGeneration(gen, PluggedInNativeBridge::releaseAll);
+                    }
+                } else if (mouseAction == MotionEvent.ACTION_MOVE && s != null && gen != 0L) {
                     s.withActiveHandleIfGeneration(gen, h -> {
                         if (mapContainerPointToNorm(event.getX(), event.getY())) {
                             PluggedInNativeBridge.sendPointerMove(
                                     h, normScratch[0], normScratch[1], event.getEventTime() * 1000L);
                         }
                     });
-                } else if (mouseAction == MotionEvent.ACTION_CANCEL) {
-                    s.withActiveHandleIfGeneration(gen, PluggedInNativeBridge::releaseAll);
                 }
+                return true;
             }
-            return true;
+            // Route stylus/eraser explicitly as direct pointer input (even when arriving as a
+            // secondary pointer behind a resting palm/finger) so it never falls into finger
+            // pinch/trackpad arbitration.
+            final int stylusIndex = findActiveOrAnyStylusPointerIndex(event);
+            if (stylusIndex >= 0) {
+                if (activeFingerGesture) {
+                    cancelViewportGesture();
+                }
+                return handleStylusTouch(event, stylusIndex);
+            }
         }
 
         if (viewportHandle == 0L) {
@@ -939,6 +1231,7 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
 
         final int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_CANCEL) {
+            activeFingerGesture = false;
             touchIds[0] = 0;
             touchXs[0] = 0f;
             touchYs[0] = 0f;
@@ -955,7 +1248,12 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             return true;
         }
 
+        activeFingerGesture = (action != MotionEvent.ACTION_UP);
+
         if (action == MotionEvent.ACTION_MOVE) {
+            final int oneShotMask = PluggedInNativeBridge.VIEWPORT_FLAG_HAPTIC
+                    | PluggedInNativeBridge.VIEWPORT_FLAG_REMOTE_POINTER_CLICK;
+            int accumulatedOneShotFlags = 0;
             final int historySize = event.getHistorySize();
             for (int hist = 0; hist < historySize; hist++) {
                 for (int i = 0; i < pointerCount; i++) {
@@ -968,6 +1266,10 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
                 withOptionalSessionHandle(h -> PluggedInNativeBridge.viewportTouchFrame(
                         viewportHandle, h, touchIds, touchXs, touchYs, touchPhases,
                         pointerCount, histTsUs, vpState));
+                accumulatedOneShotFlags = PluggedInViewportMath.accumulateOneShotFlags(
+                        accumulatedOneShotFlags,
+                        PluggedInViewportMath.unpackFlags(vpState),
+                        oneShotMask);
             }
             for (int i = 0; i < pointerCount; i++) {
                 touchIds[i] = event.getPointerId(i) & 0xFFFF;
@@ -979,7 +1281,8 @@ public final class PluggedInSurfaceView extends FrameLayout implements SurfaceHo
             withOptionalSessionHandle(h -> PluggedInNativeBridge.viewportTouchFrame(
                     viewportHandle, h, touchIds, touchXs, touchYs, touchPhases,
                     pointerCount, tsUs, vpState));
-            applyViewportSnapshot();
+            int finalFlags = PluggedInViewportMath.unpackFlags(vpState) | accumulatedOneShotFlags;
+            applyViewportSnapshot(finalFlags);
             return true;
         }
 

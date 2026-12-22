@@ -125,6 +125,8 @@ private struct PendingFrame {
     let width: Int
     let height: Int
     let surface: UseCountedIOSurface
+    let generation: UInt64
+    let sessionGeneration: UInt64?
 }
 
 /// Last successfully bound frame retained for zero-latency static redraws on pinch/pan/rotation.
@@ -135,6 +137,8 @@ private struct RetainedFrame {
     let yTex: MTLTexture
     let uvTex: MTLTexture
     let colorParams: SIMD4<Float>
+    let generation: UInt64
+    let sessionGeneration: UInt64?
 }
 
 /// Pure NDC quad calculation exposed for unit testing.
@@ -185,6 +189,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
     private let lock = NSLock()
     private weak var metalLayer: CAMetalLayer?
+    private var sessionGeneration: UInt64 = 0
     private var pendingFrame: PendingFrame?
     private var retainedFrame: RetainedFrame?
     private var staticRedrawPending = false
@@ -192,14 +197,91 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     private var currentVideoSize: CGSize = .zero
     private var viewportRectOverride: CGRect?
     private var viewportContentsScale: CGFloat = 1.0
+    private var lastSampleScaleRatio: Float?
 
     /// Invoked asynchronously from `CAMetalDrawable.addPresentedHandler` for newly decoded frames
     /// only (never for static zoom/pan/rotation redraws).
     var onFramePresented: ((UInt32, Double) -> Void)?
+    /// Session-tagged variant of `onFramePresented` so callers can reject delayed callbacks from
+    /// stopped sessions.
+    var onFramePresentedWithSession: ((UInt64?, UInt32, Double) -> Void)?
     /// Invoked if an unrendered pending frame is coalesced by a newer frame during a burst.
     var onFrameOverwritten: ((UInt32) -> Void)?
+    /// Session-tagged variant of `onFrameOverwritten`.
+    var onFrameOverwrittenWithSession: ((UInt64?, UInt32) -> Void)?
     /// Invoked when the incoming video resolution changes (`(width, height)` in pixels).
     var onVideoSizeChanged: ((Int, Int) -> Void)?
+    /// Session-tagged variant of `onVideoSizeChanged` so callers can reject delayed callbacks
+    /// from stopped sessions.
+    var onVideoSizeChangedWithSession: ((UInt64?, Int, Int) -> Void)?
+    /// Testing hook invoked when a committed Metal command buffer completes (`true` for static
+    /// redraw, `false` for newly decoded video frame).
+    var onDrawCompletedForTesting: ((Bool) -> Void)?
+    /// Testing hook invoked on `renderQueue` after texture binding and before re-checking
+    /// `sessionGeneration` to retain/present a frame.
+    var onBeforeRetainForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked inside `addScheduledHandler` right before re-checking
+    /// `sessionGeneration` and calling `drawable.present()`.
+    var onBeforeScheduledPresentForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked when `addScheduledHandler` skips `drawable.present()` because
+    /// `sessionGeneration` advanced before scheduling.
+    var onPresentSkippedForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked right before `drawable.present()` is called inside
+    /// `addScheduledHandler`.
+    var onPresentCalledForTesting: ((UInt64) -> Void)?
+
+    var hasRetainedFrameForTesting: Bool {
+        lock.lock()
+        let hasRetained = retainedFrame != nil
+        lock.unlock()
+        return hasRetained
+    }
+
+    var currentContentsScaleForTesting: CGFloat {
+        lock.lock()
+        let scale = viewportContentsScale
+        lock.unlock()
+        return scale
+    }
+
+    var lastSampleScaleRatioForTesting: Float? {
+        lock.lock()
+        let ratio = lastSampleScaleRatio
+        lock.unlock()
+        return ratio
+    }
+
+    func currentGeneration() -> UInt64 {
+        lock.lock()
+        let gen = sessionGeneration
+        lock.unlock()
+        return gen
+    }
+
+    func waitForIdleForTesting() {
+        renderQueue.sync {}
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        let matches = (sessionGeneration == generation)
+        lock.unlock()
+        return matches
+    }
+
+    private func emitFramePresented(
+        frameId: UInt32,
+        presentedTime: Double,
+        sessionGeneration: UInt64?
+    ) {
+        onFramePresented?(frameId, presentedTime)
+        onFramePresentedWithSession?(sessionGeneration, frameId, presentedTime)
+    }
+
+    private func emitFrameOverwritten(frameId: UInt32, sessionGeneration: UInt64?) {
+        onFrameOverwritten?(frameId)
+        onFrameOverwrittenWithSession?(sessionGeneration, frameId)
+    }
 
     private static func makeShaderLibrary(device: MTLDevice) -> MTLLibrary? {
         let key = ObjectIdentifier(device)
@@ -263,7 +345,16 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         layer.allowsNextDrawableTimeout = true
 
         lock.lock()
-        self.metalLayer = layer
+        if self.metalLayer !== layer {
+            // Do not advance `sessionGeneration` here: SwiftUI may recreate the Metal view
+            // mid-session while a live session's callback context holds its `rendererGeneration`.
+            // Session boundaries advance `sessionGeneration` via `clearRetainedFrame()`.
+            retainedFrame = nil
+            pendingFrame = nil
+            staticRedrawPending = false
+            currentVideoSize = .zero
+            self.metalLayer = layer
+        }
         lock.unlock()
     }
 
@@ -277,6 +368,31 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let hasRetained = retainedFrame != nil
         var shouldSchedule = false
         if hasRetained {
+            staticRedrawPending = true
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+    }
+
+    /// Update the display backing scale without changing the logical viewport rectangle,
+    /// scheduling a coalesced static redraw if a retained frame is present.
+    func setViewportContentsScale(_ contentsScale: CGFloat) {
+        guard contentsScale > 0 else { return }
+        lock.lock()
+        let scaleChanged = viewportContentsScale != contentsScale
+        viewportContentsScale = contentsScale
+        let hasRetained = retainedFrame != nil
+        var shouldSchedule = false
+        if scaleChanged && hasRetained {
             staticRedrawPending = true
             if !drainScheduled {
                 drainScheduled = true
@@ -314,28 +430,48 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
     }
 
-    /// Clear the retained static frame (for example when stopping a session).
-    func clearRetainedFrame() {
+    /// Clear the retained static frame and advance `sessionGeneration` so any in-flight frame
+    /// bind or presentation callback from the previous session is discarded.
+    @discardableResult
+    func clearRetainedFrame() -> UInt64 {
         lock.lock()
+        sessionGeneration &+= 1
+        let nextGeneration = sessionGeneration
         retainedFrame = nil
         pendingFrame = nil
         staticRedrawPending = false
+        currentVideoSize = .zero
         lock.unlock()
+        return nextGeneration
     }
 
     /// Enqueue a newly decoded `IOSurface` (already retained by caller) using latest-frame-wins
     /// coalescing so the Rust decode thread never blocks on GPU drawable availability.
-    func enqueueFrame(frameId: UInt32, width: Int, height: Int, iosurface: IOSurfaceRef) {
+    func enqueueFrame(
+        frameId: UInt32,
+        width: Int,
+        height: Int,
+        iosurface: IOSurfaceRef,
+        sessionGeneration externalSessionGeneration: UInt64? = nil,
+        expectedRendererGeneration: UInt64? = nil
+    ) {
         let counted = UseCountedIOSurface(iosurface)
         let newSize = CGSize(width: width, height: height)
 
         lock.lock()
-        let overwrittenId = pendingFrame?.frameId
+        if let expectedRendererGeneration, expectedRendererGeneration != sessionGeneration {
+            lock.unlock()
+            return
+        }
+        let gen = sessionGeneration
+        let overwrittenFrame = pendingFrame
         pendingFrame = PendingFrame(
             frameId: frameId,
             width: width,
             height: height,
-            surface: counted
+            surface: counted,
+            generation: gen,
+            sessionGeneration: externalSessionGeneration
         )
         let sizeChanged = currentVideoSize != newSize
         currentVideoSize = newSize
@@ -345,11 +481,20 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
         lock.unlock()
 
-        if let overwrittenId {
-            onFrameOverwritten?(overwrittenId)
+        if let overwrittenFrame {
+            emitFrameOverwritten(
+                frameId: overwrittenFrame.frameId,
+                sessionGeneration: overwrittenFrame.sessionGeneration
+            )
         }
         if sizeChanged {
-            onVideoSizeChanged?(width, height)
+            let frameGen = gen
+            let sessionGen = externalSessionGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentGeneration(frameGen) else { return }
+                self.onVideoSizeChanged?(width, height)
+                self.onVideoSizeChangedWithSession?(sessionGen, width, height)
+            }
         }
 
         if shouldSchedule {
@@ -393,6 +538,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     private func drainPendingWork() {
         while true {
             lock.lock()
+            let currentGen = sessionGeneration
             let nextFrame = pendingFrame
             pendingFrame = nil
             let shouldRedrawStatic = (nextFrame == nil) && staticRedrawPending
@@ -403,6 +549,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             let existingRetained = retainedFrame
             let overrideRect = viewportRectOverride
             let contentsScale = viewportContentsScale
+            let beforeRetainHook = onBeforeRetainForTesting
             if nextFrame == nil && !shouldRedrawStatic {
                 drainScheduled = false
                 lock.unlock()
@@ -412,22 +559,42 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
             guard let layer else { continue }
             if let frame = nextFrame {
+                guard frame.generation == currentGen else {
+                    continue
+                }
                 if let bound = bindTextures(for: frame) {
+                    beforeRetainHook?(frame.generation)
+                    // Re-check generation under lock BEFORE saving retainedFrame or presenting.
                     lock.lock()
+                    guard sessionGeneration == frame.generation else {
+                        lock.unlock()
+                        continue
+                    }
                     retainedFrame = bound
+                    let latestOverrideRect = viewportRectOverride
+                    let latestContentsScale = viewportContentsScale
                     lock.unlock()
+
                     render(
                         retained: bound,
                         frameId: frame.frameId,
                         isStaticRedraw: false,
                         to: layer,
-                        overrideRect: overrideRect,
-                        contentsScale: contentsScale
+                        overrideRect: latestOverrideRect,
+                        contentsScale: latestContentsScale
                     )
                 } else {
-                    onFrameOverwritten?(frame.frameId)
+                    if isCurrentGeneration(frame.generation) {
+                        emitFrameOverwritten(
+                            frameId: frame.frameId,
+                            sessionGeneration: frame.sessionGeneration
+                        )
+                    }
                 }
             } else if shouldRedrawStatic, let bound = existingRetained {
+                guard bound.generation == currentGen else {
+                    continue
+                }
                 render(
                     retained: bound,
                     frameId: 0,
@@ -519,7 +686,9 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             surface: frame.surface,
             yTex: yTex,
             uvTex: uvTex,
-            colorParams: colorParams
+            colorParams: colorParams,
+            generation: frame.generation,
+            sessionGeneration: frame.sessionGeneration
         )
     }
 
@@ -531,12 +700,18 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         overrideRect: CGRect?,
         contentsScale: CGFloat
     ) {
+        guard isCurrentGeneration(retained.generation) else {
+            return
+        }
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
               let drawable = layer.nextDrawable(),
               let commandBuffer = commandQueue.makeCommandBuffer()
         else {
-            if !isStaticRedraw {
-                onFrameOverwritten?(frameId)
+            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
+                emitFrameOverwritten(
+                    frameId: frameId,
+                    sessionGeneration: retained.sessionGeneration
+                )
             }
             return
         }
@@ -548,8 +723,11 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
-            if !isStaticRedraw {
-                onFrameOverwritten?(frameId)
+            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
+                emitFrameOverwritten(
+                    frameId: frameId,
+                    sessionGeneration: retained.sessionGeneration
+                )
             }
             return
         }
@@ -610,27 +788,66 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
+        // Re-check generation right before presenting or committing so a cleared session never
+        // presents or records presentation telemetry.
+        guard isCurrentGeneration(retained.generation) else {
+            return
+        }
+
+        let frameGen = retained.generation
+        let expectedSessionGen = retained.sessionGeneration
+
+        lock.lock()
+        lastSampleScaleRatio = scaleRatio
+        let drawCompletedForTesting = self.onDrawCompletedForTesting
+        let beforeScheduledPresentForTesting = self.onBeforeScheduledPresentForTesting
+        let presentSkippedForTesting = self.onPresentSkippedForTesting
+        let presentCalledForTesting = self.onPresentCalledForTesting
+        lock.unlock()
+
         // Keep the use-counted IOSurface alive until the GPU finishes reading it.
         let heldSurface = retained.surface
         commandBuffer.addCompletedHandler { _ in
             withExtendedLifetime(heldSurface) {}
+            drawCompletedForTesting?(isStaticRedraw)
         }
 
         if !isStaticRedraw {
-            let presentedCallback = self.onFramePresented
             #if !targetEnvironment(simulator)
-            drawable.addPresentedHandler { presentedDrawable in
-                presentedCallback?(frameId, presentedDrawable.presentedTime)
+            drawable.addPresentedHandler { [weak self] presentedDrawable in
+                guard let self, self.isCurrentGeneration(frameGen) else { return }
+                self.emitFramePresented(
+                    frameId: frameId,
+                    presentedTime: presentedDrawable.presentedTime,
+                    sessionGeneration: expectedSessionGen
+                )
             }
             #else
-            commandBuffer.addCompletedHandler { _ in
-                presentedCallback?(frameId, CACurrentMediaTime())
+            commandBuffer.addCompletedHandler { [weak self] _ in
+                guard let self, self.isCurrentGeneration(frameGen) else { return }
+                self.emitFramePresented(
+                    frameId: frameId,
+                    presentedTime: CACurrentMediaTime(),
+                    sessionGeneration: expectedSessionGen
+                )
             }
             #endif
         }
 
-        commandBuffer.addScheduledHandler { _ in
-            drawable.present()
+        commandBuffer.addScheduledHandler { [weak self] _ in
+            beforeScheduledPresentForTesting?(frameGen)
+            guard let self else { return }
+            self.lock.lock()
+            let stillCurrent = (self.sessionGeneration == frameGen)
+            if stillCurrent {
+                drawable.present()
+            }
+            self.lock.unlock()
+            if stillCurrent {
+                presentCalledForTesting?(frameGen)
+            } else {
+                presentSkippedForTesting?(frameGen)
+            }
         }
         commandBuffer.commit()
     }

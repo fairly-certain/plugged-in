@@ -86,6 +86,8 @@ public final class PluggedInNativeBridge {
     public static final int VIEWPORT_FLAG_PREDICTED_CURSOR = 1 << 3;
     public static final int VIEWPORT_FLAG_TRANSFORM_CHANGED = 1 << 4;
     public static final int VIEWPORT_FLAG_PINCH_ACTIVE = 1 << 5;
+    public static final int VIEWPORT_FLAG_REMOTE_POINTER_CLICK = 1 << 6;
+    public static final int VIEWPORT_FLAG_CONTINUOUS_TICK = 1 << 7;
 
     /** Number of floats packed into the JNI viewport snapshot output array. */
     public static final int VIEWPORT_STATE_FLOAT_LEN = 11;

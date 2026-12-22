@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use plugged_in_core::{
     MAX_TOUCH_FINGERS, TouchFramePoint, TouchGestureEngine, TouchMode, TouchPhase, TouchPoint,
@@ -41,7 +41,7 @@ use crate::{
     camera_state_str, derive_mic_state, link_status_str, make_key_event, make_mouse_button_event,
     make_pointer_move_event, make_scroll_continuous_event, mic_state_str, quality_preset_code,
     quality_preset_from_code, quality_preset_str, sound_state_code, sound_state_str,
-    stamp_event_seq, validate_camera_nv12_ffi,
+    stamp_event_seq_and_time, validate_camera_nv12_ffi,
 };
 
 /// C callback invoked from the session decode thread whenever a new hardware-decoded video frame
@@ -73,6 +73,7 @@ pub type IosCursorCallback = extern "C" fn(
 );
 
 /// Opaque callback context pointer passed by Swift/C caller.
+#[derive(Clone, Copy)]
 struct SendCtx(*mut c_void);
 
 // SAFETY: The caller of `plugged_in_ios_start_viewer` / `plugged_in_ios_start_pinned_viewer`
@@ -81,6 +82,40 @@ struct SendCtx(*mut c_void);
 unsafe impl Send for SendCtx {}
 // SAFETY: `cb_ctx` is only forwarded as an opaque pointer to thread-safe callbacks.
 unsafe impl Sync for SendCtx {}
+
+/// Synchronised callback lifetime gate preventing native C callbacks from running concurrently
+/// with or after `disable_and_drain()` returns, so callers (e.g. Swift `Unmanaged.release()`)
+/// can safely reclaim `cb_ctx` immediately after stop or callback replacement.
+struct CallbackGate {
+    active: RwLock<bool>,
+}
+
+impl CallbackGate {
+    fn new(active: bool) -> Self {
+        Self {
+            active: RwLock::new(active),
+        }
+    }
+
+    fn with_active<F: FnOnce()>(&self, f: F) {
+        let guard = self.active.read().unwrap_or_else(|err| err.into_inner());
+        if *guard {
+            f();
+        }
+    }
+
+    fn disable_and_drain(&self) {
+        let mut guard = self.active.write().unwrap_or_else(|err| err.into_inner());
+        *guard = false;
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredCursorCallback {
+    cb: IosCursorCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
 
 struct AppleProbeState {
     snapshot: ProbeStatsSnapshot,
@@ -116,8 +151,9 @@ struct AppleProbeHost {
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
     frame_cb: Option<IosFrameCallback>,
+    frame_gate: Arc<CallbackGate>,
     cb_ctx: SendCtx,
-    cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>>,
+    cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
 }
 
 impl ScreenShareHost for AppleProbeHost {
@@ -134,21 +170,33 @@ impl ScreenShareHost for AppleProbeHost {
         match &frame.backing {
             FrameBacking::MacPixelBuffer(pb) => {
                 if let Some(cb) = self.frame_cb {
-                    let iosurface = pb.iosurface_retained_ptr();
-                    if !iosurface.is_null() {
-                        let _ = self.first_frame_us.compare_exchange(
-                            0,
-                            now_monotonic_us(),
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        );
-                        cb(
-                            self.cb_ctx.0,
-                            frame.frame_id,
-                            frame.width,
-                            frame.height,
-                            iosurface,
-                        );
+                    let mut invoked = false;
+                    let mut had_iosurface = false;
+                    self.frame_gate.with_active(|| {
+                        if !self.active.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // Retain inside the gate so closing the gate never leaks a +1 IOSurfaceRef.
+                        let iosurface = pb.iosurface_retained_ptr();
+                        if !iosurface.is_null() {
+                            had_iosurface = true;
+                            invoked = true;
+                            let _ = self.first_frame_us.compare_exchange(
+                                0,
+                                now_monotonic_us(),
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                            cb(
+                                self.cb_ctx.0,
+                                frame.frame_id,
+                                frame.width,
+                                frame.height,
+                                iosurface,
+                            );
+                        }
+                    });
+                    if invoked {
                         if let Ok(mut st) = self.state.lock() {
                             st.snapshot.last_frame_id = frame.frame_id;
                             st.snapshot.width = frame.width;
@@ -164,7 +212,15 @@ impl ScreenShareHost for AppleProbeHost {
                             gpu_ms: 0.0,
                         };
                     }
-                    if let Ok(mut st) = self.state.lock() {
+                    if !self.active.load(Ordering::Acquire) {
+                        return FramePresentation {
+                            presented: false,
+                            zero_copy: frame.is_gpu_backed(),
+                            used_nv12_renderer: true,
+                            gpu_ms: 0.0,
+                        };
+                    }
+                    if !had_iosurface && let Ok(mut st) = self.state.lock() {
                         st.snapshot.last_frame_id = frame.frame_id;
                         st.snapshot.width = frame.width;
                         st.snapshot.height = frame.height;
@@ -282,20 +338,26 @@ impl ScreenShareHost for AppleProbeHost {
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.cursor = Some(snap);
         }
-        if self.active.load(Ordering::Acquire)
-            && let Ok(cb_guard) = self.cursor_cb.lock()
-            && let Some((cb, ref ctx)) = *cb_guard
-        {
-            cb(
-                ctx.0,
-                u8::from(snap.visible),
-                snap.norm_x,
-                snap.norm_y,
-                cursor.shape.as_u16(),
-                snap.hotspot_x,
-                snap.hotspot_y,
-                snap.scale,
-            );
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let registered = self.cursor_cb.lock().ok().and_then(|guard| guard.clone());
+        if let Some(reg) = registered {
+            reg.gate.with_active(|| {
+                if !self.active.load(Ordering::Acquire) {
+                    return;
+                }
+                (reg.cb)(
+                    reg.ctx.0,
+                    u8::from(snap.visible),
+                    snap.norm_x,
+                    snap.norm_y,
+                    cursor.shape.as_u16(),
+                    snap.hotspot_x,
+                    snap.hotspot_y,
+                    snap.scale,
+                );
+            });
         }
     }
 }
@@ -314,7 +376,8 @@ struct IosViewerHandle {
     presented_frames: Arc<AtomicU64>,
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
-    cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>>,
+    frame_gate: Arc<CallbackGate>,
+    cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
     input_seq: AtomicU64,
     meta_ctx: Option<MobileSessionMetaContext>,
     default_flight_path: Option<PathBuf>,
@@ -497,7 +560,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
     let presented_frames = Arc::new(AtomicU64::new(0));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
-    let cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>> = Arc::new(Mutex::new(None));
+    let frame_gate = Arc::new(CallbackGate::new(true));
+    let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
 
     let host = Arc::new(AppleProbeHost {
         state: Arc::clone(&state),
@@ -506,6 +570,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
         frame_cb,
+        frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
     });
@@ -571,6 +636,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         presented_frames,
         connected_us,
         first_frame_us,
+        frame_gate,
         cursor_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: Some(meta_ctx),
@@ -616,7 +682,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
     let presented_frames = Arc::new(AtomicU64::new(0));
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
-    let cursor_cb: Arc<Mutex<Option<(IosCursorCallback, SendCtx)>>> = Arc::new(Mutex::new(None));
+    let frame_gate = Arc::new(CallbackGate::new(true));
+    let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let mut cfg = SessionConfig::new(listen_addr)
@@ -649,6 +716,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
         frame_cb,
+        frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
     });
@@ -665,6 +733,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         presented_frames,
         connected_us,
         first_frame_us,
+        frame_gate,
         cursor_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: None,
@@ -714,8 +783,22 @@ pub unsafe extern "C" fn plugged_in_ios_set_cursor_callback(
     }
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
-    if let Ok(mut slot) = viewer.cursor_cb.lock() {
-        *slot = cursor_cb.map(|cb| (cb, SendCtx(cb_ctx)));
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cursor_cb.map(|cb| RegisteredCursorCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .cursor_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
     }
 }
 
@@ -762,22 +845,25 @@ pub unsafe extern "C" fn plugged_in_ios_set_touch_mode(handle: *mut c_void, mode
     } else {
         TouchMode::Direct
     };
+    let forward_ts_us = now_monotonic_us();
     let mut cancel_events = empty_gesture_event_buf();
     let cancel_count = viewer
         .state
         .lock()
         .ok()
         .map(|mut st| {
-            let n = st
-                .gesture
-                .cancel_all(now_monotonic_us(), &mut cancel_events);
+            let n = st.gesture.cancel_all(forward_ts_us, &mut cancel_events);
             st.gesture.set_mode(target);
             n
         })
         .unwrap_or(0);
     if let Some(ref session) = viewer.session {
         for ev in &cancel_events[..cancel_count] {
-            session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
+            session.forward_input(stamp_event_seq_and_time(
+                &viewer.input_seq,
+                *ev,
+                forward_ts_us,
+            ));
         }
     }
 }
@@ -814,7 +900,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_touch(
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
+    let gesture_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
     let mut events = empty_gesture_event_buf();
     let count = viewer
         .state
@@ -824,13 +910,18 @@ pub unsafe extern "C" fn plugged_in_ios_send_touch(
             st.gesture.process_touch(
                 TouchPoint::new(pointer_id, norm_x, norm_y),
                 phase,
-                event_ts_us,
+                gesture_ts_us,
                 &mut events,
             )
         })
         .unwrap_or(0);
+    let forward_ts_us = now_monotonic_us();
     for ev in &events[..count] {
-        session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
+        session.forward_input(stamp_event_seq_and_time(
+            &viewer.input_seq,
+            *ev,
+            forward_ts_us,
+        ));
     }
 }
 
@@ -843,7 +934,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_pointer_move(
     handle: *mut c_void,
     norm_x: f32,
     norm_y: f32,
-    ts_us: u64,
+    _ts_us: u64,
 ) {
     if handle.is_null() {
         return;
@@ -853,8 +944,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_pointer_move(
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
-    let ev = make_pointer_move_event(&viewer.input_seq, norm_x, norm_y, event_ts_us);
+    let ev = make_pointer_move_event(&viewer.input_seq, norm_x, norm_y, now_monotonic_us());
     session.forward_input(ev);
 }
 
@@ -867,7 +957,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_mouse_button(
     handle: *mut c_void,
     button: u16,
     pressed: u8,
-    ts_us: u64,
+    _ts_us: u64,
 ) {
     if handle.is_null() {
         return;
@@ -877,8 +967,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_mouse_button(
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
-    let ev = make_mouse_button_event(&viewer.input_seq, button, pressed != 0, event_ts_us);
+    let ev = make_mouse_button_event(&viewer.input_seq, button, pressed != 0, now_monotonic_us());
     session.forward_input(ev);
 }
 
@@ -892,7 +981,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_scroll(
     dx_px: f32,
     dy_px: f32,
     phase: i32,
-    ts_us: u64,
+    _ts_us: u64,
 ) {
     if handle.is_null() {
         return;
@@ -902,8 +991,8 @@ pub unsafe extern "C" fn plugged_in_ios_send_scroll(
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
-    let ev = make_scroll_continuous_event(&viewer.input_seq, dx_px, dy_px, phase, event_ts_us);
+    let ev =
+        make_scroll_continuous_event(&viewer.input_seq, dx_px, dy_px, phase, now_monotonic_us());
     session.forward_input(ev);
 }
 
@@ -916,7 +1005,7 @@ pub unsafe extern "C" fn plugged_in_ios_send_key(
     handle: *mut c_void,
     hid_usage: u16,
     pressed: u8,
-    ts_us: u64,
+    _ts_us: u64,
 ) {
     if handle.is_null() || hid_usage == 0 {
         return;
@@ -926,8 +1015,12 @@ pub unsafe extern "C" fn plugged_in_ios_send_key(
     let Some(ref session) = viewer.session else {
         return;
     };
-    let event_ts_us = if ts_us > 0 { ts_us } else { now_monotonic_us() };
-    let ev = make_key_event(&viewer.input_seq, hid_usage, pressed != 0, event_ts_us);
+    let ev = make_key_event(
+        &viewer.input_seq,
+        hid_usage,
+        pressed != 0,
+        now_monotonic_us(),
+    );
     session.forward_input(ev);
 }
 
@@ -1482,8 +1575,13 @@ unsafe fn forward_viewport_events(
     // SAFETY: Caller guarantees `session_handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*session_handle.cast::<IosViewerHandle>() };
     if let Some(ref session) = viewer.session {
+        let forward_ts_us = now_monotonic_us();
         for ev in events {
-            session.forward_input(stamp_event_seq(&viewer.input_seq, *ev));
+            session.forward_input(stamp_event_seq_and_time(
+                &viewer.input_seq,
+                *ev,
+                forward_ts_us,
+            ));
         }
     }
 }
@@ -1863,6 +1961,15 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     // joins the viewer thread, flushes telemetry, and frees it.
     let mut viewer = unsafe { Box::from_raw(handle.cast::<IosViewerHandle>()) };
     viewer.active.store(false, Ordering::Release);
+    viewer.frame_gate.disable_and_drain();
+    let old_cursor = viewer
+        .cursor_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_cursor {
+        old.gate.disable_and_drain();
+    }
 
     if let Some(mic_mu) = viewer.mic.take() {
         if let Ok(mic) = mic_mu.lock() {
@@ -1906,4 +2013,85 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
         drop(hub);
     }
     drop(viewer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CallbackGate;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn callback_gate_drains_in_flight_and_blocks_future_calls() {
+        let gate = Arc::new(CallbackGate::new(true));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let g_worker = Arc::clone(&gate);
+        let finished_worker = Arc::clone(&finished);
+        let calls_worker = Arc::clone(&calls);
+        let worker = thread::spawn(move || {
+            g_worker.with_active(|| {
+                calls_worker.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).expect("signal entered");
+                release_rx.recv().expect("wait for release");
+                finished_worker.store(true, Ordering::SeqCst);
+            });
+        });
+
+        entered_rx.recv().expect("worker entered callback");
+
+        let g_drain = Arc::clone(&gate);
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let drainer = thread::spawn(move || {
+            g_drain.disable_and_drain();
+            drained_tx.send(()).expect("signal drained");
+        });
+
+        // `disable_and_drain` must block until the in-flight callback returns.
+        assert!(
+            drained_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "disable_and_drain returned while callback was still active"
+        );
+        assert!(!finished.load(Ordering::SeqCst));
+
+        release_tx.send(()).expect("release worker");
+        drained_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("disable_and_drain should complete after callback exits");
+        assert!(finished.load(Ordering::SeqCst));
+
+        worker.join().expect("worker thread joined");
+        drainer.join().expect("drainer thread joined");
+
+        // Any subsequent invocation must be skipped.
+        gate.with_active(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn callback_gate_recovers_from_poisoned_rwlock() {
+        let gate = Arc::new(CallbackGate::new(true));
+        let g = Arc::clone(&gate);
+        let _ = thread::spawn(move || {
+            g.with_active(|| panic!("intentional poison"));
+        })
+        .join();
+
+        let ran = AtomicBool::new(false);
+        gate.with_active(|| ran.store(true, Ordering::SeqCst));
+        assert!(ran.load(Ordering::SeqCst));
+
+        gate.disable_and_drain();
+        let ran_after = AtomicBool::new(false);
+        gate.with_active(|| ran_after.store(true, Ordering::SeqCst));
+        assert!(!ran_after.load(Ordering::SeqCst));
+    }
 }
