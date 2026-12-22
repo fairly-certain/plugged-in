@@ -71,6 +71,10 @@ pub struct PinnedHostStats {
     /// Frames whose remaining slices were aborted because the live media path
     /// `max_datagram_size()` shrank mid-frame (`TransportError::OversizedDatagram`).
     pub oversized_datagram_drops: AtomicU64,
+    /// Frames given up on part-sent because the send buffer did not drain in time.
+    pub frames_shed: AtomicU64,
+    /// Frames held back because they depended on one that was shed.
+    pub frames_held: AtomicU64,
     /// Debounced wake / network-change rebinds handled (`W3-03`).
     pub rebinds: AtomicU64,
     /// Endpoint `rebind_and_flush()` calls that failed during those rebinds.
@@ -1619,6 +1623,10 @@ fn recover_congested_frame_throttled(
 /// non-directive carrier changes stay well within the <= 80 ms detection bound while cutting
 /// wakeups 12.5x versus the previous 2 ms loop.
 const CARRIER_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// A frame that takes this long to hand to the network, about one and a half frame intervals at
+/// 60 fps, delays the ones after it and is worth a line in the session log.
+const SLOW_FRAME_MS: f64 = 25.0;
 
 async fn carrier_changed(signal: &tokio::sync::Notify) {
     let _ = tokio::time::timeout(CARRIER_FALLBACK_POLL_INTERVAL, signal.notified()).await;
@@ -3589,6 +3597,9 @@ async fn run_streamer(
                                 rebinds: stats.rebinds.load(Ordering::Relaxed),
                                 path_switches: stats.path_switches.load(Ordering::Relaxed),
                                 control_rx: stats.control_packets_rx.load(Ordering::Relaxed),
+                                frames_shed: stats.frames_shed.load(Ordering::Relaxed),
+                                frames_held: stats.frames_held.load(Ordering::Relaxed),
+                                link: crate::host_media_log::HostLinkSnapshot::read(&media_session),
                             };
                             drop(gate);
                             let audio_snap = audio.as_ref().map(AudioGrant::snapshot);
@@ -3602,6 +3613,7 @@ async fn run_streamer(
                                 if enc_start_us < accept_frames_after { continue; }
                                 if require_idr && !ef.is_keyframe { continue; }
                                 if recovery_suppressor.should_suppress(ef.is_keyframe, Instant::now()) {
+                                    stats.frames_held.fetch_add(1, Ordering::Relaxed);
                                     if ef.frame_id > 0
                                         && let Some(ref tele) = telemetry
                                     {
@@ -3734,6 +3746,8 @@ async fn run_streamer(
                                     && max_dgram > crate::TAILSCALE_SAFE_MAX_DGRAM;
                                 let retx_arg =
                                     use_retx.then_some((retx_cache.as_ref(), current_wire_gen));
+                                let link_before =
+                                    crate::host_media_log::HostLinkSnapshot::read(&media_session);
                                 let (
                                     outcome,
                                     slice_count,
@@ -3752,6 +3766,32 @@ async fn run_streamer(
                                         retx_arg,
                                     )
                                     .await;
+                                let took_ms =
+                                    now_monotonic_us().saturating_sub(send_us) as f64 / 1_000.0;
+                                let shed = matches!(
+                                    outcome,
+                                    PinnedSendOutcome::DroppedCongested | PinnedSendOutcome::Rejected
+                                );
+                                if shed {
+                                    stats.frames_shed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if shed || took_ms >= SLOW_FRAME_MS {
+                                    host_media_log.log_slow_frame(
+                                        &crate::host_media_log::SlowFrame {
+                                            outcome: if shed { "shed" } else { "slow" },
+                                            frame_id: ef.frame_id,
+                                            is_keyframe: ef.is_keyframe,
+                                            bytes: ef.hvcc_payload.len(),
+                                            waited_ms: send_us.saturating_sub(enc_start_us) as f64
+                                                / 1_000.0,
+                                            took_ms,
+                                            before: link_before,
+                                            after: crate::host_media_log::HostLinkSnapshot::read(
+                                                &media_session,
+                                            ),
+                                        },
+                                    );
+                                }
                                 match outcome {
                                     PinnedSendOutcome::Sent => {
                                         require_idr = false;

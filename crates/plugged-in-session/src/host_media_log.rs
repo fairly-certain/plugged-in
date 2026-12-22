@@ -58,6 +58,58 @@ pub struct HostVideoSnapshot {
     pub rebinds: u64,
     pub path_switches: u64,
     pub control_rx: u64,
+    /// Frames given up on part-sent, or held back because they depended on one.
+    pub frames_shed: u64,
+    pub frames_held: u64,
+    pub link: HostLinkSnapshot,
+}
+
+/// The media connection as QUIC sees it. Losses here happened on the way to the viewer; a frame
+/// shed or held never left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostLinkSnapshot {
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_events: u64,
+    pub cwnd: u64,
+    pub send_space: usize,
+}
+
+impl HostLinkSnapshot {
+    pub fn read(session: &impl plugged_in_transport::TransportSession) -> Self {
+        let path = session.stats().path;
+        Self {
+            sent_packets: path.sent_packets,
+            lost_packets: path.lost_packets,
+            congestion_events: path.congestion_events,
+            cwnd: path.cwnd,
+            send_space: session.datagram_send_buffer_space(),
+        }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            "{{\"sent\":{},\"lost\":{},\"congestion\":{},\"cwnd\":{},\"send_space\":{}}}",
+            self.sent_packets,
+            self.lost_packets,
+            self.congestion_events,
+            self.cwnd,
+            self.send_space
+        )
+    }
+}
+
+/// One frame that was shed, or took long enough to send that the next ones waited for it.
+#[derive(Clone, Copy, Debug)]
+pub struct SlowFrame {
+    pub outcome: &'static str,
+    pub frame_id: u32,
+    pub is_keyframe: bool,
+    pub bytes: usize,
+    pub waited_ms: f64,
+    pub took_ms: f64,
+    pub before: HostLinkSnapshot,
+    pub after: HostLinkSnapshot,
 }
 
 #[derive(Debug)]
@@ -176,6 +228,25 @@ impl HostMediaLogger {
         self.write_line(line);
     }
 
+    pub fn log_slow_frame(&mut self, f: &SlowFrame) {
+        if self.writer.is_none() {
+            return;
+        }
+        let line = format!(
+            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"event\":\"slow_frame\",\"outcome\":{},\"frame\":{},\"keyframe\":{},\"bytes\":{},\"waited_ms\":{:.1},\"took_ms\":{:.1},\"before\":{},\"after\":{}}}\n",
+            wall_clock_ms(),
+            json_str(f.outcome),
+            f.frame_id,
+            f.is_keyframe,
+            f.bytes,
+            sanitize_f64(f.waited_ms),
+            sanitize_f64(f.took_ms),
+            f.before.json(),
+            f.after.json(),
+        );
+        self.write_line(line);
+    }
+
     /// Emit a tick at 1 Hz steady-state, or immediately when any anomaly / transition occurs.
     pub fn maybe_log(
         &mut self,
@@ -280,7 +351,7 @@ impl HostMediaLogger {
             None => "null".to_owned(),
         };
         format!(
-            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{}}},\"audio\":{}}}\n",
+            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{},\"shed\":{},\"held\":{},\"link\":{}}},\"audio\":{}}}\n",
             wall_clock_ms(),
             dt_ms,
             anomaly,
@@ -303,6 +374,9 @@ impl HostMediaLogger {
             v.rebinds,
             v.path_switches,
             v.control_rx,
+            v.frames_shed,
+            v.frames_held,
+            v.link.json(),
             audio_json,
         )
     }
