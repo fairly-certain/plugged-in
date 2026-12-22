@@ -507,16 +507,23 @@ const CLOSING_BYPASS_WINDOW: u64 = 1 << 40;
 /// [`CLOSING_BYPASS_WINDOW`] once `conn_closing` or `endpoint_closing` is set lets the close
 /// frame bypass both checks before `Timer::Close` drains the connection.
 ///
-/// It also keeps the window from falling below `min_window` ([`media_min_window`]).
+/// It also keeps the window from falling below `min_window` ([`media_min_window`]) while the peer
+/// answers. Once it has been silent for [`PEER_SILENT_AFTER`], more data only delays finding out
+/// why: each packet sent puts off the probe that detects a path that swallows full-size packets.
 struct CloseBypassBbr {
     inner: Box<dyn Controller>,
     min_window: u64,
+    /// When the first packet not yet followed by an acknowledgement was sent.
+    unanswered_since: Option<std::time::Instant>,
+    peer_silent: bool,
     conn_closing: Arc<AtomicBool>,
     endpoint_closing: Arc<AtomicBool>,
 }
 
 impl Controller for CloseBypassBbr {
     fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        let since = *self.unanswered_since.get_or_insert(now);
+        self.peer_silent = now.saturating_duration_since(since) >= PEER_SILENT_AFTER;
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -528,6 +535,8 @@ impl Controller for CloseBypassBbr {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
+        self.unanswered_since = None;
+        self.peer_silent = false;
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
@@ -563,7 +572,8 @@ impl Controller for CloseBypassBbr {
         {
             CLOSING_BYPASS_WINDOW
         } else {
-            self.inner.window().max(self.min_window)
+            let min_window = if self.peer_silent { 0 } else { self.min_window };
+            self.inner.window().max(min_window)
         }
     }
 
@@ -575,6 +585,8 @@ impl Controller for CloseBypassBbr {
         Box::new(Self {
             inner: self.inner.clone_box(),
             min_window: self.min_window,
+            unanswered_since: self.unanswered_since,
+            peer_silent: self.peer_silent,
             conn_closing: Arc::clone(&self.conn_closing),
             endpoint_closing: Arc::clone(&self.endpoint_closing),
         })
@@ -588,6 +600,9 @@ impl Controller for CloseBypassBbr {
         self
     }
 }
+
+/// A peer on a LAN acknowledges within 10 ms or so, also while BBR drains the connection.
+const PEER_SILENT_AFTER: Duration = Duration::from_millis(100);
 
 /// The least that live video on a LAN may have in flight, whatever BBR makes of the link.
 ///
@@ -618,6 +633,8 @@ impl ControllerFactory for CloseBypassBbrFactory {
         Box::new(CloseBypassBbr {
             inner: Arc::clone(&self.bbr).build(now, current_mtu),
             min_window: self.min_window,
+            unanswered_since: None,
+            peer_silent: false,
             conn_closing: Arc::clone(&self.conn_closing),
             endpoint_closing: Arc::clone(&self.endpoint_closing),
         })
