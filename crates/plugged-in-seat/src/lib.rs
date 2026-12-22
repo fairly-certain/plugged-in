@@ -12752,12 +12752,12 @@ mod tests {
         }));
 
         assert!(injector.supports_text_commit());
-        assert_eq!(injector.inject_text("Fáilte 🌍").unwrap(), true);
+        assert!(injector.inject_text("Fáilte 🌍").unwrap());
         assert_eq!(*calls.lock().unwrap(), vec!["Fáilte 🌍".to_string()]);
 
         fallback.revoke();
         assert!(!injector.supports_text_commit());
-        assert_eq!(injector.inject_text("after revoke").unwrap(), false);
+        assert!(!injector.inject_text("after revoke").unwrap());
         assert_eq!(*calls.lock().unwrap(), vec!["Fáilte 🌍".to_string()]);
     }
 }
