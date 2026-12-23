@@ -375,6 +375,68 @@ final class ViewportRendererTests: XCTestCase {
         XCTAssertEqual(snapshot, [], "cleared generation must never emit presentation telemetry")
     }
 
+    /// `drawable.present()` can wait for CoreAnimation's layer lock while CoreAnimation, holding
+    /// it, runs the presented callback. The callback, touches and the decoder must all get
+    /// through meanwhile. They used to wait for the presenting thread, which froze the app until
+    /// iOS killed it (0x8BADF00D, iPad, 2026-12-23).
+    func testPresentedCallbackTouchAndDecoderRunWhilePresentWaits() throws {
+        guard let renderer = PluggedInMetalRenderer() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(layer: layer)
+        let surface = try makeNv12TestIOSurface()
+
+        let presenting = expectation(description: "present reached")
+        let lock = NSLock()
+        var blocked: [String] = []
+        var checked = false
+        renderer.onPresentingForTesting = { generation in
+            lock.lock()
+            let first = !checked
+            checked = true
+            lock.unlock()
+            guard first else { return }
+            let calls: [(String, () -> Void)] = [
+                ("presented callback", {
+                    renderer.framePresented(
+                        frameId: 1, presentedTime: 1, generation: generation, sessionGeneration: nil
+                    )
+                }),
+                ("touch", {
+                    renderer.setViewportRect(
+                        CGRect(x: 0, y: 0, width: 32, height: 32), contentsScale: 1
+                    )
+                }),
+                ("decoder", {
+                    renderer.enqueueFrame(frameId: 2, width: 64, height: 64, iosurface: surface)
+                }),
+            ]
+            for (name, call) in calls {
+                let done = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
+                    call()
+                    done.signal()
+                }
+                if done.wait(timeout: .now() + 2) == .timedOut {
+                    lock.lock()
+                    blocked.append(name)
+                    lock.unlock()
+                }
+            }
+            presenting.fulfill()
+        }
+
+        renderer.enqueueFrame(frameId: 1, width: 64, height: 64, iosurface: surface)
+        wait(for: [presenting], timeout: 10.0)
+        lock.lock()
+        let waited = blocked
+        lock.unlock()
+        XCTAssertEqual(waited, [], "these waited for drawable.present()")
+        renderer.waitForIdleForTesting()
+    }
+
     func testStaleVideoSizeChangedSuppressedAfterClearRetainedFrame() throws {
         guard let renderer = PluggedInMetalRenderer() else {
             throw XCTSkip("Metal device unavailable in test environment")

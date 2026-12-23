@@ -187,6 +187,17 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         qos: .userInteractive
     )
 
+    /// Delivers `onFramePresented*` away from CoreAnimation's presented callback. CoreAnimation
+    /// runs that callback with its own layer lock held, so nothing in it may wait for ours.
+    private let presentedQueue = DispatchQueue(
+        label: "dev.pluggedin.surface.presented",
+        qos: .userInteractive
+    )
+
+    /// Orders `drawable.present()` against `clearRetainedFrame()`, so a cleared session never
+    /// presents. Taken before `lock`, never while holding it. `present()` can wait for
+    /// CoreAnimation, so only this lock is held across it: touches and the decoder need `lock`.
+    private let presentLock = NSLock()
     private let lock = NSLock()
     private weak var metalLayer: CAMetalLayer?
     private var sessionGeneration: UInt64 = 0
@@ -229,6 +240,9 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     /// Testing hook invoked right before `drawable.present()` is called inside
     /// `addScheduledHandler`.
     var onPresentCalledForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked in place of CoreAnimation's own locking: right before
+    /// `drawable.present()`, with the same locks held.
+    var onPresentingForTesting: ((UInt64) -> Void)?
 
     var hasRetainedFrameForTesting: Bool {
         lock.lock()
@@ -260,6 +274,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
     func waitForIdleForTesting() {
         renderQueue.sync {}
+        presentedQueue.sync {}
     }
 
     private func isCurrentGeneration(_ generation: UInt64) -> Bool {
@@ -276,6 +291,23 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     ) {
         onFramePresented?(frameId, presentedTime)
         onFramePresentedWithSession?(sessionGeneration, frameId, presentedTime)
+    }
+
+    /// Report a presented frame from CoreAnimation's callback without waiting for any lock there.
+    func framePresented(
+        frameId: UInt32,
+        presentedTime: Double,
+        generation: UInt64,
+        sessionGeneration: UInt64?
+    ) {
+        presentedQueue.async { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            self.emitFramePresented(
+                frameId: frameId,
+                presentedTime: presentedTime,
+                sessionGeneration: sessionGeneration
+            )
+        }
     }
 
     private func emitFrameOverwritten(frameId: UInt32, sessionGeneration: UInt64?) {
@@ -434,6 +466,8 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     /// bind or presentation callback from the previous session is discarded.
     @discardableResult
     func clearRetainedFrame() -> UInt64 {
+        presentLock.lock()
+        defer { presentLock.unlock() }
         lock.lock()
         sessionGeneration &+= 1
         let nextGeneration = sessionGeneration
@@ -803,6 +837,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let beforeScheduledPresentForTesting = self.onBeforeScheduledPresentForTesting
         let presentSkippedForTesting = self.onPresentSkippedForTesting
         let presentCalledForTesting = self.onPresentCalledForTesting
+        let presentingForTesting = self.onPresentingForTesting
         lock.unlock()
 
         // Keep the use-counted IOSurface alive until the GPU finishes reading it.
@@ -815,19 +850,19 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         if !isStaticRedraw {
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presentedDrawable in
-                guard let self, self.isCurrentGeneration(frameGen) else { return }
-                self.emitFramePresented(
+                self?.framePresented(
                     frameId: frameId,
                     presentedTime: presentedDrawable.presentedTime,
+                    generation: frameGen,
                     sessionGeneration: expectedSessionGen
                 )
             }
             #else
             commandBuffer.addCompletedHandler { [weak self] _ in
-                guard let self, self.isCurrentGeneration(frameGen) else { return }
-                self.emitFramePresented(
+                self?.framePresented(
                     frameId: frameId,
                     presentedTime: CACurrentMediaTime(),
+                    generation: frameGen,
                     sessionGeneration: expectedSessionGen
                 )
             }
@@ -837,12 +872,13 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         commandBuffer.addScheduledHandler { [weak self] _ in
             beforeScheduledPresentForTesting?(frameGen)
             guard let self else { return }
-            self.lock.lock()
-            let stillCurrent = (self.sessionGeneration == frameGen)
+            self.presentLock.lock()
+            let stillCurrent = self.isCurrentGeneration(frameGen)
             if stillCurrent {
+                presentingForTesting?(frameGen)
                 drawable.present()
             }
-            self.lock.unlock()
+            self.presentLock.unlock()
             if stillCurrent {
                 presentCalledForTesting?(frameGen)
             } else {
