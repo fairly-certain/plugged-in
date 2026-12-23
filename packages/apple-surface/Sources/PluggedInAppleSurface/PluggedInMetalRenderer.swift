@@ -373,7 +373,10 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
         layer.presentsWithTransaction = false
-        layer.maximumDrawableCount = 3
+        // Cap swapchain depth at 2 (double-buffering) instead of 3 so CoreAnimation never queues
+        // an extra 16.7 ms frame ahead of display vsync on 60 Hz iPads while latest-frame-wins
+        // overwrite protection in `enqueueFrame` remains intact.
+        layer.maximumDrawableCount = 2
         layer.allowsNextDrawableTimeout = true
 
         lock.lock()

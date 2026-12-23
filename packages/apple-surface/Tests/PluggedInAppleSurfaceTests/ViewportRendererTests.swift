@@ -495,4 +495,18 @@ final class ViewportRendererTests: XCTestCase {
         XCTAssertEqual(finalUpdates.first?.0, 64)
         XCTAssertEqual(finalUpdates.first?.1, 64)
     }
+
+    func testAttachCapsSwapchainDepthAtDoubleBuffering() throws {
+        guard let renderer = PluggedInMetalRenderer() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let layer = CAMetalLayer()
+        layer.maximumDrawableCount = 3
+        renderer.attach(layer: layer)
+        XCTAssertEqual(
+            layer.maximumDrawableCount,
+            2,
+            "Swapchain depth must be capped at 2 drawables to prevent triple-buffer queueing latency"
+        )
+    }
 }
