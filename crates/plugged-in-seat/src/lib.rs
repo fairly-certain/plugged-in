@@ -155,6 +155,9 @@ enum AbandonedOpKind {
 struct SeatResourceFence {
     /// Monotonically increasing generation of the newest admitted host screen session.
     active_display_gen: AtomicU64,
+    /// Generations of the host sessions that still use the display. Whoever leaves last restores
+    /// its mode, so one viewer leaving never changes the screen under another.
+    display_users: Mutex<HashSet<u64>>,
     /// Wedged/abandoned OS input injector calls still in flight inside the OS/injector.
     abandoned_input_ops: AtomicUsize,
     /// Wedged/abandoned OS display-restore calls still in flight inside the OS/hook.
@@ -166,7 +169,23 @@ struct SeatResourceFence {
 
 impl SeatResourceFence {
     fn activate_host_session(&self) -> u64 {
-        self.active_display_gen.fetch_add(1, Ordering::AcqRel) + 1
+        let generation = self.active_display_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.display_users().insert(generation);
+        generation
+    }
+
+    fn display_users(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        self.display_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn leave_display(&self, session_gen: u64) {
+        self.display_users().remove(&session_gen);
+    }
+
+    fn display_in_use(&self) -> bool {
+        !self.display_users().is_empty()
     }
 
     fn current_display_gen(&self) -> u64 {
@@ -418,6 +437,7 @@ impl SessionDisplayRestore {
     /// Fence this session's restore because a successor host session has been admitted.
     fn mark_revoked(&self) {
         self.revoked.store(true, Ordering::Release);
+        self.fence.leave_display(self.session_gen);
     }
 
     /// Start the hook if nobody has, then wait up to `budget`.
@@ -427,9 +447,8 @@ impl SessionDisplayRestore {
             let hook = Arc::clone(&self.hook);
             let fence = Arc::clone(&self.fence);
             let revoked = Arc::clone(&self.revoked);
-            let session_gen = self.session_gen;
-            let superseded =
-                revoked.load(Ordering::Acquire) || fence.current_display_gen() > session_gen;
+            fence.leave_display(self.session_gen);
+            let superseded = revoked.load(Ordering::Acquire) || fence.display_in_use();
             let done = Arc::clone(&self.done);
             let active_op = Arc::clone(&self.active_op);
             if superseded {
@@ -442,8 +461,7 @@ impl SessionDisplayRestore {
                 // Detached on purpose: aborting the awaiting task never cancels the restore.
                 drop(tokio::task::spawn_blocking(move || {
                     let _op_guard = OpGuard::new(token, Some(active_op));
-                    if revoked.load(Ordering::Acquire) || fence.current_display_gen() > session_gen
-                    {
+                    if revoked.load(Ordering::Acquire) || fence.display_in_use() {
                         done.send_replace(Some(RestoreOutcome::SkippedSuperseded));
                         return;
                     }
@@ -476,6 +494,85 @@ impl SessionDisplayRestore {
                 }
                 RestoreOutcome::TimedOut(started.elapsed())
             }
+        }
+    }
+}
+
+impl Drop for SessionDisplayRestore {
+    fn drop(&mut self) {
+        self.fence.leave_display(self.session_gen);
+    }
+}
+
+/// How long the device in control must be idle, holding nothing, before another may take over.
+const CONTROL_IDLE: Duration = Duration::from_millis(1_500);
+
+/// Which of several interactive sessions drives this seat's keyboard and pointer.
+///
+/// Whoever is using it keeps it. Input from any other session is dropped until the holder has
+/// been idle for [`CONTROL_IDLE`] with no key or button down, or has left. So two people never
+/// fight over the pointer, and picking up another device just works.
+#[derive(Default)]
+struct ControlFloor(Mutex<Option<FloorHolder>>);
+
+struct FloorHolder {
+    session_gen: u64,
+    last_input: Instant,
+    holding: bool,
+}
+
+impl ControlFloor {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FloorHolder>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `session_gen` may inject now. Takes the floor when it is free.
+    fn admit(&self, session_gen: u64, now: Instant) -> bool {
+        let mut holder = self.lock();
+        match holder.as_mut() {
+            Some(h) if h.session_gen == session_gen => {
+                h.last_input = now;
+                true
+            }
+            Some(h) if h.holding || now.saturating_duration_since(h.last_input) < CONTROL_IDLE => {
+                false
+            }
+            _ => {
+                *holder = Some(FloorHolder {
+                    session_gen,
+                    last_input: now,
+                    holding: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// Whether `session_gen` has the floor, without taking it.
+    fn holds(&self, session_gen: u64) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|h| h.session_gen == session_gen)
+    }
+
+    /// Record whether the holder has a key or button down.
+    fn set_holding(&self, session_gen: u64, holding: bool) {
+        if let Some(h) = self.lock().as_mut()
+            && h.session_gen == session_gen
+        {
+            h.holding = holding;
+        }
+    }
+
+    fn leave(&self, session_gen: u64) {
+        let mut holder = self.lock();
+        if holder
+            .as_ref()
+            .is_some_and(|h| h.session_gen == session_gen)
+        {
+            *holder = None;
         }
     }
 }
@@ -518,6 +615,8 @@ enum FallbackReleaseOutcome {
 struct InputReleaseFallback {
     state: Mutex<Option<TrackedInjectorState>>,
     fence: Arc<SeatResourceFence>,
+    floor: Arc<ControlFloor>,
+    session_gen: u64,
     /// Set immediately on session revocation: blocks all further `inject` / `warp` / `reset`.
     revoked: AtomicBool,
     /// Set once session teardown closes: blocks late `release_all()` from detached guards.
@@ -527,10 +626,12 @@ struct InputReleaseFallback {
 }
 
 impl InputReleaseFallback {
-    fn new(fence: Arc<SeatResourceFence>) -> Arc<Self> {
+    fn new(fence: Arc<SeatResourceFence>, floor: Arc<ControlFloor>, session_gen: u64) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(None),
             fence,
+            floor,
+            session_gen,
             revoked: AtomicBool::new(false),
             teardown_closed: AtomicBool::new(false),
             active_op: Arc::new(Mutex::new(None)),
@@ -546,6 +647,12 @@ impl InputReleaseFallback {
     fn close_teardown(&self) {
         self.revoked.store(true, Ordering::Release);
         self.teardown_closed.store(true, Ordering::Release);
+        self.floor.leave(self.session_gen);
+    }
+
+    /// Whether this session may inject now, taking control if it is free.
+    fn admit(&self) -> bool {
+        self.floor.admit(self.session_gen, Instant::now())
     }
 
     /// Wrap `inner` so this fallback sees every injection and enforces session revocation.
@@ -654,6 +761,12 @@ impl InputReleaseFallback {
     }
 }
 
+impl Drop for InputReleaseFallback {
+    fn drop(&mut self) {
+        self.floor.leave(self.session_gen);
+    }
+}
+
 struct TrackedInjector(Arc<InputReleaseFallback>);
 
 impl InputInjector for TrackedInjector {
@@ -673,6 +786,15 @@ impl InputInjector for TrackedInjector {
         let Some(st) = guard.as_mut() else {
             return Ok(());
         };
+        // Letting go is no claim to control: a device losing focus does it unprompted.
+        let letting_go = match event.kind {
+            InputKind::KeyUp | InputKind::ReleaseAll => true,
+            InputKind::MouseButton => event.val_a == 0,
+            _ => false,
+        };
+        if (letting_go && !self.0.floor.holds(self.0.session_gen)) || !self.0.admit() {
+            return Ok(());
+        }
         let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
         let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
         st.inner.inject(event)?;
@@ -697,6 +819,9 @@ impl InputInjector for TrackedInjector {
             InputKind::ReleaseAll => st.mirror.release_all(|_| {}),
             _ => {}
         }
+        self.0
+            .floor
+            .set_holding(self.0.session_gen, st.mirror.has_held_inputs());
         Ok(())
     }
 
@@ -715,6 +840,9 @@ impl InputInjector for TrackedInjector {
         let Some(st) = guard.as_mut() else {
             return Ok(());
         };
+        if !self.0.admit() {
+            return Ok(());
+        }
         let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
         let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
         st.inner.warp_normalized(norm_x, norm_y)
@@ -771,6 +899,10 @@ impl InputInjector for TrackedInjector {
         let Some(st) = guard.as_mut() else {
             return Ok(false);
         };
+        if !self.0.admit() {
+            // Consumed, not refused: the caller would otherwise retype it key by key.
+            return Ok(true);
+        }
         let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
         let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
         st.inner.inject_text(text)
@@ -793,11 +925,21 @@ impl InputInjector for TrackedInjector {
         let Some(st) = guard.as_mut() else {
             return Ok(());
         };
+        if !st.mirror.has_held_inputs()
+            && !st.mirror.has_dirty_releases()
+            && !self.0.floor.holds(self.0.session_gen)
+        {
+            // These keys never reached the OS. Releasing them would let go of the same keys
+            // held by the device in control.
+            key_state.release_all(|_| {});
+            return Ok(());
+        }
         let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
         let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
         let res = st.inner.release_all(key_state);
         if res.is_ok() && !key_state.has_held_inputs() && !key_state.has_dirty_releases() {
             st.mirror.release_all(|_| {});
+            self.0.floor.set_holding(self.0.session_gen, false);
         }
         res
     }
@@ -1499,7 +1641,7 @@ struct ReservationGuard {
 /// reservation stays refused after the newer session that overtook it has been taken down.
 #[derive(Default)]
 struct CustodyFence {
-    host_provider: Weak<SeatHostReplacementProvider>,
+    host_providers: Vec<Weak<SeatHostReplacementProvider>>,
     /// Last issued generation.
     custody_gen: u64,
     /// Seat-wide stop watermark: every generation at or below it is dead.
@@ -1594,10 +1736,10 @@ impl CustodyFence {
     /// Targeted stop: revoke every in-flight reservation for `session_id`, leaving other
     /// sessions untouched. Returns how many were revoked.
     fn fence_session(&mut self, session_id: &str) -> usize {
-        if let Some(provider) = self.host_provider.upgrade()
-            && provider.session_id == session_id
-        {
-            provider.cancel();
+        for provider in self.host_providers.iter().filter_map(Weak::upgrade) {
+            if provider.session_id == session_id {
+                provider.cancel();
+            }
         }
         self.prune_dropped();
         self.revoke_where(|r| r.session_id == session_id)
@@ -1606,7 +1748,7 @@ impl CustodyFence {
     /// Seat-wide stop: revoke every in-flight reservation and fence every issued generation.
     /// Returns how many were revoked.
     fn fence_all(&mut self) -> usize {
-        if let Some(provider) = self.host_provider.upgrade() {
+        for provider in self.host_providers.iter().filter_map(Weak::upgrade) {
             provider.cancel();
         }
         self.prune_dropped();
@@ -1923,6 +2065,9 @@ impl RetiredSessionIds {
     }
 }
 
+/// How many devices may view this seat at once.
+const MAX_SCREEN_VIEWERS: usize = 4;
+
 struct SeatState {
     pending_sender: Option<PendingSenderOffer>,
     active: Option<ActiveSession>,
@@ -1930,7 +2075,11 @@ struct SeatState {
     /// Fence over in-flight screen custody: the accepting host session, the connecting viewer
     /// session, and pending viewer offers being prepared.
     custody: CustodyFence,
+    /// The first active screen session, and the only one a viewer role may use. While any
+    /// session is active this slot is filled: the next one moves up when it empties.
     active_screen: Option<ActiveScreenSessionRuntime>,
+    /// Further host sessions, for other devices viewing this seat at the same time.
+    more_screens: Vec<ActiveScreenSessionRuntime>,
     /// Screen session ids that a stop named or whose session left the active slot.
     retired_screen_sessions: RetiredSessionIds,
     last_logs: Vec<String>,
@@ -1948,9 +2097,8 @@ impl SeatState {
         session_id: &str,
         custody_gen: u64,
     ) -> Result<(), String> {
-        if let Some(active) = &self.active_screen
+        if let Some(active) = self.screen(session_id)
             && active.role == "host"
-            && active.session_id == session_id
             && active.custody_gen == custody_gen
             && custody_gen > self.custody.fenced_through
             && !self.retired_screen_sessions.contains(session_id)
@@ -1969,11 +2117,7 @@ impl SeatState {
     /// go ahead: the reservation must still be live, and no session from a newer generation
     /// may be active or may ever have been installed (see [`CustodyFence::claim_install`]).
     fn claim_screen_install(&mut self, token: &ReservationGuard) -> bool {
-        if self
-            .active_screen
-            .as_ref()
-            .is_none_or(|a| a.custody_gen <= token.generation)
-        {
+        if self.screens().all(|a| a.custody_gen <= token.generation) {
             self.custody.claim_install(token)
         } else {
             self.custody.release(token);
@@ -1981,32 +2125,88 @@ impl SeatState {
         }
     }
 
-    /// Take the active screen session out of its slot. Its revocation is signalled here,
-    /// under the state lock, so capture and input stop before the caller awaits anything.
-    /// The session's id is retired unless `successor` continues the same session.
-    fn take_active_screen(
-        &mut self,
-        successor: Option<&str>,
-    ) -> Option<ActiveScreenSessionRuntime> {
-        let prev = self.active_screen.take()?;
-        self.displace(&prev, successor);
+    fn screens(&self) -> impl Iterator<Item = &ActiveScreenSessionRuntime> {
+        self.active_screen.iter().chain(&self.more_screens)
+    }
+
+    fn screen(&self, session_id: &str) -> Option<&ActiveScreenSessionRuntime> {
+        self.screens().find(|s| s.session_id == session_id)
+    }
+
+    /// Take every active screen session. Each revocation is signalled here, under the state
+    /// lock, so capture and input stop before the caller awaits anything. A session's id is
+    /// retired unless `successor` continues it.
+    fn take_screens(&mut self, successor: Option<&str>) -> Vec<ActiveScreenSessionRuntime> {
+        let taken: Vec<_> = self
+            .active_screen
+            .take()
+            .into_iter()
+            .chain(self.more_screens.drain(..))
+            .collect();
+        for prev in &taken {
+            self.displace(prev, successor);
+        }
+        taken
+    }
+
+    /// Take the one active screen session `session_id`, revoked as in [`Self::take_screens`].
+    fn take_screen(&mut self, session_id: &str) -> Option<ActiveScreenSessionRuntime> {
+        let prev = if self
+            .active_screen
+            .as_ref()
+            .is_some_and(|s| s.session_id == session_id)
+        {
+            self.active_screen.take()
+        } else {
+            let at = self
+                .more_screens
+                .iter()
+                .position(|s| s.session_id == session_id)?;
+            Some(self.more_screens.remove(at))
+        }?;
+        self.fill_first_screen();
+        self.displace(&prev, None);
         Some(prev)
     }
 
-    /// Install `session` as the active screen session and return the one it displaced,
-    /// already revoked. A displaced session under another id has that id retired.
+    fn fill_first_screen(&mut self) {
+        if self.active_screen.is_none() && !self.more_screens.is_empty() {
+            self.active_screen = Some(self.more_screens.remove(0));
+        }
+    }
+
+    /// Install `session` and return the one it displaced, already revoked. A host session takes
+    /// the place of an earlier one under its own id, else joins the others. A viewer session
+    /// needs the seat to itself and displaces the first; its commit has ended the rest. A
+    /// displaced session under another id has that id retired.
     fn install_screen(
         &mut self,
         session: ActiveScreenSessionRuntime,
     ) -> Option<ActiveScreenSessionRuntime> {
-        self.custody.host_provider = session
-            .replacement
-            .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
+        self.custody.host_providers.retain(|p| p.strong_count() > 0);
+        self.custody
+            .host_providers
+            .extend(session.replacement.as_ref().map(Arc::downgrade));
         let successor = session.session_id.clone();
         let successor_is_host = session.role == "host";
-        let prev = self.active_screen.replace(session)?;
+        let prev = if successor_is_host
+            && let Some(same) = self
+                .more_screens
+                .iter_mut()
+                .find(|s| s.session_id == successor)
+        {
+            std::mem::replace(same, session)
+        } else if successor_is_host
+            && self
+                .active_screen
+                .as_ref()
+                .is_some_and(|s| s.role == "host" && s.session_id != successor)
+        {
+            self.more_screens.push(session);
+            return None;
+        } else {
+            self.active_screen.replace(session)?
+        };
         if successor_is_host && let Some(ref restore) = prev.supervisor.display_restore {
             restore.mark_revoked();
         }
@@ -2021,16 +2221,17 @@ impl SeatState {
         }
     }
 
-    /// Reap an active screen session whose task has already finished. Natural completion
-    /// already persisted faults via its [`ScreenCleanupSupervisor`]; calling `take_active_screen`
+    /// Reap active screen sessions whose task has already finished. Natural completion
+    /// already persisted faults via its [`ScreenCleanupSupervisor`]; calling `take_screen`
     /// also revokes/supervises any synthetic task that exited without running natural cleanup.
-    fn reap_finished_screen(&mut self) {
-        if self
-            .active_screen
-            .as_ref()
-            .is_some_and(|s| !s.running.load(Ordering::Acquire))
-        {
-            let _ = self.take_active_screen(None);
+    fn reap_finished_screens(&mut self) {
+        let finished: Vec<String> = self
+            .screens()
+            .filter(|s| !s.running.load(Ordering::Acquire))
+            .map(|s| s.session_id.clone())
+            .collect();
+        for session_id in finished {
+            let _ = self.take_screen(&session_id);
         }
     }
 }
@@ -2168,6 +2369,7 @@ pub struct SeatService {
     /// gathering and skips rebind wiring.
     network: Option<Arc<NetworkCoordinator>>,
     display_restore_hook: Option<DisplayRestoreHook>,
+    control_floor: Arc<ControlFloor>,
     /// Shared bounded sink of screen/seat teardown faults surfaced in `Status` (F-13).
     fault_sink: Arc<SeatFaultSink>,
     /// Shared generation + abandoned-op fence protecting successor sessions from wedged OS calls
@@ -2202,6 +2404,7 @@ impl SeatService {
                 pending_screen_viewer: None,
                 custody: CustodyFence::default(),
                 active_screen: None,
+                more_screens: Vec::new(),
                 retired_screen_sessions: RetiredSessionIds::new(),
                 last_logs: Vec::new(),
                 last_flight: None,
@@ -2214,6 +2417,7 @@ impl SeatService {
             power: None,
             network: None,
             display_restore_hook: None,
+            control_floor: Arc::default(),
             fault_sink: Arc::new(SeatFaultSink::default()),
             resource_fence: Arc::new(SeatResourceFence::default()),
             #[cfg(test)]
@@ -2448,22 +2652,22 @@ impl SeatService {
     pub async fn shutdown_active(&self) {
         let shutdown_started = Instant::now();
         let deadline = tokio::time::Instant::now() + SEAT_SHUTDOWN_DEADLINE;
-        let (prev_kvm, prev_screen) = {
+        let (prev_kvm, prev_screens) = {
             let mut st = self.state.lock().await;
             st.custody.fence_all();
             st.pending_sender = None;
             st.pending_screen_viewer = None;
-            let prev_screen = st.take_active_screen(None);
-            (st.active.take(), prev_screen)
+            let prev_screens = st.take_screens(None);
+            (st.active.take(), prev_screens)
         };
 
         #[cfg(test)]
         self.custody_checkpoint(CustodyCheckpoint::ShutdownBeforeTeardown)
             .await;
 
-        let has_session_restore = prev_screen
-            .as_ref()
-            .is_some_and(|s| s.supervisor.display_restore.is_some());
+        let has_session_restore = prev_screens
+            .iter()
+            .any(|s| s.supervisor.display_restore.is_some());
         let standalone_restore = if !has_session_restore {
             self.display_restore_hook.clone().map(|hook| {
                 SessionDisplayRestore::new(
@@ -2529,28 +2733,28 @@ impl SeatService {
             }
         };
 
+        // Every session was revoked under the lock above, so they wind down side by side.
         let screen_teardown = async {
-            let Some(screen) = prev_screen else {
-                return;
-            };
-            let sid = screen.session_id.clone();
-            let started_at = screen.supervisor.started_at;
-            if tokio::time::timeout_at(deadline, screen.shutdown())
-                .await
-                .is_err()
-            {
-                let fault = AbandonedScreenWorker {
-                    session_id: sid,
-                    name: "plugged-in-seat-screen-shutdown".into(),
-                    age: started_at.elapsed(),
-                    detached: true,
-                    detail: format!(
-                        "screen shutdown exceeded seat deadline ({} ms); cleanup supervisor detached",
-                        shutdown_started.elapsed().as_millis()
-                    ),
-                };
-                eprintln!("[plugged-in-seat] {}", fault.log_line());
-                self.fault_sink.push(fault);
+            for screen in prev_screens {
+                let sid = screen.session_id.clone();
+                let started_at = screen.supervisor.started_at;
+                if tokio::time::timeout_at(deadline, screen.shutdown())
+                    .await
+                    .is_err()
+                {
+                    let fault = AbandonedScreenWorker {
+                        session_id: sid,
+                        name: "plugged-in-seat-screen-shutdown".into(),
+                        age: started_at.elapsed(),
+                        detached: true,
+                        detail: format!(
+                            "screen shutdown exceeded seat deadline ({} ms); cleanup supervisor detached",
+                            shutdown_started.elapsed().as_millis()
+                        ),
+                    };
+                    eprintln!("[plugged-in-seat] {}", fault.log_line());
+                    self.fault_sink.push(fault);
+                }
             }
         };
 
@@ -2775,11 +2979,16 @@ impl SeatService {
         {
             st.last_logs = dead.host.recent_logs();
         }
-        st.reap_finished_screen();
+        st.reap_finished_screens();
         let active_screen_session = st
             .active_screen
             .as_ref()
             .map(ActiveScreenSessionRuntime::snapshot);
+        let more_screen_sessions = st
+            .more_screens
+            .iter()
+            .map(ActiveScreenSessionRuntime::snapshot)
+            .collect();
         let (active_session, mut recent_logs) = if let Some(ref active) = st.active {
             let snap = active.engine.snapshot();
             let sess = ActiveSeatSession {
@@ -2825,6 +3034,7 @@ impl SeatService {
             owner_generation: self.lease.generation(),
             active_session,
             active_screen_session,
+            more_screen_sessions,
             recent_logs,
             sources: if self.options.capture_os {
                 plugged_in_platform::probe_source_statuses()
@@ -2837,7 +3047,11 @@ impl SeatService {
     /// Export the active (or most recent) host flight recorder as a `SCHEMA.md` JSON bundle.
     async fn handle_export_telemetry(&self, session_id: Option<String>) -> SeatResponse {
         let st = self.state.lock().await;
-        let active = st.active_screen.as_ref().and_then(|a| {
+        let wanted = match session_id.as_deref() {
+            Some(id) => st.screen(id),
+            None => st.active_screen.as_ref(),
+        };
+        let active = wanted.and_then(|a| {
             a.flight
                 .as_ref()
                 .map(|f| (a.session_id.clone(), Arc::clone(f), a.stats.carrier_tier()))
@@ -3576,11 +3790,7 @@ impl SeatService {
         if st.retired_screen_sessions.contains(session_id) {
             return Err(session_retired(session_id));
         }
-        if st
-            .active_screen
-            .as_ref()
-            .is_some_and(|a| a.session_id == session_id)
-        {
+        if st.screen(session_id).is_some() {
             return Err(session_id_in_use(session_id));
         }
         if let Some(ref p) = st.pending_screen_viewer {
@@ -3874,7 +4084,7 @@ impl SeatService {
         let wall_now = self.wall_now_unix_secs();
         let mut st = self.state.lock().await;
         // A session that already ended leaves the slot and retires its id.
-        st.reap_finished_screen();
+        st.reap_finished_screens();
         // F-13 Blocker 3: refuse conflicting host screen / interactive admission while an
         // abandoned OS display-restore or input-injector call from a prior wedged session is
         // still blocked inside the OS/driver.
@@ -3919,19 +4129,27 @@ impl SeatService {
                 ),
             ));
         }
-        if let Some(ref active) = st.active_screen {
-            if active.session_id != session_id {
+        if let Some(active) = st.screen(session_id) {
+            // The ledger may have forgotten a long-running session's offer by now.
+            if active.binding_token != offer.session_binding_token {
+                return Err(session_id_in_use(session_id));
+            }
+        } else if let Some(first) = &st.active_screen {
+            // This seat viewing elsewhere, or a full house.
+            if first.role != "host" {
                 return Err((
                     "busy",
                     format!(
                         "screen sharing session ({}) is already active on this seat",
-                        active.session_id
+                        first.session_id
                     ),
                 ));
             }
-            // The ledger may have forgotten a long-running session's offer by now.
-            if active.binding_token != offer.session_binding_token {
-                return Err(session_id_in_use(session_id));
+            if st.screens().count() >= MAX_SCREEN_VIEWERS {
+                return Err((
+                    "busy",
+                    format!("{MAX_SCREEN_VIEWERS} devices are already viewing this seat"),
+                ));
             }
         }
         st.custody
@@ -3962,7 +4180,7 @@ impl SeatService {
         };
         let provider = {
             let st = self.state.lock().await;
-            let active = st.active_screen.as_ref().ok_or_else(invalid_replacement)?;
+            let active = st.screen(&session_id).ok_or_else(invalid_replacement)?;
             let provider = active
                 .replacement
                 .as_ref()
@@ -4091,7 +4309,9 @@ impl SeatService {
         let st = self.state.lock().await;
         st.verify_same_generation_grant(&answer.session_id, provider.custody_generation)
             .map_err(|_| invalid_replacement())?;
-        let active = st.active_screen.as_ref().ok_or_else(invalid_replacement)?;
+        let active = st
+            .screen(&answer.session_id)
+            .ok_or_else(invalid_replacement)?;
         provider.publish(candidate, pins, &session_binding_token)?;
         active.stats.request_pair_replacement(pair_generation);
         Ok(answer)
@@ -4266,8 +4486,6 @@ impl SeatService {
             offer.session_id.clone(),
             self.auth_policy.clone(),
         );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let (offer_allow_mic, offer_allow_camera) = (offer.allow_mic, offer.allow_camera);
         let host_source = if self.options.capture_os {
             HostSourceMode::from_wire_str(source_mode)
         } else {
@@ -4347,6 +4565,16 @@ impl SeatService {
                 "expired_offer",
                 "screen offer expired before the host session could start".to_owned(),
             ))
+        } else if st.screens().any(|other| {
+            other.session_id != offer.session_id
+                && [other.source_mode.as_str(), source_mode].contains(&"virtual")
+        }) {
+            // Each virtual display is its own monitor, so a second viewer would not see the first.
+            Some((
+                "busy",
+                "another device is viewing this seat, and a virtual display takes only one viewer"
+                    .to_owned(),
+            ))
         } else if !st.claim_screen_install(custody) {
             Some(custody_fenced("accepting"))
         } else {
@@ -4364,8 +4592,24 @@ impl SeatService {
             SessionDisplayRestore::new(hook, Arc::clone(&self.resource_fence), session_gen)
         });
         let input_fallback = (granted_permissions == ScreenPermission::Interactive
-            && !use_noop_injector)
-            .then(|| InputReleaseFallback::new(Arc::clone(&self.resource_fence)));
+            && (!use_noop_injector || injector_factory.is_some()))
+        .then(|| {
+            InputReleaseFallback::new(
+                Arc::clone(&self.resource_fence),
+                Arc::clone(&self.control_floor),
+                session_gen,
+            )
+        });
+        // The seat has one virtual microphone and camera: the first device keeps them.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (offer_allow_mic, offer_allow_camera) = if st
+            .screens()
+            .any(|other| other.session_id != offer.session_id)
+        {
+            (Some(false), Some(false))
+        } else {
+            (offer.allow_mic, offer.allow_camera)
+        };
         let fallback_task = input_fallback.clone();
         let host_caps = host_pifs_capabilities();
         let effective_pifs =
@@ -4667,7 +4911,7 @@ impl SeatService {
             Err(r) => return reject(r),
         };
 
-        let (pending, prev_screen, reservation) = {
+        let (pending, prev_screens, reservation) = {
             let mut st = self.state.lock().await;
             let Some(ref p) = st.pending_screen_viewer else {
                 return error_response(
@@ -4724,12 +4968,12 @@ impl SeatService {
             let reservation = st
                 .custody
                 .reserve(CustodyStage::ConnectingViewer, &pending.session_id);
-            // The session this commit replaces is revoked here, under the lock.
-            let prev = st.take_active_screen(Some(&pending.session_id));
+            // The sessions this commit replaces are revoked here, under the lock.
+            let prev = st.take_screens(Some(&pending.session_id));
             (pending, prev, reservation)
         };
 
-        if let Some(prev) = prev_screen {
+        for prev in prev_screens {
             let _ = prev.shutdown().await;
         }
 
@@ -5136,14 +5380,10 @@ impl SeatService {
                     }
                     // Final for this id, whatever the stop found.
                     st.retired_screen_sessions.retire(expected);
-                    if st
-                        .active_screen
-                        .as_ref()
-                        .is_some_and(|a| a.session_id == expected)
-                    {
-                        (st.take_active_screen(None), cancelled)
+                    if let Some(screen) = st.take_screen(expected) {
+                        (vec![screen], cancelled)
                     } else if cancelled {
-                        (None, true)
+                        (Vec::new(), true)
                     } else {
                         return SeatResponse::Ok {
                             message: "Screen session already inactive".into(),
@@ -5153,12 +5393,16 @@ impl SeatService {
                 None => {
                     let cancelled = st.custody.fence_all() > 0;
                     st.pending_screen_viewer = None;
-                    (st.take_active_screen(None), cancelled)
+                    (st.take_screens(None), cancelled)
                 }
             }
         };
-        if let Some(screen) = to_stop {
-            let faults = screen.shutdown().await;
+        if !to_stop.is_empty() {
+            // Already revoked, so they wind down side by side.
+            let mut faults = Vec::new();
+            for screen in to_stop {
+                faults.extend(screen.shutdown().await);
+            }
             let lines: Vec<String> = faults.iter().map(AbandonedScreenWorker::log_line).collect();
             if lines.is_empty() {
                 SeatResponse::Ok {
@@ -7143,6 +7387,229 @@ mod tests {
         let (bc, bm) = b.transport.peers();
         bc.close();
         bm.close();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Several devices viewing one seat.
+    // ---------------------------------------------------------------------------------------
+
+    fn viewing(d: &SeatDescriptor) -> Vec<&str> {
+        d.active_screen_session
+            .iter()
+            .chain(&d.more_screen_sessions)
+            .map(|s| s.session_id.as_str())
+            .collect()
+    }
+
+    /// Bytes of video a raw viewer has received so far.
+    fn count_media(media: &PeerSession) -> Arc<AtomicU64> {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let (media, counter) = (media.clone(), Arc::clone(&bytes));
+        drop(tokio::spawn(async move {
+            while let Ok(d) = media.recv_raw_datagram().await {
+                counter.fetch_add(d.len() as u64, Ordering::SeqCst);
+            }
+        }));
+        bytes
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn several_devices_view_one_seat_and_leave_independently() {
+        let _serial = media_lock().lock().await;
+        let host = test_seat("mvh", None);
+        let mut viewers = Vec::new();
+        for i in 0..MAX_SCREEN_VIEWERS {
+            let seat = test_seat(&format!("mvv{i}"), None);
+            let sid = format!("view-{i}");
+            let n = negotiate(
+                &seat,
+                &host,
+                &sid,
+                ScreenDialDirection::ViewerDialsHost,
+                false,
+            )
+            .await;
+            let (ctrl, media) = dial_raw_legs(&n.transport, &n.grant).await;
+            ctrl.send_raw_datagram(clkp().into()).expect("CLKP");
+            let bytes = count_media(&media);
+            viewers.push((seat, ctrl, media, bytes, n.transport));
+        }
+        assert_eq!(
+            viewing(&status(&host).await),
+            ["view-0", "view-1", "view-2", "view-3"]
+        );
+        assert!(
+            wait_until(Duration::from_secs(15), || viewers
+                .iter()
+                .all(|v| v.3.load(Ordering::SeqCst) > 10_000))
+            .await,
+            "every device must get video: {:?}",
+            viewers
+                .iter()
+                .map(|v| v.3.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        );
+
+        // One more than the seat takes is refused, and disturbs nobody.
+        let late = test_seat("mvlate", None);
+        let (offer, _t, _a) =
+            prepare_delegated(&late, "late", ScreenDialDirection::ViewerDialsHost, false).await;
+        let refused = host
+            .svc
+            .handle_request(SeatRequest::AcceptScreenOffer {
+                offer,
+                peer_daemon_id: None,
+            })
+            .await;
+        assert_eq!(error_code(&refused), "busy", "{refused:?}");
+
+        // The first and a later one leave, one stopped and one just gone. The rest play on.
+        stop_screen(&host, "view-0").await;
+        viewers[2].1.close();
+        viewers[2].2.close();
+        let gone = Instant::now() + Duration::from_secs(10);
+        while viewing(&status(&host).await).len() > 2 && Instant::now() < gone {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(viewing(&status(&host).await), ["view-1", "view-3"]);
+        let before = [1, 3].map(|i: usize| viewers[i].3.load(Ordering::SeqCst));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                viewers[1].3.load(Ordering::SeqCst) > before[0]
+                    && viewers[3].3.load(Ordering::SeqCst) > before[1]
+            })
+            .await,
+            "the devices that stayed must keep getting video"
+        );
+
+        // A seat-wide stop still ends them all.
+        host.svc.shutdown_active().await;
+        assert!(viewing(&status(&host).await).is_empty());
+        assert!(
+            wait_until(Duration::from_secs(5), || viewers[1].2.is_closed()
+                && viewers[3].2.is_closed())
+            .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_the_device_in_use_controls_the_seat() {
+        let _serial = media_lock().lock().await;
+        let os = Arc::new(Mutex::new(InjectorState::default()));
+        let host = test_seat("cth", Some(recording_factory(&os)));
+        let held = || {
+            os.lock()
+                .expect("os")
+                .held
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let mut legs = Vec::new();
+        for name in ["mac", "ipad"] {
+            let seat = test_seat(&format!("ct{name}"), None);
+            let n = negotiate(
+                &seat,
+                &host,
+                name,
+                ScreenDialDirection::ViewerDialsHost,
+                true,
+            )
+            .await;
+            assert!(n.answer.allow_input, "both may control, one at a time");
+            let (ctrl, media) = dial_raw_legs(&n.transport, &n.grant).await;
+            legs.push((seat, ctrl, media, n.transport, 0_u64));
+        }
+        let mac = legs[0].1.clone();
+        let mut send = |who: usize, kind: InputKind, code: u16| {
+            legs[who].4 += 1;
+            let ev = InputEvent::new(legs[who].4, 0, kind, code, 1, 0);
+            legs[who]
+                .1
+                .send_raw_datagram(piin(&ev).into())
+                .expect("PIIN");
+        };
+        const SHIFT: u16 = 0xE1;
+        const W: u16 = 0x1A;
+        const Q: u16 = 0x14;
+
+        send(0, InputKind::KeyDown, SHIFT);
+        assert!(wait_until(Duration::from_secs(5), || held() == [SHIFT]).await);
+
+        // The Mac holds a key, so the iPad cannot take over however long it waits. Letting go
+        // on the iPad must not let go of the Mac's key either.
+        let holding = {
+            let ctrl = mac.clone();
+            tokio::spawn(async move {
+                let mut keys = plugged_in_protocol::PressedKeys::default();
+                keys.insert(SHIFT as u8);
+                loop {
+                    let mut wire = [0; plugged_in_protocol::KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+                    plugged_in_protocol::KeyStateSnapshot::new(1, keys, 0)
+                        .encode_datagram(&mut wire);
+                    let _ = ctrl.send_raw_datagram(wire.to_vec().into());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+        };
+        tokio::time::sleep(CONTROL_IDLE + Duration::from_millis(200)).await;
+        send(1, InputKind::KeyDown, W);
+        send(1, InputKind::ReleaseAll, 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(held(), [SHIFT]);
+        holding.abort();
+
+        // Still the Mac's right after it lets go, then free once it has been idle.
+        send(0, InputKind::KeyUp, SHIFT);
+        assert!(wait_until(Duration::from_secs(5), || held().is_empty()).await);
+        send(1, InputKind::KeyDown, W);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(held().is_empty(), "the Mac was in use a moment ago");
+        send(1, InputKind::KeyUp, W);
+        tokio::time::sleep(CONTROL_IDLE).await;
+        send(1, InputKind::KeyDown, Q);
+        assert!(wait_until(Duration::from_secs(5), || held() == [Q]).await);
+        send(0, InputKind::KeyDown, W);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(held(), [Q], "now the iPad has control");
+
+        // The iPad leaves mid-press: its key is let go and the Mac has control at once.
+        stop_screen(&host, "ipad").await;
+        assert!(held().is_empty(), "no stuck keys");
+        send(0, InputKind::KeyUp, W);
+        send(0, InputKind::KeyDown, Q);
+        assert!(wait_until(Duration::from_secs(5), || held() == [Q]).await);
+        stop_screen(&host, "mac").await;
+        assert!(held().is_empty(), "no stuck keys");
+    }
+
+    #[tokio::test]
+    async fn the_last_device_to_leave_restores_the_display() {
+        let restored = Arc::new(AtomicU64::new(0));
+        let hook: DisplayRestoreHook = {
+            let restored = Arc::clone(&restored);
+            Arc::new(move || {
+                restored.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        // Whichever order they leave in.
+        for leaving_order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            restored.store(0, Ordering::SeqCst);
+            let fence = Arc::new(SeatResourceFence::default());
+            let sessions: Vec<_> = (0..3)
+                .map(|_| {
+                    let generation = fence.activate_host_session();
+                    SessionDisplayRestore::new(Arc::clone(&hook), Arc::clone(&fence), generation)
+                })
+                .collect();
+            for (left, i) in leaving_order.into_iter().enumerate() {
+                assert_eq!(restored.load(Ordering::SeqCst), 0, "{left} have left");
+                let outcome = sessions[i].run_once(Duration::from_secs(2)).await;
+                let last = left == 2;
+                assert_eq!(outcome == RestoreOutcome::Completed, last, "{outcome:?}");
+            }
+            assert_eq!(restored.load(Ordering::SeqCst), 1);
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -10810,7 +11277,7 @@ mod tests {
             ));
             active.peer_daemon_id = Some("owner".into());
             active.replacement = Some(provider.clone());
-            st.custody.host_provider = Arc::downgrade(&provider);
+            st.custody.host_providers = vec![Arc::downgrade(&provider)];
             provider
         };
         (seat, provider)
@@ -11233,7 +11700,8 @@ mod tests {
 
             // Simulate a key held on the embedder injector that the wedged host task never drops.
             let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-            let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let fallback =
+                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
             let mut tracked =
                 fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
             let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 0, 0);
@@ -11540,7 +12008,8 @@ mod tests {
                 "err" => FallbackFaultInjector(FallbackFaultInjectorMode::ReturnErr),
                 _ => FallbackFaultInjector(FallbackFaultInjectorMode::LeaveDirtyAfterOk),
             };
-            let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let fallback =
+                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
             let mut tracked = fallback.install(Box::new(injector));
             let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
             tracked.inject(&key_down).expect("inject key down");
@@ -11716,7 +12185,8 @@ mod tests {
             let post_wedge_releases = Arc::new(AtomicUsize::new(0));
             let wedged_done = Arc::new(AtomicBool::new(false));
 
-            let fallback_a = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+            let fallback_a =
+                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
             let mut tracked_a = fallback_a.install(Box::new(WedgedInjectTestInjector {
                 entered_tx: Mutex::new(Some(entered_tx)),
                 unblock_rx: Mutex::new(Some(unblock_rx)),
@@ -11959,7 +12429,8 @@ mod tests {
         );
 
         let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-        let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+        let fallback =
+            InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
         let mut tracked =
             fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
         let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
@@ -12181,7 +12652,8 @@ mod tests {
         );
 
         let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-        let fallback = InputReleaseFallback::new(Arc::clone(&svc.resource_fence));
+        let fallback =
+            InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
         let mut tracked =
             fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
         let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
@@ -12746,7 +13218,7 @@ mod tests {
 
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let fence = Arc::new(SeatResourceFence::default());
-        let fallback = InputReleaseFallback::new(fence);
+        let fallback = InputReleaseFallback::new(fence, Arc::default(), 1);
         let mut injector = fallback.install(Box::new(RecordingTextInjector {
             calls: Arc::clone(&calls),
         }));

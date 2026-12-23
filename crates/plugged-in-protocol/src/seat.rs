@@ -509,6 +509,9 @@ pub struct SeatDescriptor {
     pub active_session: Option<ActiveSeatSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_screen_session: Option<ActiveScreenSession>,
+    /// Further devices viewing this seat at the same time, besides `active_screen_session`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_screen_sessions: Vec<ActiveScreenSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
     /// Per-source (`display` / `virtual`) unattended readiness truth.
