@@ -1966,14 +1966,9 @@ impl PrestartedMonitorCapture {
                 let decision =
                     plugged_in_protocol::resolve_cursor_ownership(owner, sampler.supports_picr());
                 let cap = resolve_receiver_video_capability(capability);
-                let clamped = plugged_in_media::clamp_negotiated_video_mode(
-                    plugged_in_media::VideoModeRequest {
-                        width: 1920,
-                        height: 1080,
-                        fps: cap.max_fps.clamp(30, 120),
-                    },
-                    cap,
-                );
+                let native_pixels = plugged_in_platform::query_captured_display_pixel_size(None);
+                let clamped =
+                    super::encoder::resolve_macos_capture_mode(source, native_pixels, cap);
                 plugged_in_media::macos::MacCaptureConfig {
                     display_id: None,
                     width: clamped.width,

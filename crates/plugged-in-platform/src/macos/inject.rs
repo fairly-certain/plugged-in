@@ -62,6 +62,47 @@ pub fn current_cursor_pos() -> Option<(f64, f64)> {
     Some((pt.x, pt.y))
 }
 
+/// Query a display's backing pixel dimensions via `CGDisplayCopyDisplayMode`.
+/// Uses `CGMainDisplayID()` when `display_id` is `None` or `Some(0)`, falling back to logical
+/// dimensions if CoreGraphics reports `0` backing pixels.
+pub fn query_display_pixel_size(display_id: Option<u32>) -> Option<(u32, u32)> {
+    let id = match display_id {
+        Some(id) if id != 0 => id,
+        _ => {
+            // SAFETY: `CGMainDisplayID` is a pure read-only CoreGraphics query.
+            unsafe { CGMainDisplayID() }
+        }
+    };
+    if id == 0 {
+        return None;
+    }
+    // SAFETY: Returns a +1 `CGDisplayModeRef` (or null), always released via `CGDisplayModeRelease`.
+    let mode = unsafe { CGDisplayCopyDisplayMode(id) };
+    if mode.is_null() {
+        return None;
+    }
+    // SAFETY: `mode` is non-null; read its dimensions and release immediately.
+    let (logical_w, logical_h, pixel_w, pixel_h) = unsafe {
+        let lw = CGDisplayModeGetWidth(mode);
+        let lh = CGDisplayModeGetHeight(mode);
+        let pw = CGDisplayModeGetPixelWidth(mode);
+        let ph = CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        (lw, lh, pw, ph)
+    };
+    let (w, h) = if pixel_w > 0 && pixel_h > 0 {
+        (pixel_w, pixel_h)
+    } else if logical_w > 0 && logical_h > 0 {
+        (logical_w, logical_h)
+    } else {
+        return None;
+    };
+    Some((
+        u32::try_from(w).unwrap_or(u32::MAX),
+        u32::try_from(h).unwrap_or(u32::MAX),
+    ))
+}
+
 /// Query a display's logical dimensions and HiDPI scale factor via `CGDisplayCopyDisplayMode`.
 /// Uses `CGMainDisplayID()` when `display_id` is `None` or `Some(0)`.
 pub fn query_display_geometry(display_id: Option<u32>) -> Option<CapturedDisplayGeometry> {

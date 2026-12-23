@@ -814,6 +814,35 @@ where
     }
 }
 
+/// Resolve macOS capture & encoder dimensions for `source` without hardcoding `1920x1080` on
+/// physical displays (`3440x1440` ultrawides, `3024x1964` Retina XDR, etc.).
+///
+/// - `Display`: prefers the display's real backing pixel dimensions (`native_display_pixels`) when
+///   valid (`>= 16x16`), falling back to `1920x1080` if headless/unavailable.
+/// - `Virtual` / `Synthetic`: preserves the `1920x1080` baseline unless constrained by `cap`.
+///
+/// Always clamps through [`clamp_negotiated_video_mode`] so aspect ratio, even alignment, and
+/// receiver HEVC level ceilings (such as `hevc_1080p60()` on older mobile SoCs) stay enforced.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn resolve_macos_capture_mode(
+    source: HostSourceMode,
+    native_display_pixels: Option<(u32, u32)>,
+    cap: ReceiverVideoCapability,
+) -> plugged_in_media::ClampedVideoMode {
+    let (req_w, req_h) = match (source, native_display_pixels) {
+        (HostSourceMode::Display, Some((w, h))) if w >= 16 && h >= 16 => (w, h),
+        _ => (1920, 1080),
+    };
+    clamp_negotiated_video_mode(
+        VideoModeRequest {
+            width: req_w,
+            height: req_h,
+            fps: cap.max_fps.clamp(30, 120),
+        },
+        cap,
+    )
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn refresh_captured_display_geometry(
     display_id: Option<u32>,
@@ -895,14 +924,11 @@ pub(super) fn run_pinned_blocking_encoder(
         let _latency_guard = plugged_in_platform::LatencyCriticalGuard::acquire();
         plugged_in_media::apple::elevate_media_thread_qos();
 
-        let clamped = clamp_negotiated_video_mode(
-            VideoModeRequest {
-                width: 1920,
-                height: 1080,
-                fps: receiver_video_capability.max_fps.clamp(30, 120),
-            },
-            receiver_video_capability,
-        );
+        let native_display_pixels = (source == HostSourceMode::Display)
+            .then(|| plugged_in_platform::query_captured_display_pixel_size(None))
+            .flatten();
+        let clamped =
+            resolve_macos_capture_mode(source, native_display_pixels, receiver_video_capability);
         let width = clamped.width;
         let height = clamped.height;
         let fps = clamped.fps;
@@ -3475,5 +3501,54 @@ mod tests {
             "blackout at 20 fps must cut bitrate sharply (got {} vs pre-blackout {pre_blackout_kbps})",
             abr.current_kbps()
         );
+    }
+
+    #[test]
+    fn resolve_macos_capture_mode_preserves_native_display_pixels_and_clamps_for_receivers() {
+        use plugged_in_media::ReceiverVideoCapability;
+
+        // 3440x1440 ultrawide -> 4K-capable viewer (Mac / iPad A13+) stays native 1:1.
+        let uw = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Display,
+            Some((3440, 1440)),
+            ReceiverVideoCapability::hevc_4k120(),
+        );
+        assert_eq!((uw.width, uw.height, uw.fps), (3440, 1440, 120));
+
+        // 3024x1964 MacBook Pro Retina XDR stays native 1:1 for 4K viewers.
+        let xdr = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Display,
+            Some((3024, 1964)),
+            ReceiverVideoCapability::hevc_4k120(),
+        );
+        assert_eq!((xdr.width, xdr.height), (3024, 1964));
+
+        // 5K Studio Display clamps cleanly to 4K preserving 16:9 aspect ratio.
+        let five_k = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Display,
+            Some((5120, 2880)),
+            ReceiverVideoCapability::hevc_4k120(),
+        );
+        assert_eq!((five_k.width, five_k.height), (3840, 2160));
+
+        // 3440x1440 clamped for a 1080p60-only mobile receiver preserves 21:9 aspect ratio.
+        let phone = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Display,
+            Some((3440, 1440)),
+            ReceiverVideoCapability::hevc_1080p60(),
+        );
+        assert_eq!((phone.width, phone.height, phone.fps), (1920, 802, 60));
+
+        // Synthetic, Virtual, and headless Display fallback keep 1920x1080.
+        for (src, px) in [
+            (super::HostSourceMode::Display, None),
+            (super::HostSourceMode::Display, Some((0, 0))),
+            (super::HostSourceMode::Synthetic, Some((3440, 1440))),
+            (super::HostSourceMode::Virtual, Some((3440, 1440))),
+        ] {
+            let m =
+                super::resolve_macos_capture_mode(src, px, ReceiverVideoCapability::hevc_4k120());
+            assert_eq!((m.width, m.height), (1920, 1080), "src={src:?} px={px:?}");
+        }
     }
 }

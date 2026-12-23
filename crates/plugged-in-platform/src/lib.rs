@@ -264,6 +264,21 @@ fn macos_display_rects() -> Vec<plugged_in_protocol::DisplayRect> {
         .collect()
 }
 
+/// Query the captured display's native backing pixel dimensions on macOS (`CGMainDisplayID()`
+/// when `display_id` is `None`). Returns `None` on platforms whose capture pipeline reports
+/// dimensions directly (such as Linux PipeWire).
+pub fn query_captured_display_pixel_size(display_id: Option<u32>) -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::inject::query_display_pixel_size(display_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
+}
+
 /// Query the real captured display's identity, logical dimensions, and HiDPI scale factor.
 pub fn query_captured_display_geometry(
     display_id: Option<u32>,
