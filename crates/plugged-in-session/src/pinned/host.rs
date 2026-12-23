@@ -3439,6 +3439,7 @@ async fn run_streamer(
             let mut last_media_network_path: NetworkPath = media_session.network_path();
             let mut last_vgeo: Option<plugged_in_protocol::DisplayGeometryData> = None;
             let mut recovery_suppressor = HostRecoverySuppressor::default();
+            let mut stuck_viewer = crate::media_send::StuckViewer::default();
             host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
             host_media_log.log_lifecycle("session_start", "active", audio.is_some());
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
@@ -3628,6 +3629,26 @@ async fn run_streamer(
                                     }
                                     continue;
                                 }
+                                let keyframe_pending =
+                                    abr.lock().is_ok_and(|g| g.abr().is_keyframe_pending());
+                                match stuck_viewer.judge(
+                                    keyframe_pending,
+                                    ef.is_keyframe,
+                                    Instant::now(),
+                                ) {
+                                    crate::media_send::StuckViewerVerdict::Send => {}
+                                    crate::media_send::StuckViewerVerdict::Hold => {
+                                        stats.frames_held.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    crate::media_send::StuckViewerVerdict::Resume => {
+                                        stats.frames_held.fetch_add(1, Ordering::Relaxed);
+                                        recovery_suppressor.arm(Instant::now());
+                                        let _ = abr.lock().map(|mut g| g.request_manual_keyframe());
+                                        wake_encoder(&input_wake);
+                                        continue;
+                                    }
+                                }
                                 if relay_clamp.video_paused() {
                                     // `DirectOnlyPause`: drop video while relayed; `VO` stays live.
                                     deferred_parity.clear();
@@ -3797,6 +3818,7 @@ async fn run_streamer(
                                         require_idr = false;
                                         if ef.is_keyframe {
                                             recovery_suppressor.on_keyframe_sent();
+                                            stuck_viewer.on_keyframe_sent(Instant::now());
                                             if let Ok(mut throttle) = forced_idr_throttle.lock() {
                                                 throttle.on_idr_sent(Instant::now(), ef.frame_id);
                                             }

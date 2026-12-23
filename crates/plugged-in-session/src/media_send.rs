@@ -611,6 +611,74 @@ impl HostRecoverySuppressor {
     }
 }
 
+/// How long a viewer may go without taking up a recovery keyframe before it counts as stuck.
+const STUCK_VIEWER_AFTER: Duration = Duration::from_secs(2);
+/// How often a stuck viewer is offered a fresh keyframe, so it can resume within this time.
+const STUCK_VIEWER_KEYFRAME_EVERY: Duration = Duration::from_secs(1);
+
+/// Stops feeding a viewer that takes nothing up: one whose app is frozen, or suspended with its
+/// connection still open. Such a viewer keeps asking for a keyframe and ignores each it is sent,
+/// and every frame in between is airtime the other devices on the same Wi-Fi could use.
+#[derive(Debug, Default)]
+pub(crate) struct StuckViewer {
+    asking_since: Option<Instant>,
+    keyframes_sent: u32,
+    last_keyframe: Option<Instant>,
+}
+
+/// What to do with a frame that is ready to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StuckViewerVerdict {
+    Send,
+    Hold,
+    /// The viewer is back. The frames held meanwhile left a gap, so it needs a keyframe now.
+    Resume,
+}
+
+impl StuckViewer {
+    pub(crate) fn judge(
+        &mut self,
+        keyframe_pending: bool,
+        is_keyframe: bool,
+        now: Instant,
+    ) -> StuckViewerVerdict {
+        if !keyframe_pending {
+            let resumed = self.is_stuck(now) && !is_keyframe;
+            *self = Self::default();
+            return if resumed {
+                StuckViewerVerdict::Resume
+            } else {
+                StuckViewerVerdict::Send
+            };
+        }
+        self.asking_since.get_or_insert(now);
+        let due = is_keyframe
+            && self
+                .last_keyframe
+                .is_none_or(|at| now.saturating_duration_since(at) >= STUCK_VIEWER_KEYFRAME_EVERY);
+        if !self.is_stuck(now) || due {
+            StuckViewerVerdict::Send
+        } else {
+            StuckViewerVerdict::Hold
+        }
+    }
+
+    pub(crate) fn on_keyframe_sent(&mut self, now: Instant) {
+        if self.asking_since.is_some() {
+            self.keyframes_sent = self.keyframes_sent.saturating_add(1);
+            self.last_keyframe = Some(now);
+        }
+    }
+
+    /// One lost keyframe is ordinary loss. Two ignored over this long is not.
+    fn is_stuck(&self, now: Instant) -> bool {
+        self.keyframes_sent >= 2
+            && self
+                .asking_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= STUCK_VIEWER_AFTER)
+    }
+}
+
 /// Compute the whole-frame send budget for `frame`.
 ///
 /// - Normal P-frames (`< 128 KiB`) keep a tight 75 ms budget on normal links, or 100 ms on
@@ -2166,6 +2234,63 @@ mod tests {
             let _ = release_tx.send(());
             blocker.await.expect("blocker finishes cleanly");
         });
+    }
+
+    #[test]
+    fn a_stuck_viewer_gets_only_a_keyframe_a_second_until_it_resumes() {
+        use StuckViewerVerdict::{Resume, Send};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut viewer = StuckViewer::default();
+        assert_eq!(viewer.judge(false, false, at(0)), Send);
+
+        // 60 fps to a viewer that keeps asking, with a keyframe every 300 ms, for 30 s.
+        let mut sent = [0_u32; 31];
+        let mut keyframes = 0;
+        for frame in 0..1_800_u64 {
+            let ms = frame * 1_000 / 60;
+            let is_keyframe = frame.is_multiple_of(18);
+            if viewer.judge(true, is_keyframe, at(ms)) == Send {
+                sent[(ms / 1_000) as usize] += 1;
+                if is_keyframe {
+                    keyframes += 1;
+                    viewer.on_keyframe_sent(at(ms));
+                }
+            }
+        }
+        assert_eq!(sent[0], 60, "ordinary loss changes nothing");
+        assert!(sent[3..30].iter().all(|&n| n <= 1), "{sent:?}");
+        assert!(
+            keyframes >= 25,
+            "it is still offered a way back: {keyframes}"
+        );
+
+        // It took one up: the next dependent frame would refer to frames it never got.
+        assert_eq!(viewer.judge(false, false, at(30_050)), Resume);
+        assert_eq!(viewer.judge(false, true, at(30_080)), Send);
+        assert_eq!(viewer.judge(false, false, at(30_096)), Send);
+    }
+
+    #[test]
+    fn a_lossy_link_that_recovers_is_never_taken_for_a_stuck_viewer() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut viewer = StuckViewer::default();
+        // Loss every second, each repaired by one keyframe 400 ms later.
+        for second in 0..20_u64 {
+            for frame in 0..60_u64 {
+                let ms = second * 1_000 + frame * 1_000 / 60;
+                let pending = frame < 24;
+                let is_keyframe = frame == 6;
+                assert_eq!(
+                    viewer.judge(pending, is_keyframe, at(ms)),
+                    StuckViewerVerdict::Send
+                );
+                if is_keyframe {
+                    viewer.on_keyframe_sent(at(ms));
+                }
+            }
+        }
     }
 
     #[test]
