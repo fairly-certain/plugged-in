@@ -646,6 +646,13 @@ pub struct LiveVideoAbr {
     /// When an absence last restored the rate, while that is still on probation.
     absence_restored_us: Option<u64>,
     absence_distrusted_until_us: u64,
+    /// Monotonic timestamps of sent frames still awaiting acknowledgement (`echo_probe_us >= ts`).
+    /// Prevents quiet inter-repaint desktop gaps (e.g. 80–99 ms at 12–19 fps) from inflating
+    /// network `silence_ms` when no frame was actually in flight.
+    unacked_sends: VecDeque<u64>,
+    /// Number of `note_frame_sent` calls observed; once `>= 2`, callers are tracking per-frame
+    /// sends and `silence_ms` is measured from the oldest unacknowledged frame in `unacked_sends`.
+    send_events_seen: u32,
 }
 
 impl LiveVideoAbr {
@@ -689,6 +696,8 @@ impl LiveVideoAbr {
             congestion_events: 0,
             lan_window_drops: 0,
             lan_window_start_us: 0,
+            unacked_sends: VecDeque::with_capacity(64),
+            send_events_seen: 0,
         }
     }
 
@@ -800,6 +809,7 @@ impl LiveVideoAbr {
         self.saw_loss_since_tick = false;
         self.lan_window_drops = 0;
         self.lan_window_start_us = 0;
+        self.unacked_sends.clear();
         self.last_media_progress_us = now_us;
         self.resume_grace_until_us = now_us.saturating_add(IDLE_RESUME_GRACE_US);
     }
@@ -823,9 +833,17 @@ impl LiveVideoAbr {
             && queue_ms <= FALSE_ALARM_RTT_MARGIN_MS
             && now_us >= self.absence_distrusted_until_us
         {
+            let last_heard_us = if self.send_events_seen >= 2 {
+                self.unacked_sends
+                    .front()
+                    .copied()
+                    .unwrap_or(self.last_media_progress_us)
+            } else {
+                self.last_media_progress_us
+            };
             self.absence = Some(RadioAbsence {
                 pre_mbps,
-                last_heard_us: self.last_media_progress_us,
+                last_heard_us,
                 resumed_us: None,
             });
         }
@@ -864,6 +882,7 @@ impl LiveVideoAbr {
         self.saw_loss_since_tick = false;
         self.lan_window_drops = 0;
         self.lan_window_start_us = 0;
+        self.unacked_sends.clear();
     }
 
     /// A queue cut soon after a restored rate shows the link could not carry it after all.
@@ -886,11 +905,27 @@ impl LiveVideoAbr {
         }
     }
 
-    /// Anchor the active-send silence timer on first transmitted frame so a total initial
-    /// blackout still triggers silence detection even if zero ACKs ever return.
+    /// Record a transmitted frame at `now_us`. Anchors the initial silence timer on frame #1 and
+    /// tracks unacknowledged in-flight frames so quiet inter-repaint desktop gaps do not trigger
+    /// false network silence cuts.
     pub fn note_frame_sent(&mut self, now_us: u64) {
+        self.send_events_seen = self.send_events_seen.saturating_add(1);
         if self.last_media_progress_us == 0 {
             self.last_media_progress_us = now_us;
+        }
+        if self.unacked_sends.len() == 64 {
+            self.unacked_sends.pop_front();
+        }
+        self.unacked_sends.push_back(now_us);
+    }
+
+    fn acknowledge_sends_through(&mut self, echo_probe_us: u64) {
+        while self
+            .unacked_sends
+            .front()
+            .is_some_and(|&sent_us| sent_us <= echo_probe_us)
+        {
+            self.unacked_sends.pop_front();
         }
     }
 
@@ -962,6 +997,7 @@ impl LiveVideoAbr {
             // absence, so its losses and delays are the absence's.
             self.max_echo_probe_us = echo_probe_us;
             self.last_media_progress_us = now_us;
+            self.acknowledge_sends_through(echo_probe_us);
             self.silence_confirm_count = 0;
             self.silence_confirm_at_us = None;
             if needs_keyframe || delta_drop > 0 {
@@ -1040,6 +1076,7 @@ impl LiveVideoAbr {
         let latest_rtt_ms = if fresh_probe && now_us > echo_probe_us {
             self.max_echo_probe_us = echo_probe_us;
             self.last_media_progress_us = now_us;
+            self.acknowledge_sends_through(echo_probe_us);
             self.silence_confirm_count = 0;
             self.silence_confirm_at_us = None;
             let raw_us = now_us - echo_probe_us;
@@ -1209,6 +1246,7 @@ impl LiveVideoAbr {
     pub fn poll_action(&mut self, now_us: u64, is_desktop_idle: bool) -> LiveAbrAction {
         if is_desktop_idle {
             self.was_idle = true;
+            self.unacked_sends.clear();
             self.rtt_confirm_count = 0;
             self.rtt_elevated_anchor = None;
             self.silence_confirm_count = 0;
@@ -1242,6 +1280,12 @@ impl LiveVideoAbr {
         let in_resume_grace = now_us < self.resume_grace_until_us;
         let silence_ms = if is_desktop_idle || self.last_media_progress_us == 0 {
             0.0
+        } else if self.send_events_seen >= 2 {
+            // Once the caller tracks per-frame sends, measure how long the oldest unacknowledged
+            // frame has actually waited in flight (0 ms when no frame is unacknowledged).
+            self.unacked_sends.front().map_or(0.0, |&oldest_us| {
+                now_us.saturating_sub(oldest_us) as f64 / 1_000.0
+            })
         } else {
             now_us.saturating_sub(self.last_media_progress_us) as f64 / 1_000.0
         };
@@ -3583,5 +3627,86 @@ mod tests {
             abr.poll_action(now, false);
         }
         assert!(!abr.is_radio_absent(), "this silence counts as congestion");
+    }
+
+    /// Reproduces the live 12–19 fps desktop cadence where 85–95 ms pauses between repaints stay
+    /// below `is_paced_capture_idle`'s 100 ms threshold. Because every prior frame is already
+    /// acknowledged, no frame is waiting in flight and `silence_ms` must stay 0 (zero 35 -> 12.25
+    /// Mbps false cliff drops), while a genuine blackout on an unacknowledged frame still cuts.
+    #[test]
+    fn intermittent_desktop_gaps_do_not_trigger_false_silence_cliffs_but_real_blackout_does() {
+        let mut abr = LiveVideoAbr::new(1, 35_000, 750, 35_000);
+        let mut now = 1_000_000u64;
+        let mut seq = 0u32;
+
+        // Warm baseline at 5 ms RTT with steady 60 fps sends.
+        for _ in 0..10 {
+            now += 16_667;
+            abr.note_frame_sent(now);
+            let probe_us = now + 200; // host send_ts_us slightly after encode note_frame_sent
+            seq += 1;
+            abr.on_video_ack(probe_us + 5_000, 1, seq, seq, 0, 0, false, probe_us, 0);
+            let act = abr.poll_action(probe_us + 5_000, false);
+            assert!(act.drain_pause_ms.is_none());
+        }
+        assert_eq!(abr.current_kbps(), 35_000);
+
+        // Intermittent desktop cadence: 90 ms quiet gaps (still non-idle) followed by a frame
+        // whose VACK arrives 38 ms later (38 + 90 = 128 ms since previous VACK > 120 ms floor!).
+        for _ in 0..20 {
+            // Poll at 20 ms intervals across the 90 ms quiet gap with is_desktop_idle = false.
+            for _ in 0..4 {
+                now += 20_000;
+                let act = abr.poll_action(now, false);
+                assert!(
+                    act.drain_pause_ms.is_none(),
+                    "quiet gap with no unacked frame must never fire silence cliff at {now}"
+                );
+                assert_eq!(abr.current_kbps(), 35_000);
+                assert!(!abr.is_stressed(now));
+            }
+            now += 10_000; // 90 ms total gap since previous frame
+            abr.note_frame_sent(now);
+            let probe_us = now + 200;
+            // Poll 35 ms later while VACK is still in flight (125 ms since prior VACK, only 35 ms since send).
+            let mid = now + 35_000;
+            let mid_act = abr.poll_action(mid, false);
+            assert!(
+                mid_act.drain_pause_ms.is_none(),
+                "35 ms in-flight wait must not inherit prior 90 ms quiet gap"
+            );
+            assert_eq!(abr.current_kbps(), 35_000);
+            assert!(!abr.is_stressed(mid));
+
+            // VACK arrives at +38 ms with 8 ms network RTT + 30 ms viewer hold.
+            now += 38_000;
+            seq += 1;
+            abr.on_video_ack(now, 1, seq, seq, 0, 0, false, probe_us, 30_000);
+            let ack_act = abr.poll_action(now, false);
+            assert!(ack_act.drain_pause_ms.is_none());
+            assert_eq!(abr.current_kbps(), 35_000);
+        }
+
+        // Now simulate a genuine blackout while frames ARE being sent and never ACKed.
+        let mut cut_seen = false;
+        let blackout_start = now;
+        while now < blackout_start + 300_000 {
+            now += 20_000;
+            if (now - blackout_start).is_multiple_of(40_000) {
+                abr.note_frame_sent(now);
+            }
+            if abr.poll_action(now, false).drain_pause_ms.is_some() {
+                cut_seen = true;
+            }
+        }
+        assert!(
+            cut_seen,
+            "real blackout with unacked frames must fire silence cliff"
+        );
+        assert!(
+            abr.current_kbps() < 20_000,
+            "got {} kbps",
+            abr.current_kbps()
+        );
     }
 }
