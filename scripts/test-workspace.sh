@@ -22,6 +22,8 @@ seat_video=(
   tests::acceptance3_view_only_hard_refuses_piin_injection
   tests::acceptance4_stop_screen_session_revokes_media_and_releases_keys
   tests::w3_03_pinned_screen_session_survives_wake_and_network_change_burst
+  tests::several_devices_view_one_seat_and_leave_independently
+  tests::only_the_device_in_use_controls_the_seat
 )
 session_video=(
   pinned::tests::pinned_bulk_workload_is_cancelled_by_host_shutdown
