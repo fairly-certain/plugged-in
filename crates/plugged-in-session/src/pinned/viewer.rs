@@ -689,6 +689,8 @@ enum PinnedViewerCommand {
     SetQualityPreset(plugged_in_protocol::QualityPreset),
     /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
     FramePresented(u32, u64),
+    /// Renderer coalesced an unrendered frame in its latest-frame-wins slot.
+    FrameOverwritten,
     /// Initiate a low-priority `PIFS` v1 file offer on the live `VO` control leg.
     SendFileDrop(crate::pifs_service::ViewerFileDropRequest),
     /// Install or clear the viewer-side incoming host-to-viewer `PIFS` v1 acceptor config.
@@ -1991,6 +1993,12 @@ impl PinnedViewerHandle {
             .send(PinnedViewerCommand::FramePresented(frame_id, present_ts_us));
     }
 
+    /// Report that an unrendered decoded frame was coalesced by a newer frame in the
+    /// platform renderer's latest-frame-wins slot.
+    pub fn frame_overwritten(&self) {
+        let _ = self.tx.send(PinnedViewerCommand::FrameOverwritten);
+    }
+
     pub fn sound_state(&self) -> Option<crate::audio::SoundState> {
         self.sound.as_ref().map(crate::audio::SoundIndicator::get)
     }
@@ -3125,6 +3133,27 @@ fn submit_ready_frames_to_decode_queue(
     }
 }
 
+const RTEL_MAX_WINDOW_SAMPLES: usize = 256;
+
+#[derive(Default)]
+struct ViewerRtelWindow {
+    decode_us: Vec<u32>,
+    present_to_vsync_us: Vec<u32>,
+    gpu_us: Vec<u32>,
+}
+
+fn nearest_rank_percentile(sorted: &[u32], pct: usize) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = sorted
+        .len()
+        .saturating_mul(pct)
+        .div_ceil(100)
+        .saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 #[derive(Default)]
 struct SharedDecodeStats {
     decoder_generation: AtomicU64,
@@ -3132,6 +3161,7 @@ struct SharedDecodeStats {
     last_decoded_frame: AtomicU32,
     last_presented_frame: AtomicU32,
     frames_rendered: AtomicU64,
+    overwritten_frames: AtomicU64,
     win_frames: AtomicU64,
     last_dec_ms_bits: AtomicU64,
     last_gpu_ms_bits: AtomicU64,
@@ -3142,6 +3172,7 @@ struct SharedDecodeStats {
     decode_error_flag: AtomicBool,
     decoder_terminal: AtomicBool,
     decoder_error: Mutex<Option<String>>,
+    rtel_window: Mutex<ViewerRtelWindow>,
 }
 
 impl SharedDecodeStats {
@@ -3158,8 +3189,83 @@ impl SharedDecodeStats {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    fn record_decode_gpu(&self, decode_us: u32, gpu_us: u32) {
+        let mut w = self
+            .rtel_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.decode_us.len() < RTEL_MAX_WINDOW_SAMPLES {
+            w.decode_us.push(decode_us);
+        }
+        if w.gpu_us.len() < RTEL_MAX_WINDOW_SAMPLES {
+            w.gpu_us.push(gpu_us);
+        }
+    }
+
+    fn record_present_to_vsync(&self, delta_us: u32) {
+        let mut w = self
+            .rtel_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.present_to_vsync_us.len() < RTEL_MAX_WINDOW_SAMPLES {
+            w.present_to_vsync_us.push(delta_us);
+        }
+    }
+
+    fn take_rtel_snapshot(
+        &self,
+        stream_gen: u32,
+        dims: (u32, u32),
+        fps_x10: u16,
+    ) -> plugged_in_protocol::ViewerRuntimeTelemetry {
+        let (
+            decode_p50_us,
+            decode_p95_us,
+            present_to_vsync_p50_us,
+            present_to_vsync_p95_us,
+            gpu_p50_us,
+        ) = {
+            let mut w = self
+                .rtel_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            w.decode_us.sort_unstable();
+            w.present_to_vsync_us.sort_unstable();
+            w.gpu_us.sort_unstable();
+            let res = (
+                nearest_rank_percentile(&w.decode_us, 50),
+                nearest_rank_percentile(&w.decode_us, 95),
+                nearest_rank_percentile(&w.present_to_vsync_us, 50),
+                nearest_rank_percentile(&w.present_to_vsync_us, 95),
+                nearest_rank_percentile(&w.gpu_us, 50),
+            );
+            w.decode_us.clear();
+            w.present_to_vsync_us.clear();
+            w.gpu_us.clear();
+            res
+        };
+        plugged_in_protocol::ViewerRuntimeTelemetry {
+            stream_gen,
+            decode_p50_us,
+            decode_p95_us,
+            present_to_vsync_p50_us,
+            present_to_vsync_p95_us,
+            gpu_p50_us,
+            overwritten_frames: self
+                .overwritten_frames
+                .load(Ordering::Relaxed)
+                .min(u64::from(u32::MAX)) as u32,
+            width: dims.0.min(u32::from(u16::MAX)) as u16,
+            height: dims.1.min(u32::from(u16::MAX)) as u16,
+            fps_x10,
+            zero_copy: self.last_zero_copy.load(Ordering::Acquire),
+            nv12_renderer: self.last_nv12_renderer.load(Ordering::Acquire),
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_frame_presented_local(
     frame_id: u32,
     present_ts_us: u64,
@@ -3168,16 +3274,23 @@ fn handle_frame_presented_local(
     host: &dyn ScreenShareHost,
     telemetry: &TelemetryHub,
     flight_prod: &mut telemetry::FlightRecorderProducer,
+    rtel_stats: Option<&SharedDecodeStats>,
 ) {
     if frame_id > *last_presented_frame {
         *last_presented_frame = frame_id;
     }
-    let call_us = pending_meta
+    let matched_call_us = pending_meta
         .remove(&frame_id)
         .map(|m| m.present_call_us)
-        .filter(|&c| c > 0)
-        .unwrap_or(present_ts_us);
+        .filter(|&c| c > 0);
+    let call_us = matched_call_us.unwrap_or(present_ts_us);
     let delta_us = present_ts_us.saturating_sub(call_us);
+    if let (Some(stats), Some(c)) = (rtel_stats, matched_call_us)
+        && present_ts_us >= c
+        && delta_us <= 2_000_000
+    {
+        stats.record_present_to_vsync(delta_us as u32);
+    }
     let rec = telemetry::FlightRecord::frame_present(
         present_ts_us,
         frame_id,
@@ -3349,6 +3462,13 @@ fn spawn_pinned_decoder_thread(
                     .store(frames_rendered, Ordering::Release);
                 if *win_frames > 0 {
                     shared.win_frames.fetch_add(*win_frames, Ordering::AcqRel);
+                    let dec_us = (last_dec_ms * 1000.0)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32;
+                    let gpu_us = (last_gpu_ms * 1000.0)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32;
+                    shared.record_decode_gpu(dec_us, gpu_us);
                     *win_frames = 0;
                 }
                 shared
@@ -3419,6 +3539,7 @@ fn spawn_pinned_decoder_thread(
                                     host.as_ref(),
                                     &telemetry,
                                     &mut flight_prod,
+                                    Some(&shared),
                                 );
                                 shared
                                     .last_presented_frame
@@ -4217,7 +4338,9 @@ async fn run_pinned_viewer(
     let mut win_bytes: u64 = 0;
     let mut prev_fec_recovered: u64 = 0;
     let mut prev_presented: u64 = host.presented_frame_count().unwrap_or(0);
+    let mut prev_rtel_presented: u64 = prev_presented;
     let mut last_hud = Instant::now();
+    let mut last_rtel = Instant::now();
     let mut path_tick = tokio::time::interval(Duration::from_millis(100));
     path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut hud_tick = tokio::time::interval(Duration::from_millis(250));
@@ -4944,6 +5067,11 @@ async fn run_pinned_viewer(
                         present_ts_us,
                     });
                 }
+                Some(PinnedViewerCommand::FrameOverwritten) => {
+                    decode_stats
+                        .overwritten_frames
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Some(PinnedViewerCommand::CancelSound) => { if let Some(a) = &mut audio { a.cancel_request(); } }
                 Some(PinnedViewerCommand::Mute(muted)) => {
                     if let Some(a) = &mut audio { a.mute(muted); }
@@ -5234,6 +5362,24 @@ async fn run_pinned_viewer(
                 telemetry.drain_producers();
                 hud_ticks = hud_ticks.wrapping_add(1);
                 if hud_ticks.is_multiple_of(4) {
+                    if frames_rendered > 0 && blackout.is_none() {
+                        let rtel_dt = last_rtel.elapsed().as_secs_f64().max(1e-3);
+                        let rtel_frames = presented_now.saturating_sub(prev_rtel_presented);
+                        prev_rtel_presented = presented_now;
+                        last_rtel = Instant::now();
+                        let fps_x10 = ((rtel_frames as f64 / rtel_dt) * 10.0)
+                            .round()
+                            .clamp(0.0, f64::from(u16::MAX))
+                            as u16;
+                        let rtel = decode_stats.take_rtel_snapshot(
+                            active_stream_gen,
+                            last_dims,
+                            fps_x10,
+                        );
+                        if let Some(pkt) = crate::encode_rtel_datagram(&rtel) {
+                            let _ = control.send_raw_datagram(pkt);
+                        }
+                    }
                     let net_rec = telemetry::FlightRecord::net_window(
                         now_monotonic_us(),
                         telemetry::TraceRole::Viewer,
@@ -5996,6 +6142,7 @@ async fn run_pinned_viewer(
                     host.as_ref(),
                     &telemetry,
                     &mut flight_prod,
+                    None,
                 );
             }
         }
@@ -8763,5 +8910,38 @@ mod tests {
             }
         }
         assert!(saw_shutdown);
+    }
+
+    #[test]
+    fn shared_decode_stats_rtel_snapshot_computes_percentiles_and_resets_window() {
+        let stats = SharedDecodeStats::default();
+        stats.last_zero_copy.store(true, Ordering::Release);
+        stats.last_nv12_renderer.store(true, Ordering::Release);
+        stats.overwritten_frames.store(3, Ordering::Relaxed);
+
+        for i in 1u32..=20 {
+            stats.record_decode_gpu(i * 100, i * 10);
+            stats.record_present_to_vsync(i * 1_000);
+        }
+
+        let snap = stats.take_rtel_snapshot(5, (2160, 1620), 600);
+        assert_eq!(snap.stream_gen, 5);
+        assert_eq!(snap.decode_p50_us, 1_000);
+        assert_eq!(snap.decode_p95_us, 1_900);
+        assert_eq!(snap.present_to_vsync_p50_us, 10_000);
+        assert_eq!(snap.present_to_vsync_p95_us, 19_000);
+        assert_eq!(snap.gpu_p50_us, 100);
+        assert_eq!(snap.overwritten_frames, 3);
+        assert_eq!(snap.width, 2160);
+        assert_eq!(snap.height, 1620);
+        assert_eq!(snap.fps_x10, 600);
+        assert!(snap.zero_copy);
+        assert!(snap.nv12_renderer);
+
+        // Window samples reset cleanly while cumulative overwritten count persists.
+        let empty = stats.take_rtel_snapshot(5, (2160, 1620), 0);
+        assert_eq!(empty.decode_p50_us, 0);
+        assert_eq!(empty.present_to_vsync_p50_us, 0);
+        assert_eq!(empty.overwritten_frames, 3);
     }
 }

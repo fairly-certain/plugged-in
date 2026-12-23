@@ -246,6 +246,37 @@ pub struct VideoAckData {
     pub active_bitrate_kbps: u32,
 }
 
+/// Compact, redacted viewer runtime telemetry pushed at 1 Hz over `VO` (`MAGIC_RTEL`) so
+/// host-side telemetry logs can correlate sender ABR/QUIC metrics with viewer-side decode,
+/// GPU, and display-vsync latencies across multi-hop chains without exposing hostnames, IPs,
+/// usernames, or session IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerRuntimeTelemetry {
+    pub stream_gen: u32,
+    /// Median frame decode latency in microseconds over the reporting window.
+    pub decode_p50_us: u32,
+    /// 95th-percentile frame decode latency in microseconds over the reporting window.
+    pub decode_p95_us: u32,
+    /// Median commit-to-compositor-vsync latency in microseconds (`0` when unsupported).
+    pub present_to_vsync_p50_us: u32,
+    /// 95th-percentile commit-to-compositor-vsync latency in microseconds (`0` when unsupported).
+    pub present_to_vsync_p95_us: u32,
+    /// Median GPU submit/render latency in microseconds over the reporting window.
+    pub gpu_p50_us: u32,
+    /// Cumulative viewer frames coalesced/overwritten before render (latest-frame-wins).
+    pub overwritten_frames: u32,
+    /// Active decoded video frame width in pixels.
+    pub width: u16,
+    /// Active decoded video frame height in pixels.
+    pub height: u16,
+    /// Measured viewer presentation rate in tenths of FPS (e.g. `600` = `60.0` fps).
+    pub fps_x10: u16,
+    /// Whether the viewer presented via a zero-copy GPU surface (`IOSurface`/`AHardwareBuffer`/DMA-BUF).
+    pub zero_copy: bool,
+    /// Whether the viewer used an NV12/P010 shader renderer.
+    pub nv12_renderer: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -329,6 +360,9 @@ pub enum ControlMessage {
     TextCommitAck(TextCommitAckData),
     /// Host input-injection capabilities (e.g. reliable UTF-8 text commit support).
     InputCapabilities(InputCapabilitiesData),
+    // --- Appended for closed-loop viewer runtime telemetry (preserve existing discriminants) ---
+    /// Redacted 1 Hz viewer decode/GPU/vsync telemetry snapshot (`VO`, viewer -> host).
+    ViewerRuntimeTelemetry(ViewerRuntimeTelemetry),
 }
 
 impl ControlMessage {
@@ -530,5 +564,37 @@ mod tests {
         let encoded = msg.to_bytes().unwrap();
         assert_eq!(encoded[0], 16u8);
         assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
+    }
+
+    #[test]
+    fn viewer_runtime_telemetry_round_trips_with_frozen_discriminant() {
+        let rtel = ViewerRuntimeTelemetry {
+            stream_gen: 3,
+            decode_p50_us: 2_310,
+            decode_p95_us: 4_120,
+            present_to_vsync_p50_us: 8_420,
+            present_to_vsync_p95_us: 14_900,
+            gpu_p50_us: 450,
+            overwritten_frames: 2,
+            width: 2160,
+            height: 1620,
+            fps_x10: 600,
+            zero_copy: true,
+            nv12_renderer: true,
+        };
+        let msg = ControlMessage::ViewerRuntimeTelemetry(rtel);
+        let encoded = msg.to_bytes().unwrap();
+        // Variant index 20 (appended strictly after InputCapabilities = 19).
+        assert_eq!(encoded[0], 20u8);
+        assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
+        // Earlier discriminant remains frozen.
+        assert_eq!(
+            ControlMessage::InputCapabilities(InputCapabilitiesData {
+                supports_utf8_text: true,
+            })
+            .to_bytes()
+            .unwrap()[0],
+            19u8
+        );
     }
 }

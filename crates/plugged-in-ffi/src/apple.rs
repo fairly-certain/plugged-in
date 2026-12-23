@@ -924,6 +924,9 @@ pub unsafe extern "C" fn plugged_in_ios_frame_overwritten(handle: *mut c_void, f
     }
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if let Some(ref session) = viewer.session {
+        session.frame_overwritten();
+    }
     if let Some(hub) = viewer
         .session
         .as_ref()

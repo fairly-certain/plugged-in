@@ -63,6 +63,8 @@ pub struct HostVideoSnapshot {
     pub frames_shed: u64,
     pub frames_held: u64,
     pub link: HostLinkSnapshot,
+    /// Optional 1 Hz redacted viewer runtime telemetry received over `VO` (`MAGIC_RTEL`).
+    pub viewer_rtel: Option<plugged_in_protocol::ViewerRuntimeTelemetry>,
 }
 
 /// The media connection as QUIC sees it. Losses here happened on the way to the viewer; a frame
@@ -362,8 +364,26 @@ impl HostMediaLogger {
             }
             None => "null".to_owned(),
         };
+        let viewer_rtel_json = match v.viewer_rtel {
+            Some(r) => format!(
+                "{{\"gen\":{},\"dec_p50_ms\":{:.2},\"dec_p95_ms\":{:.2},\"present_p50_ms\":{:.2},\"present_p95_ms\":{:.2},\"gpu_p50_ms\":{:.2},\"overwritten\":{},\"w\":{},\"h\":{},\"fps\":{:.1},\"zero_copy\":{},\"nv12\":{}}}",
+                r.stream_gen,
+                f64::from(r.decode_p50_us) / 1000.0,
+                f64::from(r.decode_p95_us) / 1000.0,
+                f64::from(r.present_to_vsync_p50_us) / 1000.0,
+                f64::from(r.present_to_vsync_p95_us) / 1000.0,
+                f64::from(r.gpu_p50_us) / 1000.0,
+                r.overwritten_frames,
+                r.width,
+                r.height,
+                f64::from(r.fps_x10) / 10.0,
+                r.zero_copy,
+                r.nv12_renderer,
+            ),
+            None => "null".to_owned(),
+        };
         format!(
-            "{{\"schema\":1,\"role\":\"host\",\"viewer\":{},\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{},\"shed\":{},\"held\":{},\"link\":{}}},\"audio\":{}}}\n",
+            "{{\"schema\":1,\"role\":\"host\",\"viewer\":{},\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{},\"shed\":{},\"held\":{},\"link\":{}}},\"audio\":{},\"viewer_rtel\":{}}}\n",
             self.viewer,
             wall_clock_ms(),
             dt_ms,
@@ -391,6 +411,7 @@ impl HostMediaLogger {
             v.frames_held,
             v.link.json(),
             audio_json,
+            viewer_rtel_json,
         )
     }
 
@@ -568,6 +589,51 @@ mod tests {
         assert_eq!(lines[2]["anomaly"], true);
         assert_eq!(lines[3]["anomaly"], false);
         assert_eq!(lines[3]["video"]["manual_kf_pending"], false);
+        assert!(lines[3]["viewer_rtel"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_viewer_rtel_snapshot_when_present() {
+        let dir = unique_test_dir("viewer-rtel");
+        let path = dir.join("host-media-telemetry.jsonl");
+        let mut log = HostMediaLogger::with_path(path.clone());
+        let v = HostVideoSnapshot {
+            abr_mbps: 24.0,
+            min_rtt_ms: 1.4,
+            ema_rtt_ms: 1.8,
+            frames_sent: 120,
+            viewer_rtel: Some(plugged_in_protocol::ViewerRuntimeTelemetry {
+                stream_gen: 2,
+                decode_p50_us: 2_310,
+                decode_p95_us: 3_840,
+                present_to_vsync_p50_us: 8_420,
+                present_to_vsync_p95_us: 14_900,
+                gpu_p50_us: 450,
+                overwritten_frames: 1,
+                width: 2160,
+                height: 1620,
+                fps_x10: 600,
+                zero_copy: true,
+                nv12_renderer: true,
+            }),
+            ..HostVideoSnapshot::default()
+        };
+        assert!(log.maybe_log(Instant::now(), v, None));
+        log.flush_and_join();
+
+        let text = fs::read_to_string(&path).expect("read log");
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("line")).expect("valid json");
+        assert_eq!(line["viewer_rtel"]["gen"], 2);
+        assert_eq!(line["viewer_rtel"]["dec_p50_ms"], 2.31);
+        assert_eq!(line["viewer_rtel"]["present_p50_ms"], 8.42);
+        assert_eq!(line["viewer_rtel"]["overwritten"], 1);
+        assert_eq!(line["viewer_rtel"]["w"], 2160);
+        assert_eq!(line["viewer_rtel"]["h"], 1620);
+        assert_eq!(line["viewer_rtel"]["fps"], 60.0);
+        assert_eq!(line["viewer_rtel"]["zero_copy"], true);
+        assert_eq!(line["viewer_rtel"]["nv12"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 

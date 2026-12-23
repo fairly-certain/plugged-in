@@ -24,6 +24,7 @@ pub use control::{
     ControlMessage, CursorShapeData, DisplayGeometryData, DisplayRect, DisplayTopology,
     InputCapabilitiesData, MAX_CURSOR_DIM, MAX_TEXT_COMMIT_UTF8_BYTES, PeerCapabilities,
     QualityPreset, ReceiverTelemetry, TextCommitAckData, TextCommitData, VideoAckData,
+    ViewerRuntimeTelemetry,
 };
 pub use cursor::{
     CURSOR_HOTSPOT_Q4_SCALE, CURSOR_SCALE_1X_Q8, CURSOR_SCALE_2X_Q8, CapturedDisplayGeometry,

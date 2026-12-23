@@ -1014,6 +1014,13 @@ impl ViewerSessionBackend {
         }
     }
 
+    /// Report that an unrendered frame was coalesced in the renderer's latest-frame-wins slot.
+    pub fn frame_overwritten(&self) {
+        if let Self::Pinned { handle, .. } = self {
+            handle.frame_overwritten();
+        }
+    }
+
     /// Dump the always-on ~1 MiB `rtrb` flight-recorder ring to `path`.
     pub fn dump_flight_recorder(&self, path: PathBuf, reason: String) {
         match self {

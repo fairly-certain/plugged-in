@@ -155,6 +155,8 @@ pub struct PinnedHostStats {
     pifs_drops_rejected: AtomicU64,
     /// Rung 2 lazy mounts accepted on this session.
     pifs_lazy_mounts_active: AtomicU64,
+    /// Most recent 1 Hz redacted viewer runtime telemetry (`RTEL`) with arrival timestamp.
+    viewer_rtel: std::sync::Mutex<Option<(Instant, plugged_in_protocol::ViewerRuntimeTelemetry)>>,
 }
 
 impl PinnedHostStats {
@@ -189,6 +191,26 @@ impl PinnedHostStats {
         s.carrier_tier
             .store(CarrierTier::Unavailable.to_code(), Ordering::Release);
         s
+    }
+
+    /// Store the latest 1 Hz redacted viewer runtime telemetry (`RTEL`) snapshot.
+    pub(crate) fn set_viewer_rtel(&self, rtel: plugged_in_protocol::ViewerRuntimeTelemetry) {
+        *self
+            .viewer_rtel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), rtel));
+    }
+
+    /// Read the latest viewer runtime telemetry snapshot if received within the last 5 seconds.
+    #[must_use]
+    pub fn viewer_rtel(&self) -> Option<plugged_in_protocol::ViewerRuntimeTelemetry> {
+        let guard = self
+            .viewer_rtel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.and_then(|(seen_at, rtel)| {
+            (seen_at.elapsed() <= Duration::from_secs(5)).then_some(rtel)
+        })
     }
 
     /// Record a worker detached or faulted at teardown (F-13) so callers report a fault, not a
@@ -3127,6 +3149,9 @@ async fn run_streamer(
                             throttle.on_idr_acked(ack.last_decoded_frame);
                         }
                     }
+                    PinnedControlDatagramOutcome::ViewerRuntimeTelemetry(rtel) => {
+                        ctrl_stats.set_viewer_rtel(rtel);
+                    }
                     PinnedControlDatagramOutcome::StressDirective(directive) => {
                         match ctrl_stress.apply_directive(
                             directive,
@@ -3613,6 +3638,7 @@ async fn run_streamer(
                                 frames_shed: stats.frames_shed.load(Ordering::Relaxed),
                                 frames_held: stats.frames_held.load(Ordering::Relaxed),
                                 link: crate::host_media_log::HostLinkSnapshot::read(&media_session),
+                                viewer_rtel: stats.viewer_rtel(),
                             };
                             drop(gate);
                             let audio_snap = audio.as_ref().map(AudioGrant::snapshot);

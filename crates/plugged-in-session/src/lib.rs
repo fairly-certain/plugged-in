@@ -255,6 +255,9 @@ pub const MAGIC_STRS: [u8; 4] = *b"STRS";
 /// Live quality preset control datagram (`VO`, viewer -> host):
 /// `QPRT(4) + seq(u64 BE) + preset(u8)` (13 bytes). Never overrides ABR congestion cuts or relay caps.
 pub const MAGIC_QPRT: [u8; 4] = *b"QPRT";
+/// Redacted 1 Hz viewer runtime telemetry datagram (`VO`, viewer -> host):
+/// `RTEL(4) + Postcard(ControlMessage::ViewerRuntimeTelemetry)`.
+pub(crate) const MAGIC_RTEL: [u8; 4] = *b"RTEL";
 /// Host acknowledgement for a sequenced `QPRT` datagram (`VO`, host -> viewer):
 /// `QPRA(4) + seq(u64 BE) + preset(u8)` (13 bytes).
 pub const MAGIC_QPRA: [u8; 4] = *b"QPRA";
@@ -362,6 +365,18 @@ pub(crate) fn encode_vack_datagram(ack: &VideoAckData) -> Option<Bytes> {
     let payload = ControlMessage::VideoAck(*ack).to_bytes().ok()?;
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&MAGIC_VACK);
+    out.extend_from_slice(&payload);
+    Some(Bytes::from(out))
+}
+
+pub(crate) fn encode_rtel_datagram(
+    rtel: &plugged_in_protocol::ViewerRuntimeTelemetry,
+) -> Option<Bytes> {
+    let payload = ControlMessage::ViewerRuntimeTelemetry(*rtel)
+        .to_bytes()
+        .ok()?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&MAGIC_RTEL);
     out.extend_from_slice(&payload);
     Some(Bytes::from(out))
 }
@@ -566,6 +581,8 @@ pub enum PinnedControlDatagramOutcome {
     Ready0,
     /// `VACK` video acknowledgement decoded (caller should apply ABR + IDR throttle).
     VideoAck(VideoAckData),
+    /// `RTEL` 1 Hz redacted viewer runtime telemetry snapshot decoded.
+    ViewerRuntimeTelemetry(plugged_in_protocol::ViewerRuntimeTelemetry),
     /// `STRS` stress directive decoded (caller should authorize and apply it).
     StressDirective(plugged_in_protocol::StressDirective),
     /// `QPRT` live quality preset decoded (caller should update encoder & refiner policy).
@@ -800,6 +817,14 @@ impl PinnedHostInputProcessor {
         {
             self.note_control_rx();
             return PinnedControlDatagramOutcome::VideoAck(ack);
+        }
+        if dgram.len() > 4
+            && dgram[0..4] == MAGIC_RTEL
+            && let Ok(ControlMessage::ViewerRuntimeTelemetry(rtel)) =
+                ControlMessage::from_bytes(&dgram[4..])
+        {
+            self.note_control_rx();
+            return PinnedControlDatagramOutcome::ViewerRuntimeTelemetry(rtel);
         }
         if dgram.len() > 4 && dgram[0..4] == MAGIC_STRS {
             if let Some(directive) = decode_stress_directive(dgram) {
@@ -2201,6 +2226,37 @@ mod tests {
             ControlMessage::InputCapabilities(InputCapabilitiesData {
                 supports_utf8_text: true
             })
+        );
+
+        // Round-trip RTEL viewer runtime telemetry through the VO control processor.
+        let rtel = plugged_in_protocol::ViewerRuntimeTelemetry {
+            stream_gen: 4,
+            decode_p50_us: 1_900,
+            decode_p95_us: 3_400,
+            present_to_vsync_p50_us: 7_200,
+            present_to_vsync_p95_us: 14_100,
+            gpu_p50_us: 380,
+            overwritten_frames: 2,
+            width: 2160,
+            height: 1620,
+            fps_x10: 600,
+            zero_copy: true,
+            nv12_renderer: true,
+        };
+        let rtel_pkt = encode_rtel_datagram(&rtel).expect("encode RTEL");
+        assert_eq!(&rtel_pkt[0..4], &MAGIC_RTEL);
+        let (rtel_host_sim, _rtel_viewer_sim) =
+            plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 21);
+        let rtel_stats = Arc::new(PinnedHostStats::new());
+        let mut rtel_proc = PinnedHostInputProcessor::new(false, None, Arc::clone(&rtel_stats));
+        assert_eq!(
+            rtel_proc.handle_control_datagram(&rtel_host_sim, &rtel_pkt, 1_000),
+            PinnedControlDatagramOutcome::ViewerRuntimeTelemetry(rtel)
+        );
+        assert_eq!(
+            rtel_stats.control_packets_rx.load(Ordering::Acquire),
+            1,
+            "RTEL must count toward control_packets_rx even in ViewOnly mode"
         );
 
         let rt = tokio::runtime::Builder::new_current_thread()
