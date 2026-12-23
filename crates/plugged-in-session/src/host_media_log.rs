@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -133,6 +134,8 @@ impl Drop for LogWriterHandle {
 #[derive(Debug)]
 pub struct HostMediaLogger {
     writer: Option<LogWriterHandle>,
+    /// Tells several devices viewing at once apart. Counts up from 1 and identifies nobody.
+    viewer: u32,
     last_write: Option<Instant>,
     prev_video: Option<HostVideoSnapshot>,
     prev_audio: Option<HostAudioSnapshot>,
@@ -206,8 +209,15 @@ impl HostMediaLogger {
                 }
             }
         });
+        static NEXT_VIEWER: AtomicU32 = AtomicU32::new(1);
+        let viewer = if writer.is_some() {
+            NEXT_VIEWER.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
         Self {
             writer,
+            viewer,
             last_write: None,
             prev_video: None,
             prev_audio: None,
@@ -219,7 +229,8 @@ impl HostMediaLogger {
             return;
         }
         let line = format!(
-            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"event\":{},\"reason\":{},\"has_audio\":{}}}\n",
+            "{{\"schema\":1,\"role\":\"host\",\"viewer\":{},\"ts_ms\":{},\"event\":{},\"reason\":{},\"has_audio\":{}}}\n",
+            self.viewer,
             wall_clock_ms(),
             json_str(event),
             json_str(reason),
@@ -233,7 +244,8 @@ impl HostMediaLogger {
             return;
         }
         let line = format!(
-            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"event\":\"slow_frame\",\"outcome\":{},\"frame\":{},\"keyframe\":{},\"bytes\":{},\"waited_ms\":{:.1},\"took_ms\":{:.1},\"before\":{},\"after\":{}}}\n",
+            "{{\"schema\":1,\"role\":\"host\",\"viewer\":{},\"ts_ms\":{},\"event\":\"slow_frame\",\"outcome\":{},\"frame\":{},\"keyframe\":{},\"bytes\":{},\"waited_ms\":{:.1},\"took_ms\":{:.1},\"before\":{},\"after\":{}}}\n",
+            self.viewer,
             wall_clock_ms(),
             json_str(f.outcome),
             f.frame_id,
@@ -351,7 +363,8 @@ impl HostMediaLogger {
             None => "null".to_owned(),
         };
         format!(
-            "{{\"schema\":1,\"role\":\"host\",\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{},\"shed\":{},\"held\":{},\"link\":{}}},\"audio\":{}}}\n",
+            "{{\"schema\":1,\"role\":\"host\",\"viewer\":{},\"ts_ms\":{},\"dt_ms\":{},\"event\":\"host_tick\",\"anomaly\":{},\"video\":{{\"abr_mbps\":{:.2},\"min_rtt_ms\":{},\"ema_rtt_ms\":{:.2},\"jitter_ms\":{:.2},\"queue_ms\":{:.2},\"loss_rate\":{:.4},\"fec_pct\":{},\"stressed\":{},\"jittery\":{},\"kf_pending\":{},\"manual_kf_pending\":{},\"paused\":{},\"relayed\":{},\"frames\":{},\"d_frames\":{},\"oversized_drops\":{},\"rebinds\":{},\"path_switches\":{},\"ctrl_rx\":{},\"shed\":{},\"held\":{},\"link\":{}}},\"audio\":{}}}\n",
+            self.viewer,
             wall_clock_ms(),
             dt_ms,
             anomaly,
@@ -572,7 +585,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod file");
         }
 
-        let probe_line = "{\"schema\":1,\"role\":\"host\",\"ts_ms\":0,\"event\":\"one\",\"reason\":\"r\",\"has_audio\":false}\n";
+        let probe_line = "{\"schema\":1,\"role\":\"host\",\"viewer\":0,\"ts_ms\":0,\"event\":\"one\",\"reason\":\"r\",\"has_audio\":false}\n";
         let max_bytes = probe_line.len() as u64 + 16;
 
         let mut log = HostMediaLogger::with_path_and_max_bytes(path.clone(), max_bytes);
@@ -612,7 +625,7 @@ mod tests {
         let rotated_dir = dir.join("rotate.jsonl.1");
         fs::create_dir_all(rotated_dir.join("blocker")).expect("create blocker dir");
 
-        let probe_line = "{\"schema\":1,\"role\":\"host\",\"ts_ms\":0,\"event\":\"one\",\"reason\":\"r\",\"has_audio\":false}\n";
+        let probe_line = "{\"schema\":1,\"role\":\"host\",\"viewer\":0,\"ts_ms\":0,\"event\":\"one\",\"reason\":\"r\",\"has_audio\":false}\n";
         let max_bytes = probe_line.len() as u64 + 16;
 
         let mut log = HostMediaLogger::with_path_and_max_bytes(path.clone(), max_bytes);
