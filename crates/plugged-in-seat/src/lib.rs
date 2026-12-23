@@ -617,6 +617,8 @@ struct InputReleaseFallback {
     fence: Arc<SeatResourceFence>,
     floor: Arc<ControlFloor>,
     session_gen: u64,
+    /// Told when this session's input is dropped, so its viewer can be told why.
+    stats: Arc<PinnedHostStats>,
     /// Set immediately on session revocation: blocks all further `inject` / `warp` / `reset`.
     revoked: AtomicBool,
     /// Set once session teardown closes: blocks late `release_all()` from detached guards.
@@ -626,12 +628,18 @@ struct InputReleaseFallback {
 }
 
 impl InputReleaseFallback {
-    fn new(fence: Arc<SeatResourceFence>, floor: Arc<ControlFloor>, session_gen: u64) -> Arc<Self> {
+    fn new(
+        fence: Arc<SeatResourceFence>,
+        floor: Arc<ControlFloor>,
+        session_gen: u64,
+        stats: Arc<PinnedHostStats>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(None),
             fence,
             floor,
             session_gen,
+            stats,
             revoked: AtomicBool::new(false),
             teardown_closed: AtomicBool::new(false),
             active_op: Arc::new(Mutex::new(None)),
@@ -652,7 +660,11 @@ impl InputReleaseFallback {
 
     /// Whether this session may inject now, taking control if it is free.
     fn admit(&self) -> bool {
-        self.floor.admit(self.session_gen, Instant::now())
+        let admitted = self.floor.admit(self.session_gen, Instant::now());
+        if !admitted {
+            self.stats.note_input_ignored();
+        }
+        admitted
     }
 
     /// Wrap `inner` so this fallback sees every injection and enforces session revocation.
@@ -4598,6 +4610,7 @@ impl SeatService {
                 Arc::clone(&self.resource_fence),
                 Arc::clone(&self.control_floor),
                 session_gen,
+                Arc::clone(&stats),
             )
         });
         // The seat has one virtual microphone and camera: the first device keeps them.
@@ -7572,6 +7585,11 @@ mod tests {
         send(0, InputKind::KeyDown, W);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(held(), [Q], "now the iPad has control");
+        let told = tokio::time::timeout(Duration::from_secs(3), async {
+            while mac.recv_raw_datagram().await.expect("VO open")[..] != *b"PCTL" {}
+        })
+        .await;
+        assert!(told.is_ok(), "the Mac must learn why its key did nothing");
 
         // The iPad leaves mid-press: its key is let go and the Mac has control at once.
         stop_screen(&host, "ipad").await;
@@ -11700,8 +11718,12 @@ mod tests {
 
             // Simulate a key held on the embedder injector that the wedged host task never drops.
             let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-            let fallback =
-                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
+            let fallback = InputReleaseFallback::new(
+                Arc::clone(&svc.resource_fence),
+                Arc::default(),
+                1,
+                Arc::default(),
+            );
             let mut tracked =
                 fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
             let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 0, 0);
@@ -12008,8 +12030,12 @@ mod tests {
                 "err" => FallbackFaultInjector(FallbackFaultInjectorMode::ReturnErr),
                 _ => FallbackFaultInjector(FallbackFaultInjectorMode::LeaveDirtyAfterOk),
             };
-            let fallback =
-                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
+            let fallback = InputReleaseFallback::new(
+                Arc::clone(&svc.resource_fence),
+                Arc::default(),
+                1,
+                Arc::default(),
+            );
             let mut tracked = fallback.install(Box::new(injector));
             let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
             tracked.inject(&key_down).expect("inject key down");
@@ -12185,8 +12211,12 @@ mod tests {
             let post_wedge_releases = Arc::new(AtomicUsize::new(0));
             let wedged_done = Arc::new(AtomicBool::new(false));
 
-            let fallback_a =
-                InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
+            let fallback_a = InputReleaseFallback::new(
+                Arc::clone(&svc.resource_fence),
+                Arc::default(),
+                1,
+                Arc::default(),
+            );
             let mut tracked_a = fallback_a.install(Box::new(WedgedInjectTestInjector {
                 entered_tx: Mutex::new(Some(entered_tx)),
                 unblock_rx: Mutex::new(Some(unblock_rx)),
@@ -12429,8 +12459,12 @@ mod tests {
         );
 
         let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-        let fallback =
-            InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
+        let fallback = InputReleaseFallback::new(
+            Arc::clone(&svc.resource_fence),
+            Arc::default(),
+            1,
+            Arc::default(),
+        );
         let mut tracked =
             fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
         let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
@@ -12652,8 +12686,12 @@ mod tests {
         );
 
         let injector_state = Arc::new(Mutex::new(InjectorState::default()));
-        let fallback =
-            InputReleaseFallback::new(Arc::clone(&svc.resource_fence), Arc::default(), 1);
+        let fallback = InputReleaseFallback::new(
+            Arc::clone(&svc.resource_fence),
+            Arc::default(),
+            1,
+            Arc::default(),
+        );
         let mut tracked =
             fallback.install(Box::new(RecordingInjector(Arc::clone(&injector_state))));
         let key_down = InputEvent::new(1, 100, InputKind::KeyDown, 0x04, 1, 0);
@@ -13218,7 +13256,7 @@ mod tests {
 
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let fence = Arc::new(SeatResourceFence::default());
-        let fallback = InputReleaseFallback::new(fence, Arc::default(), 1);
+        let fallback = InputReleaseFallback::new(fence, Arc::default(), 1, Arc::default());
         let mut injector = fallback.install(Box::new(RecordingTextInjector {
             calls: Arc::clone(&calls),
         }));

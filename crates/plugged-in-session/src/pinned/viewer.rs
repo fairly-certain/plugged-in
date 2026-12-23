@@ -3246,6 +3246,12 @@ impl ScreenShareHost for FencedScreenShareHost {
             .on_drop_event(stage, capture_seq, frame_id, detail);
     }
 
+    fn on_input_ignored(&self) {
+        if self.active.load(Ordering::Acquire) {
+            self.inner.on_input_ignored();
+        }
+    }
+
     fn on_notice(&self, message: String) {
         if !self.active.load(Ordering::Acquire) {
             return;
@@ -5605,6 +5611,10 @@ async fn run_pinned_viewer(
                     if dgram.len() == 4 {
                         host_supports_nack = true;
                     }
+                    continue;
+                }
+                if dgram[..] == crate::MAGIC_PCTL {
+                    host.on_input_ignored();
                     continue;
                 }
                 if dgram.len() == crate::QUALITY_PRESET_DATAGRAM_LEN

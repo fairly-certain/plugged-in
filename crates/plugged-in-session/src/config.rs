@@ -519,6 +519,9 @@ pub trait ScreenShareHost: Send + Sync + 'static {
     fn on_host_injected_count(&self, _count: u64) {}
     fn on_virtual_display(&self, _active: bool, _notice: String) {}
     fn on_notice(&self, _message: String) {}
+    /// The host just ignored this viewer's input, because another device is in control. Called
+    /// about twice a second for as long as that goes on.
+    fn on_input_ignored(&self) {}
 
     /// Asynchronous compositor/vsync presentation confirmation (`to_vsync` boundary).
     fn on_frame_presented(&self, _frame_id: u32, _present_ts_us: u64) {}

@@ -83,6 +83,9 @@ pub struct PinnedHostStats {
     pub path_switches: AtomicU64,
     /// Resolved single cursor owner (`CursorOwner as u8`; default `PicrOverlay`).
     pub cursor_owner: AtomicU8,
+    /// Set when this viewer's input was ignored because another device is in control, until
+    /// the viewer has been told.
+    input_ignored: AtomicBool,
     /// Whether host capture composites the cursor into video frames.
     pub capture_shows_cursor: AtomicBool,
     /// Configured synthetic bulk workload size (`0` = no workload).
@@ -161,6 +164,11 @@ impl PinnedHostStats {
         self.replacement_generation
             .fetch_max(generation, Ordering::SeqCst);
         self.replacement_ready.notify_waiters();
+    }
+
+    /// Record that this viewer's input was ignored because another device is in control.
+    pub fn note_input_ignored(&self) {
+        self.input_ignored.store(true, Ordering::Relaxed);
     }
 
     async fn replacement_requested(&self, active: u64) {
@@ -2852,6 +2860,7 @@ async fn run_streamer(
             }
             let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
             deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut told_input_ignored: Option<Instant> = None;
             let mut mic_renew_tick = crate::audio::MicSink::timer();
             let mut cam_renew_tick = crate::camera::CameraSink::timer();
 
@@ -2902,6 +2911,14 @@ async fn run_streamer(
                     }
                     _ = deadman_tick.tick() => {
                         let _ = input_processor.tick(now_monotonic_us());
+                        if told_input_ignored
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(400))
+                            && ctrl_stats.input_ignored.swap(false, Ordering::Relaxed)
+                        {
+                            told_input_ignored = Some(Instant::now());
+                            let _ = ctrl_session
+                                .send_raw_datagram(Bytes::from_static(&crate::MAGIC_PCTL));
+                        }
                         continue;
                     }
                     res = ctrl_session.recv_raw_datagram() => match res {

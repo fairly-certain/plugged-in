@@ -212,6 +212,9 @@ pub(crate) const MAGIC_PITX: [u8; 4] = *b"PITX";
 pub(crate) const MAGIC_PTXA: [u8; 4] = *b"PTXA";
 /// Host input capability advertisement datagram (`VO`, host -> viewer).
 pub(crate) const MAGIC_PTXC: [u8; 4] = *b"PTXC";
+/// Tells a viewer its input was just ignored, because another device is in control (`VO`, host
+/// -> viewer). Four bytes, no payload. Repeated while it goes on, so losing one is harmless.
+pub(crate) const MAGIC_PCTL: [u8; 4] = *b"PCTL";
 /// 4-byte capability datagram sent by modern viewers on `ctrl_session` right after connect to
 /// opt into `FLAG_HAS_EXT_META` (32-byte extended frame metadata). Legacy viewers never send
 /// `EXTM` and continue receiving legacy frames without breakage.
@@ -2034,10 +2037,10 @@ mod tests {
         assert_eq!(stats.quality_preset(), QualityPreset::Auto);
 
         // Non-collision check against all existing VO/VI datagram magics.
-        let known_magics: [[u8; 4]; 19] = [
+        let known_magics: [[u8; 4]; 20] = [
             MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_RDY0, MAGIC_VACK, MAGIC_VCFG, MAGIC_VGEO,
             MAGIC_PITX, MAGIC_PTXA, MAGIC_PTXC, MAGIC_EXTM, MAGIC_SFEC, MAGIC_AUVO, MAGIC_ARED,
-            MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS, MAGIC_PIKS,
+            MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS, MAGIC_PIKS, MAGIC_PCTL,
         ];
         assert_ne!(MAGIC_QPRT, MAGIC_QPRA);
         for m in known_magics {

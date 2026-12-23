@@ -859,6 +859,11 @@ pub const fn cursor_shape_str(shape: CursorShape) -> &'static str {
     }
 }
 
+/// How long after the host last ignored this viewer's input to go on saying so. The host repeats
+/// itself about twice a second.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const INPUT_IGNORED_FOR: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// Live viewer telemetry snapshot serialized to JSON for mobile HUDs and agentic probes.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeStatsSnapshot {
@@ -878,6 +883,8 @@ pub struct ProbeStatsSnapshot {
     pub listen_port: u16,
     pub dial_host: Option<String>,
     pub peer_addr: Option<String>,
+    /// Another device is in control, so what is typed or touched here is being ignored.
+    pub control_elsewhere: bool,
     pub transport: Option<String>,
     pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -930,6 +937,7 @@ impl Default for ProbeStatsSnapshot {
             listen_port: 24940,
             dial_host: None,
             peer_addr: None,
+            control_elsewhere: false,
             transport: None,
             pinned: false,
             cursor: None,

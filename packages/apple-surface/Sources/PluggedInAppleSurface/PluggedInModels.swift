@@ -115,6 +115,8 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
     public var listenPort: UInt16 = 24940
     public var dialHost: String?
     public var peerAddr: String?
+    /// Another device is in control, so what is typed or touched here is being ignored.
+    public var controlElsewhere: Bool = false
     public var transport: String?
     public var pinned: Bool = false
     /// Companion carrier tier slug (`direct_lan`, `tailscale_direct`, `iroh_direct`, `iroh_relay`, ...).
@@ -186,6 +188,7 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         case listenPort = "listen_port"
         case dialHost = "dial_host"
         case peerAddr = "peer_addr"
+        case controlElsewhere = "control_elsewhere"
         case transport
         case pinned
         case carrierTierSlug = "carrier_tier_slug"
@@ -221,6 +224,7 @@ public struct PluggedInViewerStats: Codable, Equatable, Sendable {
         listenPort = try c.decodeIfPresent(UInt16.self, forKey: .listenPort) ?? 24940
         dialHost = try c.decodeIfPresent(String.self, forKey: .dialHost)
         peerAddr = try c.decodeIfPresent(String.self, forKey: .peerAddr)
+        controlElsewhere = try c.decodeIfPresent(Bool.self, forKey: .controlElsewhere) ?? false
         transport = try c.decodeIfPresent(String.self, forKey: .transport)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         carrierTierSlug = try c.decodeIfPresent(String.self, forKey: .carrierTierSlug) ?? "unavailable"

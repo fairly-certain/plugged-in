@@ -139,6 +139,17 @@ struct RegisteredDisplayGeometryCallback {
 struct AppleProbeState {
     snapshot: ProbeStatsSnapshot,
     gesture: TouchGestureEngine,
+    input_ignored_at: Option<std::time::Instant>,
+}
+
+impl AppleProbeState {
+    fn snapshot(&self) -> ProbeStatsSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.control_elsewhere = self
+            .input_ignored_at
+            .is_some_and(|at| at.elapsed() < crate::INPUT_IGNORED_FOR);
+        snapshot
+    }
 }
 
 impl AppleProbeState {
@@ -159,6 +170,7 @@ impl AppleProbeState {
         Self {
             snapshot,
             gesture: TouchGestureEngine::default(),
+            input_ignored_at: None,
         }
     }
 }
@@ -344,6 +356,12 @@ impl ScreenShareHost for AppleProbeHost {
     fn on_rtt_ms(&self, rtt_ms: f64) {
         if let Ok(mut st) = self.state.lock() {
             st.snapshot.rtt_ms = rtt_ms;
+        }
+    }
+
+    fn on_input_ignored(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.input_ignored_at = Some(std::time::Instant::now());
         }
     }
 
@@ -1255,7 +1273,7 @@ pub unsafe extern "C" fn plugged_in_ios_get_stats_json(handle: *mut c_void) -> *
             .state
             .lock()
             .ok()
-            .map(|st| st.snapshot.clone())
+            .map(|st| st.snapshot())
             .and_then(|mut snap| {
                 if let Some(sound) = viewer
                     .session
