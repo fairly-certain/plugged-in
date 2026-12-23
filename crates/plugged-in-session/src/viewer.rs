@@ -89,6 +89,21 @@ fn vack_interval_us(was_waiting: bool, waiting: bool, scheduled: Option<u64>) ->
     }
 }
 
+/// Choose the receiver-side arrival anchor used to compute `VideoAckData::receiver_hold_us`.
+///
+/// Prefer the frame's first-slice arrival timestamp (`first_slice_rx_us`) over post-reassembly
+/// completion (`reasm_us`) so host TX burst pacing and multi-slice serialization spread on wired
+/// LAN / USB-C links do not inflate measured network RTT or fabricate radio jitter, while genuine
+/// standing bottleneck queues still delay slice 0 and remain fully visible to ABR.
+#[inline]
+pub(crate) fn probe_rx_timestamp_us(first_slice_rx_us: u64, reasm_us: u64) -> u64 {
+    if first_slice_rx_us > 0 {
+        first_slice_rx_us.min(reasm_us)
+    } else {
+        reasm_us
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_send_vack<S: plugged_in_transport::TransportSession>(
     ctrl_for_ack: &S,
@@ -792,7 +807,7 @@ pub(crate) async fn run_receiver_loop(
                 } else {
                     encoded.capture_ts_us
                 };
-                last_probe_rx_us = reasm_us;
+                last_probe_rx_us = probe_rx_timestamp_us(encoded.first_slice_rx_us, reasm_us);
                 host.on_frame_meta(
                     encoded.frame_id,
                     encoded.capture_seq,
@@ -1051,4 +1066,16 @@ fn drained_batch_suppresses_dependent_p_frames_after_failure_until_keyframe() {
         "P(2) must not be submitted after P(1) failed, while I(3) and following P(4) resume"
     );
     assert_eq!(suppressed, vec![2]);
+}
+
+#[test]
+fn probe_rx_timestamp_prefers_first_slice_arrival_and_clamps_to_reasm() {
+    // Normal multi-slice frame: 4.2 ms wire/pacing spread is subtracted from ABR RTT via hold_us.
+    assert_eq!(probe_rx_timestamp_us(1_000_500, 1_004_700), 1_000_500);
+    // Single-slice or zero-spread frame: identical.
+    assert_eq!(probe_rx_timestamp_us(1_004_700, 1_004_700), 1_004_700);
+    // Missing first-slice timestamp (legacy/synthetic test): falls back to reasm_us.
+    assert_eq!(probe_rx_timestamp_us(0, 1_004_700), 1_004_700);
+    // Out-of-order / inverted clock guard: never exceeds reasm_us.
+    assert_eq!(probe_rx_timestamp_us(1_005_000, 1_004_700), 1_004_700);
 }

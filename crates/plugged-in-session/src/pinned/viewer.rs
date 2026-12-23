@@ -46,7 +46,7 @@ use crate::leg_pair::LegSession;
 use crate::runtime::{emit_rebind_trace, network_path_code, rebind_endpoints, rebind_notice};
 use crate::session_recovery::{cancelled, close_pair, replace_pair};
 use crate::telemetry_hub::{TelemetryHub, input_kind_code};
-use crate::viewer::{BatchDecodeGuard, maybe_send_vack};
+use crate::viewer::{BatchDecodeGuard, maybe_send_vack, probe_rx_timestamp_us};
 use crate::viewer_decode::{PendingViewerFrameMeta, drain_decoder_outputs_core};
 use crate::{
     LegFailureKind, MBB_INPUT_OVERLAP_WINDOW, ProactiveUpgradeScheduler,
@@ -3078,7 +3078,7 @@ fn submit_ready_frames_to_decode_queue(
         } else {
             encoded.capture_ts_us
         };
-        *last_probe_rx_us = reasm_us;
+        *last_probe_rx_us = probe_rx_timestamp_us(encoded.first_slice_rx_us, reasm_us);
         host.on_frame_meta(
             encoded.frame_id,
             encoded.capture_seq,
