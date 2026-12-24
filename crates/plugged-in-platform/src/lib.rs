@@ -279,6 +279,26 @@ pub fn query_captured_display_pixel_size(display_id: Option<u32>) -> Option<(u32
     }
 }
 
+/// Query a display's logical bounds and origin in global OS desktop points (`CGDisplayBounds` on
+/// macOS). Returns `None` on non-macOS platforms or when the display is offline.
+pub fn query_captured_display_bounds(display_id: Option<u32>) -> Option<DisplayBounds> {
+    #[cfg(target_os = "macos")]
+    {
+        let g = macos::display_geometry_for_id(display_id)?;
+        Some(DisplayBounds {
+            x: g.origin_x,
+            y: g.origin_y,
+            width: g.logical_width,
+            height: g.logical_height,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
+}
+
 /// Query the real captured display's identity, logical dimensions, and HiDPI scale factor.
 pub fn query_captured_display_geometry(
     display_id: Option<u32>,

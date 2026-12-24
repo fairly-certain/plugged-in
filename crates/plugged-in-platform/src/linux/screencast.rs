@@ -159,6 +159,7 @@ impl LinuxScreenCastSession {
                 has_metadata_consumer,
                 has_external_sampler,
                 native: false,
+                prestart_only: false,
             },
             stop_flag,
         )
@@ -349,45 +350,50 @@ pub struct PendingLinuxScreenCast {
 
 impl PendingLinuxScreenCast {
     /// Spawn background `ScreenCastMode::Monitor` portal setup ONLY when a persisted restore token
-    /// already exists on disk (never prompts on tokenless hosts and never starts for `Virtual`).
+    /// already exists on disk (never prompts on tokenless hosts).
     #[must_use]
     pub fn start_monitor_if_persisted(
         requested: CursorOwner,
         has_metadata_consumer: bool,
         has_external_sampler: bool,
     ) -> Option<Self> {
-        Self::prestart(CursorPolicy {
-            requested,
-            has_metadata_consumer,
-            has_external_sampler,
-            native: false,
-        })
+        Self::prestart_for_mode(
+            ScreenCastMode::Monitor,
+            CursorPolicy {
+                requested,
+                has_metadata_consumer,
+                has_external_sampler,
+                native: false,
+                prestart_only: false,
+            },
+        )
     }
 
     pub fn prestart_stream(requested: CursorOwner, external: bool) -> Option<Self> {
-        Self::prestart(CursorPolicy::stream(requested, external))
+        Self::prestart_for_mode(
+            ScreenCastMode::Monitor,
+            CursorPolicy::stream(requested, external),
+        )
     }
 
-    fn prestart(policy: CursorPolicy) -> Option<Self> {
-        if !has_persisted_screencast_token_for(ScreenCastMode::Monitor) {
-            return None;
-        }
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop_flag);
-        let handle = thread::Builder::new()
-            .name("plugged-in-screencast-prestart".into())
-            .spawn(move || {
-                LinuxScreenCastSession::start_inner(
-                    ScreenCastMode::Monitor,
-                    policy,
-                    Some(thread_stop.as_ref()),
-                )
-            })
-            .ok()?;
-        Some(Self {
-            stop_flag,
-            handle: Some(handle),
-        })
+    /// Spawn background `ScreenCastMode::Virtual` portal setup ONLY when a persisted virtual
+    /// restore token (`screencast_virtual_token.txt`) already exists on disk, avoiding portal
+    /// setup latency on high-refresh virtual monitor sessions.
+    #[must_use]
+    pub fn prestart_virtual_stream(requested: CursorOwner, external: bool) -> Option<Self> {
+        Self::prestart_for_mode(
+            ScreenCastMode::Virtual,
+            CursorPolicy::stream(requested, external),
+        )
+    }
+
+    fn prestart_for_mode(mode: ScreenCastMode, policy: CursorPolicy) -> Option<Self> {
+        prestart_for_mode_with_check(
+            mode,
+            policy,
+            move || has_persisted_screencast_token_for(mode),
+            |m, p, stop| LinuxScreenCastSession::start_inner(m, p, Some(stop.as_ref())),
+        )
     }
 
     /// Signal cancellation of any still-in-flight portal setup.
@@ -442,6 +448,7 @@ struct CursorPolicy {
     has_metadata_consumer: bool,
     has_external_sampler: bool,
     native: bool,
+    prestart_only: bool,
 }
 
 impl CursorPolicy {
@@ -452,6 +459,7 @@ impl CursorPolicy {
             has_metadata_consumer: native,
             has_external_sampler: external,
             native,
+            prestart_only: false,
         }
     }
 }
@@ -470,6 +478,59 @@ impl Drop for LinuxScreenCastSession {
 
 async fn screencast_portal() -> Result<Screencast, ashpd::Error> {
     Screencast::with_connection(super::portal_connection().await?).await
+}
+
+/// Fail closed under the token rotation lock when a prestart raced a concurrent revocation.
+fn check_prestart_token_gate(
+    mode: ScreenCastMode,
+    prestart_only: bool,
+    has_token: bool,
+) -> Result<(), PlatformError> {
+    if prestart_only && !has_token {
+        return Err(PlatformError::PermissionDenied(format!(
+            "ScreenCast restore token revoked before prestart for {mode:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn prestart_for_mode_with_check(
+    mode: ScreenCastMode,
+    mut policy: CursorPolicy,
+    token_check: impl Fn() -> bool + Send + 'static,
+    launcher: impl FnOnce(
+        ScreenCastMode,
+        CursorPolicy,
+        Arc<AtomicBool>,
+    ) -> Result<LinuxScreenCastSession, PlatformError>
+    + Send
+    + 'static,
+) -> Option<PendingLinuxScreenCast> {
+    if !token_check() {
+        return None;
+    }
+    policy.prestart_only = true;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+    let handle = thread::Builder::new()
+        .name("plugged-in-screencast-prestart".into())
+        .spawn(move || {
+            let token_ok = {
+                let _guard = rotation(mode).blocking_lock();
+                token_check()
+            };
+            if !token_ok {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "ScreenCast restore token revoked before prestart for {mode:?}"
+                )));
+            }
+            launcher(mode, policy, thread_stop)
+        })
+        .ok()?;
+    Some(PendingLinuxScreenCast {
+        stop_flag,
+        handle: Some(handle),
+    })
 }
 
 // Separate portal threads run on separate runtimes. Only one start may read,
@@ -644,6 +705,7 @@ async fn run_screencast_session(
     let token_filename = screencast_token_filename_for(mode);
     let existing_token = crate::portal_token::read_token(token_filename);
     let select = async {
+        check_prestart_token_gate(mode, cursor_policy.prestart_only, existing_token.is_some())?;
         if existing_token.is_none() && crate::portal_token::unattended_requires_token() {
             return Err(PlatformError::PermissionDenied(format!(
                 "needs_consent: no persisted ScreenCast restore token for {mode:?}; run `plugged-in-agent --arm-unattended` while seated"
@@ -736,12 +798,7 @@ async fn run_screencast_session(
             PlatformError::Unavailable("Screencast portal returned 0 PipeWire streams".into())
         })?;
         let node_id = stream.pipe_wire_node_id();
-        let reported_size = stream.size().map(|(w, h)| {
-            (
-                ((w.max(2) as u32) & !1).max(2),
-                ((h.max(2) as u32) & !1).max(2),
-            )
-        });
+        let reported_size = normalize_reported_stream_size(stream.size());
         let (width, height) = reported_size.unwrap_or((1920, 1080));
 
         let pipewire_fd = portal
@@ -804,6 +861,20 @@ async fn run_screencast_session(
     }
 }
 
+/// Normalize an optional `(width, height)` reported by the xdg-desktop-portal PipeWire stream.
+/// Treats non-positive dimensions such as `Some((0, 0))` as absent (`None`) so virtual streams can
+/// honour requested virtual display dimensions instead of clamping `(0, 0)` to `(2, 2)` (R48 M11).
+pub(crate) fn normalize_reported_stream_size(size: Option<(i32, i32)>) -> Option<(u32, u32)> {
+    let (w, h) = size?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((
+        ((w as u32).max(2) & !1).max(2),
+        ((h as u32).max(2) & !1).max(2),
+    ))
+}
+
 #[cfg(test)]
 mod portal_tests {
     use super::*;
@@ -859,6 +930,72 @@ mod portal_tests {
         }
     }
 
+    #[test]
+    fn prestart_virtual_stream_returns_none_without_persisted_virtual_token() {
+        assert_eq!(
+            screencast_token_filename_for(ScreenCastMode::Virtual),
+            "screencast_virtual_token.txt"
+        );
+        assert_ne!(
+            screencast_token_filename_for(ScreenCastMode::Monitor),
+            screencast_token_filename_for(ScreenCastMode::Virtual)
+        );
+        // Without a token, `prestart_for_mode_with_check` must return `None` without spawning.
+        let launched = Arc::new(AtomicBool::new(false));
+        let launched_cb = Arc::clone(&launched);
+        let none = prestart_for_mode_with_check(
+            ScreenCastMode::Virtual,
+            CursorPolicy::stream(CursorOwner::PicrOverlay, false),
+            || false,
+            move |_, _, _| {
+                launched_cb.store(true, Ordering::SeqCst);
+                Err(PlatformError::Unavailable("must not run".into()))
+            },
+        );
+        assert!(none.is_none());
+        assert!(!launched.load(Ordering::SeqCst));
+
+        // Token revoked concurrently between initial check and rotation-lock recheck must fail
+        // closed with PermissionDenied without invoking the portal launcher.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_cb = Arc::clone(&checks);
+        let launched_cb2 = Arc::clone(&launched);
+        let pending = prestart_for_mode_with_check(
+            ScreenCastMode::Virtual,
+            CursorPolicy::stream(CursorOwner::PicrOverlay, false),
+            move || checks_cb.fetch_add(1, Ordering::SeqCst) == 0,
+            move |mode, policy, _| {
+                launched_cb2.store(true, Ordering::SeqCst);
+                assert_eq!(mode, ScreenCastMode::Virtual);
+                assert!(policy.prestart_only);
+                Err(PlatformError::Unavailable("must not launch".into()))
+            },
+        )
+        .expect("initial token check passed");
+        let err = pending
+            .finish(None)
+            .err()
+            .expect("revoked token must fail closed under rotation lock");
+        assert!(
+            matches!(err, PlatformError::PermissionDenied(msg) if msg.contains("revoked before prestart"))
+        );
+        assert!(!launched.load(Ordering::SeqCst));
+        assert!(checks.load(Ordering::SeqCst) >= 2);
+
+        // `check_prestart_token_gate` enforces the same invariant inside `run_screencast_session`.
+        assert!(check_prestart_token_gate(ScreenCastMode::Virtual, true, false).is_err());
+        assert!(check_prestart_token_gate(ScreenCastMode::Virtual, true, true).is_ok());
+        assert!(check_prestart_token_gate(ScreenCastMode::Virtual, false, false).is_ok());
+
+        // When no persisted virtual token exists in the real state dir, public API returns None.
+        if !has_persisted_screencast_token_for(ScreenCastMode::Virtual) {
+            assert!(
+                PendingLinuxScreenCast::prestart_virtual_stream(CursorOwner::PicrOverlay, false)
+                    .is_none()
+            );
+        }
+    }
+
     #[cfg(pipewire_cursor)]
     #[test]
     #[ignore = "requires approved monitor and PIPEWIRE_MODULE_DIR=/nonexistent"]
@@ -908,5 +1045,21 @@ mod portal_tests {
                 assert!(sources.contains(SourceType::MONITOR));
             });
         }
+    }
+
+    #[test]
+    fn r48_m11_normalize_reported_stream_size_treats_zero_as_absent() {
+        assert_eq!(normalize_reported_stream_size(None), None);
+        assert_eq!(normalize_reported_stream_size(Some((0, 0))), None);
+        assert_eq!(normalize_reported_stream_size(Some((0, 1080))), None);
+        assert_eq!(normalize_reported_stream_size(Some((-16, 1080))), None);
+        assert_eq!(
+            normalize_reported_stream_size(Some((2160, 1620))),
+            Some((2160, 1620))
+        );
+        assert_eq!(
+            normalize_reported_stream_size(Some((2161, 1621))),
+            Some((2160, 1620))
+        );
     }
 }

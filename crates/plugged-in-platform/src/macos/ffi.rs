@@ -147,6 +147,10 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> CGError;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    /// Apple `<CoreGraphics/CGDirectDisplay.h>`: EDID vendor number for `display`.
+    pub fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
+    /// Apple `<CoreGraphics/CGDirectDisplay.h>`: EDID model/product number for `display`.
+    pub fn CGDisplayModelNumber(display: CGDirectDisplayID) -> u32;
     /// Apple `<CoreGraphics/CGDisplayConfiguration.h>`: clockwise rotation in degrees.
     pub fn CGDisplayRotation(display: CGDirectDisplayID) -> f64;
     /// Apple `<CoreGraphics/CGDirectDisplay.h>`: returns a +1 mode (or null); release with

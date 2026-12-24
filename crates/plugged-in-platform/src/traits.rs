@@ -57,6 +57,36 @@ pub trait InputInjector: Send {
     /// so cumulative deltas from an earlier session never cause a phantom jump.
     fn reset_mouse_accumulator(&mut self) {}
 
+    /// Update active target display logical bounds in global OS desktop points (used to keep
+    /// absolute pointer injection pinned to a secondary virtual display with a non-zero origin).
+    /// Passing `(0.0, 0.0, 0.0, 0.0)` invalidates previously published bounds so backends that
+    /// support explicit virtual-display gating refuse absolute pointer injection until valid
+    /// geometry is published again.
+    fn set_display_bounds(&mut self, _x: f64, _y: f64, _width: f64, _height: f64) {}
+
+    /// Update display bounds while carrying the optional virtual-display publication generation
+    /// (`Some(gen)` for cached virtual display geometry, `None` for physical display geometry).
+    fn set_display_bounds_with_generation(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        _publication_gen: Option<u64>,
+    ) {
+        self.set_display_bounds(x, y, width, height);
+    }
+
+    /// Require explicit display bounds before absolute pointer injection (`MouseAbs` /
+    /// `warp_normalized`). Virtual-display sessions enable this so pointer events never fall back
+    /// onto the physical desktop before valid virtual-display bounds have been queried.
+    fn set_require_explicit_display_bounds(&mut self, _required: bool) {}
+
+    /// Invalidate previously published display bounds (for example while a virtual display is
+    /// being recreated or rearranged), deferring/refusing absolute pointer injection until valid
+    /// bounds are published again.
+    fn invalidate_display_bounds(&mut self) {}
+
     /// Poll and release any stale virtual touchpad contacts if input has gone idle.
     fn poll_inactivity(&mut self) {}
 

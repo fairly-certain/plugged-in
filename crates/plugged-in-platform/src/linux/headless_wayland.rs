@@ -8,12 +8,13 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ const MAX_SOCKET_NAME_LEN: usize = 64;
 const RENDER_NODE_PREFIX: &str = "/dev/dri/renderD";
 const DRI_DIR: &str = "/dev/dri";
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const POST_START_MODE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 const INHERITED_ENV_ALLOWLIST: &[&str] = &[
@@ -149,6 +152,107 @@ pub struct HeadlessWaylandProbe {
     pub recommended: Option<HeadlessWaylandCompositor>,
 }
 
+impl HeadlessWaylandProbe {
+    /// Build a validated launch plan for a dedicated unprivileged headless Wayland seat (for
+    /// example `1920x1080 @ 120 Hz` on `/dev/dri/renderD128` to escape Mutter's physical monitor
+    /// refresh floor). Prefers compositors that expose a Wayland client socket AND can configure
+    /// the requested `(width, height, refresh_hz)` (`gamescope`, `sway`, or `labwc`/`cage` when
+    /// `wlr-randr` is available), attaching `AMD_DEBUG=lowlatencyenc` so hardware VA-API encoding
+    /// stays in low-latency mode. Fails closed instead of silently dropping requested dimensions
+    /// or refresh rate.
+    pub fn plan_for_target(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        socket_name: impl Into<String>,
+        runtime_dir: &Path,
+    ) -> Result<CompositorLaunchPlan, String> {
+        let wlr_randr = find_executable("wlr-randr", &compositor_search_dirs(), &[]);
+        self.plan_for_target_with_wlr_randr(
+            width,
+            height,
+            refresh_hz,
+            socket_name,
+            runtime_dir,
+            wlr_randr.as_deref(),
+        )
+    }
+
+    /// Deterministic variant of [`Self::plan_for_target`] accepting an explicit optional
+    /// `wlr-randr` executable path (used for wlroots custom-mode configuration and tests).
+    pub fn plan_for_target_with_wlr_randr(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        socket_name: impl Into<String>,
+        runtime_dir: &Path,
+        wlr_randr_path: Option<&Path>,
+    ) -> Result<CompositorLaunchPlan, String> {
+        let render_node = self
+            .render_nodes
+            .iter()
+            .find(|p| p.ends_with("renderD128"))
+            .or_else(|| self.render_nodes.first())
+            .cloned();
+        let spec = HeadlessDisplaySpec {
+            width,
+            height,
+            refresh_hz,
+            render_node,
+            socket_name: socket_name.into(),
+        };
+        spec.validate()?;
+
+        let mut fallback_60hz: Option<CompositorLaunchPlan> = None;
+        for (compositor, binary) in &self.available {
+            if !compositor.supports_wayland_socket() {
+                continue;
+            }
+            let plan = build_launch_plan_with_tools(
+                *compositor,
+                binary,
+                &spec,
+                runtime_dir,
+                wlr_randr_path,
+            )?;
+            if plan.supports_refresh_config {
+                let mut plan = plan;
+                if !plan.env.iter().any(|(k, _)| k == "AMD_DEBUG") {
+                    plan.env
+                        .push(("AMD_DEBUG".to_string(), "lowlatencyenc".to_string()));
+                }
+                return Ok(plan);
+            }
+            if refresh_hz == 60
+                && *compositor == HeadlessWaylandCompositor::Weston
+                && fallback_60hz.is_none()
+            {
+                fallback_60hz = Some(plan);
+            }
+        }
+
+        if let Some(mut plan) = fallback_60hz {
+            if !plan.env.iter().any(|(k, _)| k == "AMD_DEBUG") {
+                plan.env
+                    .push(("AMD_DEBUG".to_string(), "lowlatencyenc".to_string()));
+            }
+            return Ok(plan);
+        }
+
+        if self.available.is_empty() {
+            return Err(
+                "no headless Wayland compositor found (install gamescope, sway, or labwc/cage with wlr-randr)"
+                    .to_string(),
+            );
+        }
+        Err(format!(
+            "unsupported headless target {width}x{height}@{refresh_hz}Hz: no available Wayland compositor can configure the requested mode (install gamescope, sway, or labwc/cage with wlr-randr)"
+        ))
+    }
+}
+
 /// Pure, auditable subprocess launch plan for a headless Wayland compositor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompositorLaunchPlan {
@@ -158,6 +262,12 @@ pub struct CompositorLaunchPlan {
     pub env: Vec<(String, String)>,
     pub runtime_dir: PathBuf,
     pub wayland_display: Option<String>,
+    /// Whether this plan actually applies the requested `refresh_hz` (either directly on the
+    /// compositor CLI or via [`Self::post_start_mode_cmd`]).
+    pub supports_refresh_config: bool,
+    /// Optional argv executed after the Wayland socket becomes ready to apply the requested
+    /// `(width, height, refresh_hz)` mode (for example `swaymsg` or `wlr-randr`).
+    pub post_start_mode_cmd: Option<Vec<String>>,
 }
 
 /// Probe accessible `/dev/dri/renderD*` nodes and executable compositor binaries.
@@ -201,6 +311,18 @@ pub fn build_launch_plan(
     spec: &HeadlessDisplaySpec,
     runtime_dir: &Path,
 ) -> Result<CompositorLaunchPlan, String> {
+    let wlr_randr = find_executable("wlr-randr", &compositor_search_dirs(), &[]);
+    build_launch_plan_with_tools(compositor, binary, spec, runtime_dir, wlr_randr.as_deref())
+}
+
+/// Deterministic variant of [`build_launch_plan`] taking an explicit optional `wlr-randr` path.
+pub fn build_launch_plan_with_tools(
+    compositor: HeadlessWaylandCompositor,
+    binary: &Path,
+    spec: &HeadlessDisplaySpec,
+    runtime_dir: &Path,
+    wlr_randr_path: Option<&Path>,
+) -> Result<CompositorLaunchPlan, String> {
     spec.validate()?;
     validate_program_path(binary)?;
     let runtime_dir_str = validate_runtime_dir_path(runtime_dir)?;
@@ -210,37 +332,67 @@ pub fn build_launch_plan(
     let refresh_hz = spec.refresh_hz.to_string();
 
     let mut env = vec![("XDG_RUNTIME_DIR".to_string(), runtime_dir_str)];
-    let args = match compositor {
-        HeadlessWaylandCompositor::Gamescope => vec![
-            "--headless".to_string(),
-            "-W".to_string(),
-            width,
-            "-H".to_string(),
-            height,
-            "-r".to_string(),
-            refresh_hz,
-            "--expose-wayland".to_string(),
-        ],
+    let (args, supports_refresh_config, post_start_mode_cmd) = match compositor {
+        HeadlessWaylandCompositor::Gamescope => (
+            vec![
+                "--headless".to_string(),
+                "-W".to_string(),
+                width,
+                "-H".to_string(),
+                height,
+                "-r".to_string(),
+                refresh_hz,
+                "--expose-wayland".to_string(),
+            ],
+            true,
+            None,
+        ),
         HeadlessWaylandCompositor::Sway => {
             push_wlroots_env(&mut env, spec);
-            vec![
-                "--unsupported-gpu".to_string(),
-                "-c".to_string(),
-                "/dev/null".to_string(),
-            ]
+            (
+                vec![
+                    "--unsupported-gpu".to_string(),
+                    "-c".to_string(),
+                    "/dev/null".to_string(),
+                ],
+                true,
+                Some(vec![
+                    "swaymsg".to_string(),
+                    "output".to_string(),
+                    "HEADLESS-1".to_string(),
+                    "mode".to_string(),
+                    format!("{}x{}@{}Hz", spec.width, spec.height, spec.refresh_hz),
+                ]),
+            )
         }
         HeadlessWaylandCompositor::Labwc | HeadlessWaylandCompositor::Cage => {
             push_wlroots_env(&mut env, spec);
-            Vec::new()
+            let mode_cmd = wlr_randr_path.map(|tool| {
+                vec![
+                    tool.to_string_lossy().into_owned(),
+                    "--output".to_string(),
+                    "HEADLESS-1".to_string(),
+                    "--custom-mode".to_string(),
+                    format!("{}x{}@{}Hz", spec.width, spec.height, spec.refresh_hz),
+                ]
+            });
+            let can_configure = mode_cmd.is_some();
+            (Vec::new(), can_configure, mode_cmd)
         }
-        HeadlessWaylandCompositor::Weston => vec![
-            "--backend=headless-backend.so".to_string(),
-            format!("--width={width}"),
-            format!("--height={height}"),
-            format!("--socket={}", spec.socket_name),
-            "--idle-time=0".to_string(),
-        ],
-        HeadlessWaylandCompositor::GnomeRemoteDesktop => vec!["--headless".to_string()],
+        HeadlessWaylandCompositor::Weston => (
+            vec![
+                "--backend=headless-backend.so".to_string(),
+                format!("--width={width}"),
+                format!("--height={height}"),
+                format!("--socket={}", spec.socket_name),
+                "--idle-time=0".to_string(),
+            ],
+            false,
+            None,
+        ),
+        HeadlessWaylandCompositor::GnomeRemoteDesktop => {
+            (vec!["--headless".to_string()], false, None)
+        }
     };
 
     if compositor.is_wlroots() {
@@ -267,6 +419,8 @@ pub fn build_launch_plan(
         env,
         runtime_dir: runtime_dir.to_path_buf(),
         wayland_display,
+        supports_refresh_config,
+        post_start_mode_cmd,
     })
 }
 
@@ -275,6 +429,7 @@ pub struct HeadlessWaylandSession {
     plan: CompositorLaunchPlan,
     child: Option<Child>,
     owned_runtime_dir: bool,
+    owned_sway_ipc_socket: Option<PathBuf>,
 }
 
 impl HeadlessWaylandSession {
@@ -363,10 +518,21 @@ impl HeadlessWaylandSession {
             plan,
             child: Some(child),
             owned_runtime_dir,
+            owned_sway_ipc_socket: None,
         };
 
         if wait_for_socket {
             session.wait_for_wayland_socket(startup_timeout, &preexisting_entries)?;
+            if let Some(mode_cmd) = session.plan.post_start_mode_cmd.clone()
+                && let Err(err) = session.run_post_start_mode_cmd(
+                    &mode_cmd,
+                    &preexisting_entries,
+                    POST_START_MODE_TIMEOUT,
+                )
+            {
+                let _ = session.shutdown();
+                return Err(err);
+            }
         }
 
         Ok(session)
@@ -548,10 +714,180 @@ impl HeadlessWaylandSession {
         }
     }
 
+    fn run_post_start_mode_cmd(
+        &mut self,
+        mode_cmd: &[String],
+        preexisting_entries: &HashSet<OsString>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let Some((program, args)) = mode_cmd.split_first() else {
+            return Err("post_start_mode_cmd must not be empty".to_string());
+        };
+        if program.is_empty() || program.as_bytes().contains(&0) {
+            return Err(format!("invalid post_start_mode_cmd program: {program:?}"));
+        }
+        for arg in args {
+            if arg.as_bytes().contains(&0) {
+                return Err("post_start_mode_cmd argument must not contain NUL bytes".to_string());
+            }
+        }
+
+        let mut command = Command::new(program);
+        command.args(args);
+        command.env_clear();
+        for key in INHERITED_ENV_ALLOWLIST {
+            if let Some(val) = std::env::var_os(key) {
+                command.env(key, val);
+            }
+        }
+        for (key, val) in &self.plan.env {
+            command.env(key, val);
+        }
+        command.env("XDG_RUNTIME_DIR", &self.plan.runtime_dir);
+        if let Some(display) = self.plan.wayland_display.as_deref() {
+            command.env("WAYLAND_DISPLAY", display);
+        }
+        let deadline = Instant::now() + timeout;
+        if self.plan.compositor == HeadlessWaylandCompositor::Sway {
+            let swaysock = self.wait_for_sway_ipc_socket(preexisting_entries, deadline)?;
+            for (key, val) in &self.plan.env {
+                if key == "SWAYSOCK" && Path::new(val) != swaysock {
+                    return Err(format!(
+                        "explicit SWAYSOCK {val:?} does not match owned Sway IPC socket {}",
+                        swaysock.display()
+                    ));
+                }
+            }
+            command.env("SWAYSOCK", swaysock);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut helper = command
+            .spawn()
+            .map_err(|err| format!("failed to spawn post_start_mode_cmd {program:?}: {err}"))?;
+
+        let stderr_rx = helper.stderr.take().map(|mut stderr| {
+            let (tx, rx) = mpsc::sync_channel::<String>(1);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = (&mut stderr)
+                    .take((MAX_CAPTURED_STDERR_BYTES + 1) as u64)
+                    .read_to_end(&mut buf);
+                let truncated = buf.len() > MAX_CAPTURED_STDERR_BYTES;
+                if truncated {
+                    buf.truncate(MAX_CAPTURED_STDERR_BYTES);
+                }
+                let mut text = String::from_utf8_lossy(&buf).trim().to_string();
+                if truncated {
+                    text.push_str("...[truncated]");
+                }
+                let _ = tx.send(text);
+            });
+            rx
+        });
+
+        let status = loop {
+            match helper.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        kill_and_reap_child(&mut helper, SHUTDOWN_WAIT_TIMEOUT);
+                        return Err(format!(
+                            "post_start_mode_cmd {program:?} timed out after {timeout:?}"
+                        ));
+                    }
+                    thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+                }
+                Err(err) => {
+                    kill_and_reap_child(&mut helper, SHUTDOWN_WAIT_TIMEOUT);
+                    return Err(format!(
+                        "failed waiting for post_start_mode_cmd {program:?}: {err}"
+                    ));
+                }
+            }
+        };
+
+        if !status.success() {
+            let stderr_text = stderr_rx
+                .and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
+                .unwrap_or_default();
+            if stderr_text.is_empty() {
+                return Err(format!(
+                    "post_start_mode_cmd {program:?} exited with {status}"
+                ));
+            }
+            return Err(format!(
+                "post_start_mode_cmd {program:?} exited with {status}: {stderr_text}"
+            ));
+        }
+
+        if !self.is_running() {
+            return Err(format!(
+                "compositor {:?} exited while running post_start_mode_cmd {program:?}",
+                self.plan.compositor
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn wait_for_sway_ipc_socket(
+        &mut self,
+        preexisting_entries: &HashSet<OsString>,
+        deadline: Instant,
+    ) -> Result<PathBuf, String> {
+        let child_pid = self.child.as_ref().map(Child::id).ok_or_else(|| {
+            "compositor Sway is not running while waiting for IPC socket".to_string()
+        })?;
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.child = None;
+                        return Err(format!(
+                            "compositor Sway (pid {child_pid}) exited before its IPC socket appeared: {status}"
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(format!("failed to poll Sway exit status: {err}"));
+                    }
+                    Ok(None) => {}
+                }
+            } else {
+                return Err(
+                    "compositor Sway is not running while waiting for IPC socket".to_string(),
+                );
+            }
+
+            if let Some(swaysock) =
+                discover_sway_ipc_socket(&self.plan.runtime_dir, preexisting_entries, child_pid)
+            {
+                self.owned_sway_ipc_socket = Some(swaysock.clone());
+                return Ok(swaysock);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for Sway IPC socket sway-ipc.*.{child_pid}.sock in {}",
+                    self.plan.runtime_dir.display()
+                ));
+            }
+            thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        }
+    }
+
     fn cleanup_owned_runtime_dir(&self) {
         if let Some(display) = self.plan.wayland_display.as_deref() {
             remove_if_not_symlink(&self.plan.runtime_dir.join(display));
             remove_if_not_symlink(&self.plan.runtime_dir.join(format!("{display}.lock")));
+        }
+        if let Some(swaysock) = self.owned_sway_ipc_socket.as_deref() {
+            remove_if_not_symlink(swaysock);
         }
         let _ = fs::remove_dir(&self.plan.runtime_dir);
     }
@@ -795,6 +1131,65 @@ fn discover_new_wayland_socket(
     candidates
         .into_iter()
         .find(|name| is_socket_path_ready(&runtime_dir.join(name)))
+}
+
+fn kill_and_reap_child(child: &mut Child, timeout: Duration) {
+    let _ = child.kill();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+            }
+        }
+    }
+}
+
+fn is_owned_sway_ipc_socket_name(name: &str, child_pid: u32) -> bool {
+    let Some(inner) = name
+        .strip_prefix("sway-ipc.")
+        .and_then(|s| s.strip_suffix(".sock"))
+    else {
+        return false;
+    };
+    let Some((uid_part, pid_part)) = inner.split_once('.') else {
+        return false;
+    };
+    !uid_part.is_empty()
+        && uid_part.bytes().all(|b| b.is_ascii_digit())
+        && pid_part == child_pid.to_string()
+}
+
+fn discover_sway_ipc_socket(
+    runtime_dir: &Path,
+    preexisting_entries: &HashSet<OsString>,
+    child_pid: u32,
+) -> Option<PathBuf> {
+    let rd = fs::read_dir(runtime_dir).ok()?;
+    let mut matches = Vec::new();
+    for entry in rd.flatten() {
+        let file_name = entry.file_name();
+        if preexisting_entries.contains(&file_name) {
+            continue;
+        }
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_owned_sway_ipc_socket_name(name, child_pid) {
+            continue;
+        }
+        let path = runtime_dir.join(name);
+        if is_socket_path_ready(&path) {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    matches.into_iter().next()
 }
 
 fn is_socket_path_ready(path: &Path) -> bool {
@@ -1198,6 +1593,8 @@ mod tests {
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: Some(socket_name.to_string()),
+            supports_refresh_config: false,
+            post_start_mode_cmd: None,
         };
 
         let err = HeadlessWaylandSession::spawn_plan(plan, true, Duration::from_secs(1))
@@ -1256,6 +1653,8 @@ finally:
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: Some("wayland-0".to_string()),
+            supports_refresh_config: true,
+            post_start_mode_cmd: None,
         };
 
         let mut session =
@@ -1317,6 +1716,8 @@ finally:
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: None,
         };
 
         let start = Instant::now();
@@ -1351,6 +1752,8 @@ finally:
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: Some("crash-0".to_string()),
+            supports_refresh_config: false,
+            post_start_mode_cmd: None,
         };
 
         let start = Instant::now();
@@ -1407,6 +1810,8 @@ finally:
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: Some(socket_name.to_string()),
+            supports_refresh_config: false,
+            post_start_mode_cmd: None,
         };
 
         // Plain regular file must NOT satisfy Unix socket readiness.
@@ -1453,6 +1858,8 @@ finally:
             )],
             runtime_dir: runtime_dir.clone(),
             wayland_display: Some(socket_name.to_string()),
+            supports_refresh_config: false,
+            post_start_mode_cmd: None,
         };
 
         let pid;
@@ -1470,5 +1877,802 @@ finally:
         );
         assert!(!socket_path.exists(), "socket file should be removed");
         assert!(!runtime_dir.exists(), "owned runtime dir should be removed");
+    }
+
+    #[test]
+    fn probe_plan_for_target_prefers_wayland_socket_compositor_and_sets_lowlatencyenc() {
+        let runtime_dir = unique_temp_path("plan-120hz");
+        let wlr_randr = Path::new("/usr/bin/wlr-randr");
+        let probe = HeadlessWaylandProbe {
+            render_nodes: vec![PathBuf::from("/dev/dri/renderD128")],
+            available: vec![
+                (
+                    HeadlessWaylandCompositor::GnomeRemoteDesktop,
+                    PathBuf::from("/usr/libexec/gnome-remote-desktop-daemon"),
+                ),
+                (
+                    HeadlessWaylandCompositor::Labwc,
+                    PathBuf::from("/usr/bin/labwc"),
+                ),
+            ],
+            recommended: Some(HeadlessWaylandCompositor::GnomeRemoteDesktop),
+        };
+        // Labwc without wlr-randr cannot configure 120 Hz and must fail closed.
+        assert!(
+            probe
+                .plan_for_target_with_wlr_randr(
+                    1920,
+                    1080,
+                    120,
+                    "plugged-in-120hz",
+                    &runtime_dir,
+                    None,
+                )
+                .is_err()
+        );
+        // Labwc with wlr-randr produces an explicit post-start custom mode command.
+        let plan = probe
+            .plan_for_target_with_wlr_randr(
+                1920,
+                1080,
+                120,
+                "plugged-in-120hz",
+                &runtime_dir,
+                Some(wlr_randr),
+            )
+            .expect("plan 120 Hz headless seat");
+        assert_eq!(plan.compositor, HeadlessWaylandCompositor::Labwc);
+        assert!(plan.supports_refresh_config);
+        assert_eq!(
+            plan.post_start_mode_cmd,
+            Some(vec![
+                "/usr/bin/wlr-randr".to_string(),
+                "--output".to_string(),
+                "HEADLESS-1".to_string(),
+                "--custom-mode".to_string(),
+                "1920x1080@120Hz".to_string(),
+            ])
+        );
+        assert_eq!(env_lookup(&plan, "AMD_DEBUG"), Some("lowlatencyenc"));
+        assert_eq!(
+            env_lookup(&plan, "WLR_RENDER_DRM_DEVICE"),
+            Some("/dev/dri/renderD128")
+        );
+
+        // 60 vs 120 Hz and 720p vs 1080p produce distinct plans across Gamescope, Sway, and Labwc.
+        let gs_probe = HeadlessWaylandProbe {
+            render_nodes: vec![PathBuf::from("/dev/dri/renderD128")],
+            available: vec![(
+                HeadlessWaylandCompositor::Gamescope,
+                PathBuf::from("/usr/bin/gamescope"),
+            )],
+            recommended: Some(HeadlessWaylandCompositor::Gamescope),
+        };
+        let gs_720_60 = gs_probe
+            .plan_for_target_with_wlr_randr(1280, 720, 60, "gs", &runtime_dir, None)
+            .unwrap();
+        let gs_1080_120 = gs_probe
+            .plan_for_target_with_wlr_randr(1920, 1080, 120, "gs", &runtime_dir, None)
+            .unwrap();
+        assert_ne!(gs_720_60.args, gs_1080_120.args);
+        assert!(gs_720_60.supports_refresh_config && gs_1080_120.supports_refresh_config);
+
+        let sway_probe = HeadlessWaylandProbe {
+            render_nodes: vec![PathBuf::from("/dev/dri/renderD128")],
+            available: vec![(
+                HeadlessWaylandCompositor::Sway,
+                PathBuf::from("/usr/bin/sway"),
+            )],
+            recommended: Some(HeadlessWaylandCompositor::Sway),
+        };
+        let sway_60 = sway_probe
+            .plan_for_target_with_wlr_randr(1920, 1080, 60, "sway", &runtime_dir, None)
+            .unwrap();
+        let sway_120 = sway_probe
+            .plan_for_target_with_wlr_randr(1920, 1080, 120, "sway", &runtime_dir, None)
+            .unwrap();
+        assert_ne!(sway_60.post_start_mode_cmd, sway_120.post_start_mode_cmd);
+        assert_eq!(
+            sway_120.post_start_mode_cmd,
+            Some(vec![
+                "swaymsg".to_string(),
+                "output".to_string(),
+                "HEADLESS-1".to_string(),
+                "mode".to_string(),
+                "1920x1080@120Hz".to_string(),
+            ])
+        );
+
+        // Weston honours width/height at 60 Hz default, but fails closed at 120 Hz.
+        let weston_probe = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![(
+                HeadlessWaylandCompositor::Weston,
+                PathBuf::from("/usr/bin/weston"),
+            )],
+            recommended: Some(HeadlessWaylandCompositor::Weston),
+        };
+        let weston_60 = weston_probe
+            .plan_for_target_with_wlr_randr(1280, 720, 60, "weston", &runtime_dir, None)
+            .unwrap();
+        assert!(!weston_60.supports_refresh_config);
+        assert!(weston_60.args.contains(&"--width=1280".to_string()));
+        assert!(
+            weston_probe
+                .plan_for_target_with_wlr_randr(1280, 720, 120, "weston", &runtime_dir, None)
+                .is_err()
+        );
+
+        // Probe skips Weston when Sway can configure 120 Hz explicitly.
+        let mixed_probe = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![
+                (
+                    HeadlessWaylandCompositor::Weston,
+                    PathBuf::from("/usr/bin/weston"),
+                ),
+                (
+                    HeadlessWaylandCompositor::Sway,
+                    PathBuf::from("/usr/bin/sway"),
+                ),
+            ],
+            recommended: Some(HeadlessWaylandCompositor::Weston),
+        };
+        let mixed_120 = mixed_probe
+            .plan_for_target_with_wlr_randr(1920, 1080, 120, "mixed", &runtime_dir, None)
+            .unwrap();
+        assert_eq!(mixed_120.compositor, HeadlessWaylandCompositor::Sway);
+
+        // Labwc/Cage without wlr-randr cannot configure requested dimensions even at 60 Hz;
+        // prefer Weston (which configures --width/--height) and fail closed if only Labwc exists.
+        let labwc_and_weston = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![
+                (
+                    HeadlessWaylandCompositor::Labwc,
+                    PathBuf::from("/usr/bin/labwc"),
+                ),
+                (
+                    HeadlessWaylandCompositor::Weston,
+                    PathBuf::from("/usr/bin/weston"),
+                ),
+            ],
+            recommended: Some(HeadlessWaylandCompositor::Labwc),
+        };
+        let lw_720 = labwc_and_weston
+            .plan_for_target_with_wlr_randr(1280, 720, 60, "lw", &runtime_dir, None)
+            .unwrap();
+        let lw_ipad = labwc_and_weston
+            .plan_for_target_with_wlr_randr(2160, 1620, 60, "lw", &runtime_dir, None)
+            .unwrap();
+        assert_eq!(lw_720.compositor, HeadlessWaylandCompositor::Weston);
+        assert_eq!(lw_ipad.compositor, HeadlessWaylandCompositor::Weston);
+        assert_ne!(lw_720, lw_ipad);
+
+        let labwc_only = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![(
+                HeadlessWaylandCompositor::Labwc,
+                PathBuf::from("/usr/bin/labwc"),
+            )],
+            recommended: Some(HeadlessWaylandCompositor::Labwc),
+        };
+        assert!(
+            labwc_only
+                .plan_for_target_with_wlr_randr(2160, 1620, 60, "labwc", &runtime_dir, None)
+                .is_err()
+        );
+
+        // GnomeRemoteDesktop ignores width/height/refresh_hz, so fail closed even at 60 Hz.
+        let grd_only = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![(
+                HeadlessWaylandCompositor::GnomeRemoteDesktop,
+                PathBuf::from("/usr/libexec/gnome-remote-desktop-daemon"),
+            )],
+            recommended: Some(HeadlessWaylandCompositor::GnomeRemoteDesktop),
+        };
+        assert!(
+            grd_only
+                .plan_for_target_with_wlr_randr(1920, 1080, 60, "grd", &runtime_dir, None)
+                .is_err()
+        );
+
+        let empty = HeadlessWaylandProbe {
+            render_nodes: vec![],
+            available: vec![],
+            recommended: None,
+        };
+        assert!(
+            empty
+                .plan_for_target(1920, 1080, 120, "plugged-in-120hz", &runtime_dir)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn spawn_plan_executes_post_start_mode_cmd_and_tears_down_on_failure() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let work = TempDirGuard(unique_temp_path("post-start-mode"));
+        fs::create_dir_all(&work.0).unwrap();
+
+        let compositor_script = work.0.join("fake-sway.sh");
+        fs::write(
+            &compositor_script,
+            r#"#!/bin/sh
+set -eu
+echo "$$" > "$FAKE_PIDFILE"
+exec /usr/bin/python3 -c '
+import os, socket, sys, time
+rt = os.environ["XDG_RUNTIME_DIR"]
+wl_path = os.path.join(rt, sys.argv[1])
+ipc_path = os.path.join(rt, f"sway-ipc.0.{os.getpid()}.sock")
+time.sleep(0.02)
+wl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+wl.bind(wl_path)
+wl.listen(8)
+wl.settimeout(0.1)
+ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ipc.bind(ipc_path)
+ipc.listen(8)
+ipc.settimeout(0.1)
+deadline = time.monotonic() + 30.0
+try:
+    while time.monotonic() < deadline:
+        for srv in (wl, ipc):
+            try:
+                conn, _ = srv.accept()
+                conn.close()
+            except TimeoutError:
+                pass
+finally:
+    wl.close()
+    ipc.close()
+' "$1"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&compositor_script, Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Success path: post_start_mode_cmd executes with discovered WAYLAND_DISPLAY & SWAYSOCK.
+        let ok_runtime = work.0.join("rt-ok");
+        let ok_pidfile = work.0.join("ok.pid");
+        let ok_marker = work.0.join("marker.txt");
+        let ok_cmd_script = work.0.join("mode-ok.sh");
+        fs::write(
+            &ok_cmd_script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$WAYLAND_DISPLAY\" \"$XDG_RUNTIME_DIR\" \"${{SWAYSOCK:-}}\" > '{}'\n",
+                ok_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ok_cmd_script, Permissions::from_mode(0o755)).unwrap();
+
+        let ok_plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                compositor_script.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    ok_runtime.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    ok_pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: ok_runtime.clone(),
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: Some(vec![
+                "/bin/sh".to_string(),
+                ok_cmd_script.to_str().unwrap().to_string(),
+            ]),
+        };
+        // Note: FAKE_PIDFILE is not in INHERITED_ENV_ALLOWLIST, so pass it via plan.env above.
+        let mut session = HeadlessWaylandSession::spawn_plan(ok_plan, true, Duration::from_secs(3))
+            .expect("spawn_plan should succeed when post_start_mode_cmd exits 0");
+        assert!(ok_marker.exists(), "post_start_mode_cmd marker must exist");
+        let marker_contents = fs::read_to_string(&ok_marker).unwrap();
+        let parts: Vec<&str> = marker_contents.trim().split('|').collect();
+        assert_eq!(parts.len(), 3, "unexpected marker: {marker_contents:?}");
+        assert_eq!(parts[0], "wayland-1");
+        assert_eq!(parts[1], ok_runtime.to_str().unwrap());
+        assert!(
+            parts[2].contains("sway-ipc.") && parts[2].ends_with(".sock"),
+            "expected discovered SWAYSOCK, got {:?}",
+            parts[2]
+        );
+        let ok_pid: u32 = fs::read_to_string(&ok_pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(session.is_running());
+        session.shutdown().unwrap();
+        assert!(!session.is_running());
+        assert!(!Path::new(&format!("/proc/{ok_pid}")).exists());
+
+        // 2. Failure path: non-zero exit tears down (kills + reaps) compositor and returns Err.
+        let fail_runtime = work.0.join("rt-fail");
+        let fail_pidfile = work.0.join("fail.pid");
+        let fail_cmd_script = work.0.join("mode-fail.sh");
+        fs::write(
+            &fail_cmd_script,
+            "#!/bin/sh\necho 'mode rejected by test' >&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_cmd_script, Permissions::from_mode(0o755)).unwrap();
+
+        let fail_plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                compositor_script.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    fail_runtime.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    fail_pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: fail_runtime.clone(),
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: Some(vec![
+                "/bin/sh".to_string(),
+                fail_cmd_script.to_str().unwrap().to_string(),
+            ]),
+        };
+        let err = HeadlessWaylandSession::spawn_plan(fail_plan, true, Duration::from_secs(3))
+            .err()
+            .expect("spawn_plan must fail closed when post_start_mode_cmd fails");
+        assert!(err.contains("42"), "expected exit status in error: {err}");
+        assert!(
+            err.contains("mode rejected by test"),
+            "expected stderr in error: {err}"
+        );
+        let fail_pid: u32 = fs::read_to_string(&fail_pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{fail_pid}")).exists(),
+            "compositor pid {fail_pid} must be killed and reaped on post_start_mode_cmd failure"
+        );
+        assert!(
+            !fail_runtime.exists(),
+            "owned runtime dir should be cleaned up on failure"
+        );
+
+        // 3. Timeout path: run_post_start_mode_cmd kills and reaps a hung helper process.
+        let timeout_runtime = work.0.join("rt-timeout");
+        let timeout_pidfile = work.0.join("timeout.pid");
+        let timeout_cmd_pidfile = work.0.join("timeout-cmd.pid");
+        let timeout_cmd_script = work.0.join("mode-hang.sh");
+        fs::write(
+            &timeout_cmd_script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > '{}'\nexec /bin/sleep 30\n",
+                timeout_cmd_pidfile.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&timeout_cmd_script, Permissions::from_mode(0o755)).unwrap();
+
+        let timeout_plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                compositor_script.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    timeout_runtime.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    timeout_pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: timeout_runtime,
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: None,
+        };
+        let mut timeout_session =
+            HeadlessWaylandSession::spawn_plan(timeout_plan, true, Duration::from_secs(3)).unwrap();
+        let timeout_err = timeout_session
+            .run_post_start_mode_cmd(
+                &[
+                    "/bin/sh".to_string(),
+                    timeout_cmd_script.to_str().unwrap().to_string(),
+                ],
+                &HashSet::new(),
+                Duration::from_millis(150),
+            )
+            .expect_err("hung post_start_mode_cmd must time out");
+        assert!(
+            timeout_err.contains("timed out"),
+            "unexpected timeout err: {timeout_err}"
+        );
+        let cmd_pid: u32 = fs::read_to_string(&timeout_cmd_pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{cmd_pid}")).exists(),
+            "timed-out helper pid {cmd_pid} must be killed and reaped"
+        );
+        let comp_pid: u32 = fs::read_to_string(&timeout_pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        timeout_session.shutdown().unwrap();
+        assert!(!Path::new(&format!("/proc/{comp_pid}")).exists());
+    }
+
+    #[test]
+    fn sway_without_owned_ipc_socket_rejects_preexisting_swaysock_and_tears_down() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let work = TempDirGuard(unique_temp_path("sway-missing-owned-ipc"));
+        let runtime_dir = work.0.join("rt");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        // Pre-create an unrelated listening Sway IPC socket in runtime_dir.
+        let unrelated_ipc = runtime_dir.join("sway-ipc.1000.999999.sock");
+        let _unrelated_listener = UnixListener::bind(&unrelated_ipc).unwrap();
+
+        let fake_sway = work.0.join("fake-sway-no-ipc.sh");
+        fs::write(
+            &fake_sway,
+            r#"#!/bin/sh
+set -eu
+echo "$$" > "$FAKE_PIDFILE"
+exec /usr/bin/python3 -c '
+import os, socket, sys, time
+rt = os.environ["XDG_RUNTIME_DIR"]
+wl_path = os.path.join(rt, sys.argv[1])
+wl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+wl.bind(wl_path)
+wl.listen(8)
+wl.settimeout(0.1)
+deadline = time.monotonic() + 30.0
+try:
+    while time.monotonic() < deadline:
+        try:
+            conn, _ = wl.accept()
+            conn.close()
+        except TimeoutError:
+            pass
+finally:
+    wl.close()
+' "$1"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_sway, Permissions::from_mode(0o755)).unwrap();
+
+        let pidfile = work.0.join("sway.pid");
+        let marker = work.0.join("swaymsg-invoked.txt");
+        let mode_cmd = work.0.join("fake-swaymsg.sh");
+        fs::write(
+            &mode_cmd,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{SWAYSOCK:-}}\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mode_cmd, Permissions::from_mode(0o755)).unwrap();
+
+        let plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                fake_sway.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    runtime_dir.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: runtime_dir.clone(),
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: Some(vec![
+                "/bin/sh".to_string(),
+                mode_cmd.to_str().unwrap().to_string(),
+            ]),
+        };
+
+        let err = HeadlessWaylandSession::spawn_plan(plan, true, Duration::from_secs(3))
+            .err()
+            .expect("spawn_plan must reject missing owned Sway IPC socket");
+        assert!(
+            err.contains("timed out waiting for Sway IPC socket"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "post_start_mode_cmd must not run against unrelated pre-existing SWAYSOCK"
+        );
+        assert!(
+            unrelated_ipc.exists(),
+            "unrelated pre-existing IPC socket must remain untouched"
+        );
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "compositor pid {pid} must be killed and reaped when owned IPC socket never appears"
+        );
+    }
+
+    #[test]
+    fn sway_waits_for_delayed_owned_ipc_socket_and_ignores_unrelated() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let work = TempDirGuard(unique_temp_path("sway-delayed-owned-ipc"));
+        let runtime_dir = work.0.join("rt");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let unrelated_ipc = runtime_dir.join("sway-ipc.1000.999999.sock");
+        let _unrelated_listener = UnixListener::bind(&unrelated_ipc).unwrap();
+
+        let fake_sway = work.0.join("fake-sway-delayed-ipc.sh");
+        fs::write(
+            &fake_sway,
+            r#"#!/bin/sh
+set -eu
+echo "$$" > "$FAKE_PIDFILE"
+exec /usr/bin/python3 -c '
+import os, socket, sys, time
+rt = os.environ["XDG_RUNTIME_DIR"]
+wl_path = os.path.join(rt, sys.argv[1])
+ipc_path = os.path.join(rt, f"sway-ipc.1000.{os.getpid()}.sock")
+wl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+wl.bind(wl_path)
+wl.listen(8)
+wl.settimeout(0.05)
+# Publish the owned IPC socket noticeably after the Wayland socket.
+ipc_open_at = time.monotonic() + 0.12
+ipc = None
+deadline = time.monotonic() + 30.0
+try:
+    while time.monotonic() < deadline:
+        if ipc is None and time.monotonic() >= ipc_open_at:
+            ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ipc.bind(ipc_path)
+            ipc.listen(8)
+            ipc.settimeout(0.05)
+        for srv in (wl, ipc):
+            if srv is None:
+                continue
+            try:
+                conn, _ = srv.accept()
+                conn.close()
+            except TimeoutError:
+                pass
+finally:
+    wl.close()
+    if ipc is not None:
+        ipc.close()
+' "$1"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_sway, Permissions::from_mode(0o755)).unwrap();
+
+        let pidfile = work.0.join("sway.pid");
+        let marker = work.0.join("swaysock.txt");
+        let mode_cmd = work.0.join("fake-swaymsg.sh");
+        fs::write(
+            &mode_cmd,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{SWAYSOCK:-}}\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mode_cmd, Permissions::from_mode(0o755)).unwrap();
+
+        let plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                fake_sway.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    runtime_dir.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: runtime_dir.clone(),
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: Some(vec![
+                "/bin/sh".to_string(),
+                mode_cmd.to_str().unwrap().to_string(),
+            ]),
+        };
+
+        let mut session = HeadlessWaylandSession::spawn_plan(plan, true, Duration::from_secs(3))
+            .expect("spawn_plan should wait for delayed owned Sway IPC socket");
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let expected_swaysock = runtime_dir.join(format!("sway-ipc.1000.{pid}.sock"));
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap().trim(),
+            expected_swaysock.to_str().unwrap()
+        );
+        session.shutdown().unwrap();
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(unrelated_ipc.exists());
+    }
+
+    #[test]
+    fn sway_explicit_unrelated_swaysock_in_plan_env_is_rejected_and_tears_down() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let work = TempDirGuard(unique_temp_path("sway-explicit-unrelated-swaysock"));
+        let runtime_dir = work.0.join("rt");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let unrelated_ipc = runtime_dir.join("sway-ipc.1000.999998.sock");
+        let _unrelated_listener = UnixListener::bind(&unrelated_ipc).unwrap();
+
+        let fake_sway = work.0.join("fake-sway-no-ipc.sh");
+        fs::write(
+            &fake_sway,
+            r#"#!/bin/sh
+set -eu
+echo "$$" > "$FAKE_PIDFILE"
+exec /usr/bin/python3 -c '
+import os, socket, sys, time
+rt = os.environ["XDG_RUNTIME_DIR"]
+wl_path = os.path.join(rt, sys.argv[1])
+wl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+wl.bind(wl_path)
+wl.listen(8)
+wl.settimeout(0.1)
+deadline = time.monotonic() + 30.0
+try:
+    while time.monotonic() < deadline:
+        try:
+            conn, _ = wl.accept()
+            conn.close()
+        except TimeoutError:
+            pass
+finally:
+    wl.close()
+' "$1"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_sway, Permissions::from_mode(0o755)).unwrap();
+
+        let pidfile = work.0.join("sway.pid");
+        let marker = work.0.join("swaymsg-invoked.txt");
+        let mode_cmd = work.0.join("fake-swaymsg.sh");
+        fs::write(
+            &mode_cmd,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{SWAYSOCK:-}}\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mode_cmd, Permissions::from_mode(0o755)).unwrap();
+
+        let plan = CompositorLaunchPlan {
+            compositor: HeadlessWaylandCompositor::Sway,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                fake_sway.to_str().unwrap().to_string(),
+                "wayland-1".to_string(),
+            ],
+            env: vec![
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    runtime_dir.to_str().unwrap().to_string(),
+                ),
+                (
+                    "SWAYSOCK".to_string(),
+                    unrelated_ipc.to_str().unwrap().to_string(),
+                ),
+                (
+                    "FAKE_PIDFILE".to_string(),
+                    pidfile.to_str().unwrap().to_string(),
+                ),
+            ],
+            runtime_dir: runtime_dir.clone(),
+            wayland_display: None,
+            supports_refresh_config: true,
+            post_start_mode_cmd: Some(vec![
+                "/bin/sh".to_string(),
+                mode_cmd.to_str().unwrap().to_string(),
+            ]),
+        };
+
+        let err = HeadlessWaylandSession::spawn_plan(plan, true, Duration::from_secs(3))
+            .err()
+            .expect("spawn_plan must reject explicit unrelated SWAYSOCK in plan.env");
+        assert!(
+            err.contains("timed out waiting for Sway IPC socket"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "post_start_mode_cmd must not run against explicit unrelated SWAYSOCK"
+        );
+        assert!(
+            unrelated_ipc.exists(),
+            "unrelated pre-existing IPC socket must remain untouched"
+        );
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "compositor pid {pid} must be killed and reaped when explicit SWAYSOCK is rejected"
+        );
     }
 }
