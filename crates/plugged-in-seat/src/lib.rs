@@ -13857,6 +13857,12 @@ mod tests {
             StaticTileReceiverSink, VideoCodec,
         };
 
+        #[cfg(target_os = "linux")]
+        if !std::path::Path::new("/dev/dri/renderD128").exists() {
+            eprintln!("skipping r41_h6 live-encoder test: /dev/dri/renderD128 unavailable");
+            return;
+        }
+
         let _guard = media_lock().lock().await;
 
         struct RecordingVo(Mutex<Vec<Vec<u8>>>);
@@ -14113,6 +14119,12 @@ mod tests {
             NegotiatedChroma::P010,
             Some(VideoChromaCapabilities::hevc_p010_10())
         ));
+
+        #[cfg(target_os = "linux")]
+        if !std::path::Path::new("/dev/dri/renderD128").exists() {
+            eprintln!("skipping r42_h5 live-encoder portion: /dev/dri/renderD128 unavailable");
+            return;
+        }
 
         let _guard = media_lock().lock().await;
 
