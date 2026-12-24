@@ -849,6 +849,10 @@ impl ChangeBatch {
         self.route |= other.route;
     }
 
+    const fn is_empty(self) -> bool {
+        !self.interface && !self.route
+    }
+
     fn kinds(self) -> impl Iterator<Item = NetworkChangeKind> {
         [
             self.interface
@@ -1439,6 +1443,25 @@ mod native {
         }
     }
 
+    /// Emit `batch` only when it contains at least one classified change and `Reachability`
+    /// actually changed. Skipping `read_reachability` on empty batches prevents macOS `PF_ROUTE`
+    /// self-amplification loops where an IPv6 egress probe on an IPv4-only host emits `RTM_MISS`.
+    pub(super) fn dispatch_batch(
+        batch: ChangeBatch,
+        filter: &mut ReachabilityFilter,
+        read_reachability: impl FnOnce() -> Option<Reachability>,
+        sink: &NetworkEventSink,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        if filter.changed(read_reachability()) {
+            for kind in batch.kinds() {
+                sink.emit_change(kind);
+            }
+        }
+    }
+
     fn monitor_loop(
         change_fd: OwnedFd,
         wake_read: OwnedFd,
@@ -1478,11 +1501,7 @@ mod native {
                 continue;
             }
             let (batch, fatal) = drain(&change_fd, &mut buf);
-            if filter.changed(Reachability::read()) {
-                for kind in batch.kinds() {
-                    sink.emit_change(kind);
-                }
-            }
+            dispatch_batch(batch, &mut filter, Reachability::read, &sink);
             if fatal || !sink.is_attached() {
                 return;
             }
@@ -1856,6 +1875,12 @@ mod tests {
 
         let llinfo_only = route_msg(RTM_ADD, RTF_LLINFO, 140);
         assert_eq!(parse_route_messages(&llinfo_only), ChangeBatch::default());
+        assert!(parse_route_messages(&llinfo_only).is_empty());
+
+        // RTM_MISS (0x7) is emitted on macOS when an IPv6 egress probe has no default route;
+        // it must classify to an empty batch so monitor_loop never re-probes in a tight loop.
+        let rtm_miss = route_msg(0x7, 0, 92);
+        assert!(parse_route_messages(&rtm_miss).is_empty());
 
         // A zero-length header must not loop forever.
         let mut zero = vec![0u8; 4];
@@ -1946,6 +1971,8 @@ mod tests {
 
     #[test]
     fn change_batch_emits_each_kind_once_in_order() {
+        assert!(ChangeBatch::default().is_empty());
+        assert!(!ChangeBatch::ALL.is_empty());
         assert_eq!(ChangeBatch::default().kinds().count(), 0);
         assert_eq!(
             ChangeBatch::ALL.kinds().collect::<Vec<_>>(),
@@ -1954,6 +1981,60 @@ mod tests {
                 NetworkChangeKind::RouteChanged
             ]
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn empty_change_batch_skips_reachability_probe_and_preserves_filter_state() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let wifi = addr("en0", 4, ip("192.168.0.12"));
+        let before = Reachability::new(
+            std::slice::from_ref(&wifi),
+            [Some(ip("192.168.0.12")), None],
+        );
+        let after = Reachability::new(
+            &[wifi, addr("en7", 7, ip("169.254.192.125"))],
+            [Some(ip("192.168.0.12")), None],
+        );
+        let mut filter = ReachabilityFilter {
+            last: Some(before.clone()),
+        };
+        let sink = NetworkEventSink::detached();
+        let mut probe_calls = 0usize;
+
+        native::dispatch_batch(
+            ChangeBatch::default(),
+            &mut filter,
+            || {
+                probe_calls += 1;
+                Some(after.clone())
+            },
+            &sink,
+        );
+        assert_eq!(
+            probe_calls, 0,
+            "ignored messages (e.g. macOS RTM_MISS) must not invoke Reachability::read"
+        );
+        assert_eq!(
+            filter.last,
+            Some(before),
+            "ignored messages must not advance ReachabilityFilter state"
+        );
+
+        native::dispatch_batch(
+            ChangeBatch {
+                interface: true,
+                route: false,
+            },
+            &mut filter,
+            || {
+                probe_calls += 1;
+                Some(after.clone())
+            },
+            &sink,
+        );
+        assert_eq!(probe_calls, 1);
+        assert_eq!(filter.last, Some(after));
     }
 
     // ---- Coordinator -----------------------------------------------------------------------
