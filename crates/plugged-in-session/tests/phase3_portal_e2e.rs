@@ -23513,6 +23513,12 @@ fn r41_h1_h2_h3_portal_exit_retry_regressions() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r41_h6_default_host_with_none_static_tile_rx_streams_lossless_tiles_on_settle() {
+    #[cfg(target_os = "linux")]
+    if !std::path::Path::new("/dev/dri/renderD128").exists() {
+        eprintln!("skipping r41_h6 auto-tile live-encoder test: /dev/dri/renderD128 unavailable");
+        return;
+    }
+
     use plugged_in_media::{ColorMatrix, Nv12Buffer};
     use plugged_in_session::{DecodedStaticTile, StaticTileReceiverSink};
     use std::time::Duration;
