@@ -11,6 +11,9 @@ mod iosurface_cache;
 mod linux_dmabuf;
 #[cfg(target_os = "macos")]
 mod macos_iosurface;
+mod tile_overlay;
+
+pub use tile_overlay::{MAX_STATIC_TILE_RECTS, StaticTilePatch};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -262,6 +265,17 @@ pub struct Nv12Renderer {
     /// Geometry and format of the CPU-writable upload textures (`y_tex`, `uv_tex`, `bind_group`).
     /// Never overwritten by zero-copy `IOSurface` or `DMA-BUF` imports.
     cpu_dims: (u32, u32, PixelFormat),
+    /// Dimensions of the currently bound frame (CPU or zero-copy) used to validate tile patches.
+    active_frame_dims: (u32, u32),
+    /// Active primary frame identity used to fence delayed static tile patches.
+    active_frame_id: Option<u32>,
+    active_stream_gen: u32,
+    /// Independent monotonic high-water mark preserved across frame bindings/uploads so binding a
+    /// delayed frame before calling [`Self::set_active_frame_identity`] cannot bypass regression
+    /// checks. Reset only by [`Self::reset_active_frame_identity`] and [`Self::mark_retired`].
+    max_seen_stream_gen: u32,
+    max_seen_frame_id: Option<u32>,
+    tile_overlay: tile_overlay::StaticTileOverlay,
     y_tex: Option<wgpu::Texture>,
     uv_tex: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
@@ -377,6 +391,8 @@ impl Nv12Renderer {
             mapped_at_creation: false,
         });
 
+        let tile_overlay = tile_overlay::StaticTileOverlay::new(device, target_format);
+
         Self {
             pipeline,
             bind_group_layout,
@@ -384,6 +400,12 @@ impl Nv12Renderer {
             uniform_buf,
             last_color_key: None,
             cpu_dims: (0, 0, PixelFormat::Nv12),
+            active_frame_dims: (0, 0),
+            active_frame_id: None,
+            active_stream_gen: 0,
+            max_seen_stream_gen: 0,
+            max_seen_frame_id: None,
+            tile_overlay,
             y_tex: None,
             uv_tex: None,
             bind_group: None,
@@ -412,11 +434,173 @@ impl Nv12Renderer {
     /// renderer and all `wgpu` handles drop.
     pub fn mark_retired(&mut self) {
         self.retired = true;
+        self.active_frame_id = None;
+        self.active_stream_gen = 0;
+        self.max_seen_stream_gen = 0;
+        self.max_seen_frame_id = None;
     }
 
     /// `true` once [`Self::mark_retired`] has been called.
     pub fn is_retired(&self) -> bool {
         self.retired
+    }
+
+    fn on_new_frame_bound(&mut self, width: u32, height: u32) {
+        self.tile_overlay.reset_for_new_frame();
+        self.active_frame_dims = (width, height);
+        // Clear `active_frame_id` until `set_active_frame_identity` validates the new frame
+        // against `(max_seen_stream_gen, max_seen_frame_id)`.
+        self.active_frame_id = None;
+        self.tile_overlay.retain_for_dims(width, height);
+    }
+
+    fn validate_frame_identity(&self, frame_id: u32, stream_gen: u32) -> Result<(), MediaError> {
+        if self.max_seen_stream_gen != 0 && stream_gen < self.max_seen_stream_gen {
+            return Err(MediaError::Unavailable(format!(
+                "regressive stream_gen {stream_gen}; high-water stream_gen is {}",
+                self.max_seen_stream_gen
+            )));
+        }
+        if stream_gen == self.max_seen_stream_gen
+            && let Some(max_f) = self.max_seen_frame_id
+            && frame_id < max_f
+        {
+            return Err(MediaError::Unavailable(format!(
+                "regressive frame_id {frame_id} in stream_gen {stream_gen}; high-water frame_id is {max_f}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Set the active `(frame_id, stream_gen)` fence used by [`Self::apply_static_tile_patch_fenced`].
+    ///
+    /// Validates against the independent monotonic `(max_seen_stream_gen, max_seen_frame_id)`
+    /// watermark so binding a delayed frame cannot bypass regression checks. Call
+    /// [`Self::reset_active_frame_identity`] to explicitly clear the fence and watermark back to
+    /// `(None, 0)`.
+    pub fn set_active_frame_identity(&mut self, frame_id: u32, stream_gen: u32) {
+        if self.retired || self.validate_frame_identity(frame_id, stream_gen).is_err() {
+            return;
+        }
+        // R48 M9: Advancing to a different `(frame_id, stream_gen)` must invalidate any static
+        // tiles drawn for the previous frame identity so stale tiles never bleed onto the new frame.
+        if self.active_frame_id != Some(frame_id) || self.active_stream_gen != stream_gen {
+            self.tile_overlay.clear();
+        }
+        self.active_frame_id = Some(frame_id);
+        self.active_stream_gen = stream_gen;
+        self.max_seen_stream_gen = stream_gen;
+        self.max_seen_frame_id = Some(frame_id);
+    }
+
+    /// Explicitly reset the active `(frame_id, stream_gen)` fence and monotonic watermark back to
+    /// `(None, 0)`, clearing any previously applied static tile overlays so stale tiles never
+    /// survive across identity resets (R47 M7).
+    pub fn reset_active_frame_identity(&mut self) {
+        self.active_frame_id = None;
+        self.active_stream_gen = 0;
+        self.max_seen_stream_gen = 0;
+        self.max_seen_frame_id = None;
+        self.tile_overlay.clear();
+    }
+
+    /// Current `(frame_id, stream_gen)` fence, if a frame identity has been bound.
+    pub fn active_frame_identity(&self) -> Option<(u32, u32)> {
+        self.active_frame_id
+            .map(|frame_id| (frame_id, self.active_stream_gen))
+    }
+
+    /// `true` when evicted or cleared static tiles require re-rendering the base NV12 frame before
+    /// compositing surviving quads.
+    pub fn needs_base_redraw(&self) -> bool {
+        self.tile_overlay.needs_base_redraw()
+    }
+
+    /// Clear `needs_base_redraw` after encoding and completing a full base + overlay pass.
+    pub fn mark_base_redrawn(&mut self) {
+        self.tile_overlay.mark_base_redrawn();
+    }
+
+    /// `true` when the currently bound base texture is still validly retained and safe to
+    /// re-sample in a full base redraw pass.
+    pub fn can_redraw_base(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.active_iosurface_bg.is_some() || self.active_uncached_iosurface.is_some() {
+            return self.retained_pb.is_some();
+        }
+        #[cfg(target_os = "linux")]
+        if self.active_dmabuf_bg.is_some() {
+            return self.retained_dmabuf.is_some();
+        }
+        self.bind_group.is_some()
+    }
+
+    /// Upload a lossless RGBA8 dirty sub-rectangle patch to the lazily allocated overlay texture
+    /// and schedule it for single-pass compositing on top of the currently bound frame.
+    pub fn apply_static_tile_patch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        patch: StaticTilePatch<'_>,
+    ) -> Result<(), MediaError> {
+        if self.retired {
+            return Err(MediaError::Unavailable(
+                "NV12 renderer was retired after a terminal GPU fault; refusing static tile patch"
+                    .into(),
+            ));
+        }
+        let (frame_width, frame_height) = self.active_frame_dims;
+        self.tile_overlay
+            .apply_patch(device, queue, frame_width, frame_height, patch)
+    }
+
+    /// Frame- and stream-generation-fenced variant of [`Self::apply_static_tile_patch`] that
+    /// rejects delayed patches belonging to an older frame or mismatched stream generation.
+    pub fn apply_static_tile_patch_fenced(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_id: u32,
+        stream_gen: u32,
+        patch: StaticTilePatch<'_>,
+    ) -> Result<(), MediaError> {
+        if self.retired {
+            return Err(MediaError::Unavailable(
+                "NV12 renderer was retired after a terminal GPU fault; refusing static tile patch"
+                    .into(),
+            ));
+        }
+        let Some(active_frame_id) = self.active_frame_id else {
+            return Err(MediaError::Unavailable(
+                "cannot apply fenced static tile patch before active frame identity is set".into(),
+            ));
+        };
+        if frame_id != active_frame_id {
+            return Err(MediaError::Unavailable(format!(
+                "stale static tile patch for frame {frame_id}; active frame is {active_frame_id}"
+            )));
+        }
+        if stream_gen != self.active_stream_gen {
+            return Err(MediaError::Unavailable(format!(
+                "stale static tile patch for stream_gen {stream_gen}; active stream_gen is {}",
+                self.active_stream_gen
+            )));
+        }
+        let (frame_width, frame_height) = self.active_frame_dims;
+        self.tile_overlay
+            .apply_patch(device, queue, frame_width, frame_height, patch)
+    }
+
+    /// Clear active static tile quads while keeping the overlay texture allocated for reuse.
+    /// Marks `needs_base_redraw` when any tile was active so evicted/cleared pixels revert cleanly
+    /// to the underlying NV12 base.
+    pub fn clear_static_tile_overlay(&mut self) {
+        self.tile_overlay.clear();
+    }
+
+    /// `true` while one or more lossless RGB static tile quads are active on the current frame.
+    pub fn has_static_tile_overlay(&self) -> bool {
+        self.tile_overlay.has_active_tiles()
     }
 
     /// Release cached zero-copy surface imports once the GPU is idle during teardown.
@@ -615,6 +799,7 @@ impl Nv12Renderer {
                     self.active_iosurface_bg = Some(bg);
                     self.active_uncached_iosurface = None;
                     self.retained_pb = Some(pb.clone());
+                    self.on_new_frame_bound(frame.width, frame.height);
                     return Ok(true);
                 }
                 macos_iosurface::IosurfaceImport::Uncacheable => {
@@ -631,6 +816,7 @@ impl Nv12Renderer {
                         self.active_iosurface_bg = None;
                         self.active_uncached_iosurface = Some((y_tex, uv_tex, bg));
                         self.retained_pb = Some(pb.clone());
+                        self.on_new_frame_bound(frame.width, frame.height);
                         return Ok(true);
                     }
                 }
@@ -680,6 +866,7 @@ impl Nv12Renderer {
             let bg = bg.clone();
             self.active_dmabuf_bg = Some(bg);
             self.retained_dmabuf = Some(dmabuf.clone());
+            self.on_new_frame_bound(frame.width, frame.height);
             return Ok(true);
         }
 
@@ -713,6 +900,7 @@ impl Nv12Renderer {
             self.active_dmabuf_bg = None;
             self.retained_dmabuf = None;
         }
+        self.on_new_frame_bound(planes.width, planes.height);
         self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
         self.write_color_params(queue, planes.pixel_format, planes.matrix);
         let uv_width = planes.width / planes.pixel_format.chroma_width_div();
@@ -802,6 +990,37 @@ impl Nv12Renderer {
         rpass.set_pipeline(&self.pipeline);
         rpass.set_bind_group(0, bg, &[]);
         rpass.draw(0..3, 0..1);
+        self.tile_overlay.encode_into_pass(&mut rpass);
+    }
+
+    /// Encode only the active lossless static RGB tile quads onto `target_view` using
+    /// `LoadOp::Load`, preserving the already-rendered NV12 base pixels without re-sampling
+    /// any previously released zero-copy `IOSurface` or `DMA-BUF` backing surface.
+    pub fn encode_tile_overlay_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+    ) {
+        if !self.tile_overlay.has_active_tiles() {
+            return;
+        }
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("plugged-in-tile-overlay-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.tile_overlay.encode_into_pass(&mut rpass);
     }
 }
 
@@ -1262,6 +1481,7 @@ impl HeadlessVideoRenderer {
 
                 wait_for_gpu(&gpu.device, health, Some(sub_idx), "render")?;
                 let t_done = now_monotonic_us();
+                gpu.nv12.mark_base_redrawn();
                 gpu.nv12.release_retained_frame();
                 health.check_unobserved(last_err)?;
 
@@ -1275,6 +1495,170 @@ impl HeadlessVideoRenderer {
             |gpu| gpu.nv12.mark_retired(),
             retire_gpu_state,
         )
+    }
+
+    /// Set the active `(frame_id, stream_gen)` fence used by
+    /// [`Self::apply_static_tile_patch_fenced`]. Rejects regressive `stream_gen` updates once a
+    /// non-zero generation is active and regressive `frame_id` updates within the same
+    /// `stream_gen`; call [`Self::reset_active_frame_identity`] to reset to `(None, 0)`.
+    pub fn set_active_frame_identity(
+        &mut self,
+        frame_id: u32,
+        stream_gen: u32,
+    ) -> Result<(), WgpuMediaError> {
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                gpu.nv12
+                    .validate_frame_identity(frame_id, stream_gen)
+                    .map_err(WgpuMediaError::Media)?;
+                gpu.nv12.set_active_frame_identity(frame_id, stream_gen);
+                Ok(())
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
+    }
+
+    /// Explicitly reset the active `(frame_id, stream_gen)` fence back to `(None, 0)`.
+    pub fn reset_active_frame_identity(&mut self) -> Result<(), WgpuMediaError> {
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                gpu.nv12.reset_active_frame_identity();
+                Ok(())
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
+    }
+
+    /// Upload a lossless RGBA8 dirty tile patch onto the currently bound frame without
+    /// invalidating previously applied patches. Call [`Self::render_static_tile_overlay`] to
+    /// re-composite the retained NV12 frame plus active tiles in a single render pass.
+    pub fn apply_static_tile_patch(
+        &mut self,
+        patch: StaticTilePatch<'_>,
+    ) -> Result<(), WgpuMediaError> {
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                gpu.nv12
+                    .apply_static_tile_patch(&gpu.device, &gpu.queue, patch)?;
+                health.check_unobserved(last_err)?;
+                Ok(())
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
+    }
+
+    /// Upload a frame- and stream-generation-fenced lossless RGBA8 dirty tile patch onto the
+    /// currently bound frame. Delayed patches for an older frame or wrong stream generation fail.
+    pub fn apply_static_tile_patch_fenced(
+        &mut self,
+        frame_id: u32,
+        stream_gen: u32,
+        patch: StaticTilePatch<'_>,
+    ) -> Result<(), WgpuMediaError> {
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                gpu.nv12.apply_static_tile_patch_fenced(
+                    &gpu.device,
+                    &gpu.queue,
+                    frame_id,
+                    stream_gen,
+                    patch,
+                )?;
+                health.check_unobserved(last_err)?;
+                Ok(())
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
+    }
+
+    /// Clear active static tile quads while keeping the overlay texture allocated for reuse.
+    /// Marks the base for full redraw on the next [`Self::render_static_tile_overlay`] call.
+    pub fn clear_static_tile_overlay(&mut self) {
+        if let Some(gpu) = lock(&self.core.state).gpu.as_mut() {
+            gpu.nv12.clear_static_tile_overlay();
+        }
+    }
+
+    /// Re-encode the active static tile overlay pass. When an eviction or clear invalidated
+    /// previously composited target pixels, re-renders the clean base NV12 frame plus surviving
+    /// active tiles in one pass (failing closed if a zero-copy backing surface was already
+    /// released).
+    pub fn render_static_tile_overlay(&mut self) -> Result<GpuRenderTiming, WgpuMediaError> {
+        self.core.with_gpu_on(
+            native_teardown_registry(),
+            TEARDOWN_BUDGET,
+            |gpu, health, last_err| {
+                health.check_unobserved(last_err)?;
+                let Some(view) = gpu.target_view.as_ref() else {
+                    return Err(WgpuMediaError::Media(MediaError::Unavailable(
+                        "cannot render static tile overlay before any frame was rendered".into(),
+                    )));
+                };
+                let needs_base_redraw = gpu.nv12.needs_base_redraw();
+                if needs_base_redraw && !gpu.nv12.can_redraw_base() {
+                    return Err(WgpuMediaError::Media(MediaError::Unavailable(
+                        "cannot redraw base frame after zero-copy surface release; bind a new frame before evicting or clearing tiles"
+                            .into(),
+                    )));
+                }
+                let t0 = now_monotonic_us();
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("plugged-in-headless-tile-overlay-encoder"),
+                        });
+                if needs_base_redraw {
+                    gpu.nv12.encode_pass(&mut encoder, view);
+                } else {
+                    // Composite only the dirty static RGB tile quads onto the already-rendered
+                    // offscreen target (`LoadOp::Load`) so we never re-sample a released zero-copy
+                    // `IOSurface` or `DMA-BUF` after `render_frame` dropped `retained_pb`/`dmabuf`.
+                    gpu.nv12.encode_tile_overlay_pass(&mut encoder, view);
+                }
+                let sub_idx = gpu.queue.submit(Some(encoder.finish()));
+                let t_sub = now_monotonic_us();
+
+                wait_for_gpu(&gpu.device, health, Some(sub_idx), "tile-overlay")?;
+                let t_done = now_monotonic_us();
+                if needs_base_redraw {
+                    gpu.nv12.mark_base_redrawn();
+                }
+                health.check_unobserved(last_err)?;
+
+                Ok(GpuRenderTiming {
+                    upload_and_submit_us: t_sub.saturating_sub(t0),
+                    gpu_done_us: t_done.saturating_sub(t0),
+                    present_ts_us: t_done,
+                    used_zero_copy: false,
+                })
+            },
+            |gpu| gpu.nv12.mark_retired(),
+            retire_gpu_state,
+        )
+    }
+
+    /// `true` while one or more lossless RGB static tile quads are active on the current frame.
+    pub fn has_static_tile_overlay(&self) -> bool {
+        lock(&self.core.state)
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.nv12.has_static_tile_overlay())
     }
 
     /// Read the most recently rendered offscreen frame back to CPU in the renderer's native
@@ -2186,6 +2570,437 @@ mod tests {
             (126..=129).contains(&rgba[0]),
             "full grey level out of range: {:?}",
             &rgba[..4]
+        );
+    }
+
+    #[test]
+    fn set_active_frame_identity_rejects_regressive_stream_gen() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let (nv12, _) = generate_test_card(320, 240, 10);
+        let frame = VideoFrame {
+            frame_id: 10,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12),
+        };
+        renderer.render_frame(&frame).expect("render frame 10");
+
+        renderer
+            .set_active_frame_identity(10, 5)
+            .expect("initial stream_gen 5");
+        assert!(renderer.set_active_frame_identity(10, 4).is_err());
+        assert!(renderer.set_active_frame_identity(99, 4).is_err());
+        assert!(renderer.set_active_frame_identity(10, 0).is_err());
+
+        // Direct `Nv12Renderer::set_active_frame_identity` must also refuse to regress.
+        let direct_identity = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    gpu.nv12.set_active_frame_identity(10, 4);
+                    gpu.nv12.set_active_frame_identity(99, 4);
+                    gpu.nv12.set_active_frame_identity(10, 0);
+                    Ok(gpu.nv12.active_frame_identity())
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect nv12 identity");
+        assert_eq!(direct_identity, Some((10, 5)));
+
+        let patch_bytes = [255u8, 0, 0, 255].repeat(4 * 4);
+        let patch = StaticTilePatch {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            rgba: &patch_bytes,
+        };
+        assert!(
+            renderer
+                .apply_static_tile_patch_fenced(10, 4, patch)
+                .is_err(),
+            "delayed tile for regressive stream_gen 4 must be rejected"
+        );
+        assert!(
+            renderer
+                .apply_static_tile_patch_fenced(10, 0, patch)
+                .is_err(),
+            "delayed tile for stream_gen 0 must be rejected"
+        );
+        assert!(
+            renderer
+                .apply_static_tile_patch_fenced(10, 5, patch)
+                .is_ok(),
+            "matching (frame_id=10, stream_gen=5) tile must be accepted"
+        );
+
+        // Explicit reset clears the fence so a new session can restart at stream_gen 1.
+        renderer
+            .reset_active_frame_identity()
+            .expect("explicit reset");
+        let after_reset = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    Ok((gpu.nv12.active_frame_identity(), gpu.nv12.active_stream_gen))
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect reset identity");
+        assert_eq!(after_reset, (None, 0));
+
+        renderer
+            .set_active_frame_identity(10, 1)
+            .expect("restart stream_gen at 1 after explicit reset");
+        let after_restart_and_retire = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    let restarted = gpu.nv12.active_frame_identity();
+                    gpu.nv12.mark_retired();
+                    let retired = (gpu.nv12.active_frame_identity(), gpu.nv12.active_stream_gen);
+                    Ok((restarted, retired))
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect retire identity");
+        assert_eq!(after_restart_and_retire, (Some((10, 1)), (None, 0)));
+    }
+
+    #[test]
+    fn set_active_frame_identity_rejects_regressive_frame_id_in_same_stream_gen_gpu_readback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let mut nv12 = plugged_in_media::Nv12Buffer::with_format(
+            64,
+            64,
+            PixelFormat::Nv12,
+            ColorMatrix::Bt709Full,
+        );
+        nv12.y_plane.fill(32);
+        nv12.uv_plane.fill(128);
+        let frame = VideoFrame {
+            frame_id: 10,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12),
+        };
+        renderer.render_frame(&frame).expect("render frame 10");
+        let baseline = renderer.readback_rgba().expect("baseline readback");
+
+        renderer
+            .set_active_frame_identity(10, 5)
+            .expect("bind (10, 5)");
+        assert!(matches!(
+            renderer.set_active_frame_identity(9, 5),
+            Err(WgpuMediaError::Media(MediaError::Unavailable(_)))
+        ));
+
+        // Direct `Nv12Renderer::set_active_frame_identity` must also ignore regressive frame_id.
+        let direct_identity = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    gpu.nv12.set_active_frame_identity(9, 5);
+                    Ok(gpu.nv12.active_frame_identity())
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect nv12 identity");
+        assert_eq!(direct_identity, Some((10, 5)));
+
+        let red_bytes = [255u8, 0, 0, 255].repeat(8 * 8);
+        let red_patch = StaticTilePatch {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            rgba: &red_bytes,
+        };
+        assert!(matches!(
+            renderer.apply_static_tile_patch_fenced(9, 5, red_patch),
+            Err(WgpuMediaError::Media(MediaError::Unavailable(_)))
+        ));
+
+        renderer
+            .render_static_tile_overlay()
+            .expect("overlay pass after rejection");
+        let after = renderer.readback_rgba().expect("post-rejection readback");
+        assert_eq!(after, baseline);
+        assert!(
+            after
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| !(px[0] > 200 && px[1] < 40 && px[2] < 40)),
+            "rejected red patch must not draw any red pixel"
+        );
+    }
+
+    #[test]
+    fn delayed_frame_bind_cannot_bypass_monotonic_frame_identity_fence_gpu_readback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let make_frame = |frame_id: u32, y_fill: u8| {
+            let mut nv12 = plugged_in_media::Nv12Buffer::with_format(
+                64,
+                64,
+                PixelFormat::Nv12,
+                ColorMatrix::Bt709Full,
+            );
+            nv12.y_plane.fill(y_fill);
+            nv12.uv_plane.fill(128);
+            VideoFrame {
+                frame_id,
+                width: 64,
+                height: 64,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(nv12),
+            }
+        };
+
+        // Bind and render frame 10 with identity (10, 5).
+        let frame_10 = make_frame(10, 32);
+        renderer.render_frame(&frame_10).expect("render frame 10");
+        renderer
+            .set_active_frame_identity(10, 5)
+            .expect("bind (10, 5)");
+
+        // Bind and render delayed frame 9: `active_frame_id` must clear to `None` while the
+        // independent monotonic watermark stays at `(5, Some(10))`.
+        let frame_9 = make_frame(9, 64);
+        renderer
+            .render_frame(&frame_9)
+            .expect("render delayed frame 9");
+        let baseline_9 = renderer.readback_rgba().expect("readback frame 9");
+
+        let state_after_bind = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    Ok((
+                        gpu.nv12.active_frame_identity(),
+                        gpu.nv12.max_seen_stream_gen,
+                        gpu.nv12.max_seen_frame_id,
+                    ))
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect watermark");
+        assert_eq!(state_after_bind, (None, 5, Some(10)));
+
+        // Delayed identity (9, 5) must be rejected on both HeadlessVideoRenderer and Nv12Renderer.
+        assert!(matches!(
+            renderer.set_active_frame_identity(9, 5),
+            Err(WgpuMediaError::Media(MediaError::Unavailable(_)))
+        ));
+        let identity_after_direct = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| {
+                    gpu.nv12.set_active_frame_identity(9, 5);
+                    Ok(gpu.nv12.active_frame_identity())
+                },
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect identity after direct reject");
+        assert_eq!(identity_after_direct, None);
+
+        // Red fenced tile patch for (9, 5) must be rejected and leave GPU readback clean.
+        let red_bytes = [255u8, 0, 0, 255].repeat(8 * 8);
+        let red_patch = StaticTilePatch {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            rgba: &red_bytes,
+        };
+        assert!(matches!(
+            renderer.apply_static_tile_patch_fenced(9, 5, red_patch),
+            Err(WgpuMediaError::Media(MediaError::Unavailable(_)))
+        ));
+        assert!(matches!(
+            renderer.apply_static_tile_patch_fenced(10, 5, red_patch),
+            Err(WgpuMediaError::Media(MediaError::Unavailable(_)))
+        ));
+
+        renderer
+            .render_static_tile_overlay()
+            .expect("overlay pass after delayed-frame rejection");
+        let after = renderer.readback_rgba().expect("post-rejection readback");
+        assert_eq!(after, baseline_9);
+        assert!(
+            after
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| !(px[0] > 200 && px[1] < 40 && px[2] < 40)),
+            "rejected red patch for delayed frame 9 must not draw any red pixel"
+        );
+    }
+
+    #[test]
+    fn r47_m7_reset_active_frame_identity_clears_static_tile_overlay() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        let mut nv12 = plugged_in_media::Nv12Buffer::with_format(
+            64,
+            64,
+            PixelFormat::Nv12,
+            ColorMatrix::Bt709Full,
+        );
+        nv12.y_plane.fill(32);
+        nv12.uv_plane.fill(128);
+        let frame_10 = VideoFrame {
+            frame_id: 10,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12),
+        };
+        renderer.render_frame(&frame_10).expect("render frame 10");
+        renderer
+            .set_active_frame_identity(10, 5)
+            .expect("bind (10, 5)");
+        let baseline = renderer.readback_rgba().expect("baseline readback");
+
+        let red_bytes = [255u8, 0, 0, 255].repeat(8 * 8);
+        let red_patch = StaticTilePatch {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            rgba: &red_bytes,
+        };
+        renderer
+            .apply_static_tile_patch_fenced(10, 5, red_patch)
+            .expect("apply red tile on (10, 5)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render red overlay");
+        let with_red = renderer.readback_rgba().expect("red readback");
+        assert_eq!(&with_red[0..4], &[255, 0, 0, 255]);
+
+        // Reset identity and activate (10, 1) without rebinding base frame: tile overlay MUST be
+        // cleared so GPU readback restores grey base pixels rather than stale red tiles.
+        renderer
+            .reset_active_frame_identity()
+            .expect("reset active frame identity");
+        renderer
+            .set_active_frame_identity(10, 1)
+            .expect("bind (10, 1)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render overlay after identity reset");
+        let after_reset = renderer.readback_rgba().expect("post-reset readback");
+        assert_eq!(after_reset, baseline);
+        // R48 M9: Advancing frame identity directly via `set_active_frame_identity` (both
+        // same-frame newer stream_gen `(10, 6)` and newer frame `(11, 6)`) must also clear tiles.
+        renderer
+            .apply_static_tile_patch_fenced(10, 1, red_patch)
+            .expect("apply red tile on (10, 1)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render red overlay on (10, 1)");
+        assert_eq!(
+            &renderer.readback_rgba().expect("red (10,1)")[0..4],
+            &[255, 0, 0, 255]
+        );
+
+        renderer
+            .set_active_frame_identity(10, 6)
+            .expect("advance to (10, 6)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render overlay after (10, 6)");
+        assert_eq!(
+            renderer.readback_rgba().expect("readback after (10, 6)"),
+            baseline,
+            "R48 M9: advancing stream_gen to (10, 6) must clear stale red tiles"
+        );
+
+        renderer
+            .apply_static_tile_patch_fenced(10, 6, red_patch)
+            .expect("apply red tile on (10, 6)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render red overlay on (10, 6)");
+        assert_eq!(
+            &renderer.readback_rgba().expect("red (10,6)")[0..4],
+            &[255, 0, 0, 255]
+        );
+
+        renderer
+            .set_active_frame_identity(11, 6)
+            .expect("advance to (11, 6)");
+        renderer
+            .render_static_tile_overlay()
+            .expect("render overlay after (11, 6)");
+        assert_eq!(
+            renderer.readback_rgba().expect("readback after (11, 6)"),
+            baseline,
+            "R48 M9: advancing frame_id to (11, 6) must clear stale red tiles"
         );
     }
 }
