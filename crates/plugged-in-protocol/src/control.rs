@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::key_state::PressedKeys;
+use crate::portal::PortalRect;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCapabilities {
@@ -363,6 +364,9 @@ pub enum ControlMessage {
     // --- Appended for closed-loop viewer runtime telemetry (preserve existing discriminants) ---
     /// Redacted 1 Hz viewer decode/GPU/vsync telemetry snapshot (`VO`, viewer -> host).
     ViewerRuntimeTelemetry(ViewerRuntimeTelemetry),
+    // --- Appended for Phase 3B/3D portal rects (preserve existing discriminants) ---
+    /// Portal display region and generation update for direct input bypass routing.
+    PortalRect(PortalRect),
 }
 
 impl ControlMessage {
@@ -596,5 +600,27 @@ mod tests {
             .unwrap()[0],
             19u8
         );
+    }
+
+    #[test]
+    fn portal_rect_control_message_appended_at_discriminant_21() {
+        let rtel = ControlMessage::ViewerRuntimeTelemetry(ViewerRuntimeTelemetry::default());
+        assert_eq!(rtel.to_bytes().unwrap()[0], 20u8);
+
+        let rect = PortalRect {
+            stream_id: 3,
+            norm_x: 0.25,
+            norm_y: 0.125,
+            norm_w: 0.5,
+            norm_h: 0.75,
+            z_order: 2,
+            visible: true,
+            generation: 9,
+        };
+        let msg = ControlMessage::PortalRect(rect);
+        let encoded = msg.to_bytes().unwrap();
+        // Variant index 21 (appended strictly after ViewerRuntimeTelemetry = 20).
+        assert_eq!(encoded[0], 21u8);
+        assert_eq!(ControlMessage::from_bytes(&encoded).unwrap(), msg);
     }
 }

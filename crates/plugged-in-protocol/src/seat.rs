@@ -665,6 +665,14 @@ pub struct ScreenShareOffer {
     /// high-refresh desktop displays). `None` preserves the host's conservative 60 fps fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fps: Option<u32>,
+    /// Optional explicit virtual display width requested by the viewer (never derived from
+    /// decoder upper-bound ceilings such as `3840x2160`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_width: Option<u32>,
+    /// Optional explicit virtual display height requested by the viewer (never derived from
+    /// decoder upper-bound ceilings such as `3840x2160`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_height: Option<u32>,
     /// Optional `PIFS` v1 file-transfer and lazy virtual-FS capabilities (N-1/N+1 compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pifs_capabilities: Option<PifsCapabilities>,
@@ -857,6 +865,16 @@ pub enum SeatRequest {
         /// Optional receiver frame-rate ceiling propagated onto the issued `ScreenShareOffer`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_fps: Option<u32>,
+        /// Optional explicit virtual display width requested by the viewer (paired with `requested_height`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_width: Option<u32>,
+        /// Optional explicit virtual display height requested by the viewer (paired with `requested_width`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_height: Option<u32>,
+        /// Optional delegated viewer HEVC chroma/bit-depth capabilities. When `None`, the local
+        /// agent probes its own hardware decoder capabilities.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_chroma: Option<VideoChromaCapabilities>,
     },
     AcceptScreenOffer {
         offer: ScreenShareOffer,
@@ -1116,6 +1134,8 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
             pifs_capabilities: None,
             video_chroma: None,
             allow_mic: None,
@@ -1387,6 +1407,73 @@ mod tests {
         let back_120: ScreenShareOffer =
             serde_json::from_value(val_120).expect("deserialize 120 fps offer");
         assert_eq!(back_120.max_fps, Some(120));
+
+        // Optional requested virtual display dimensions omit when None and round-trip when set.
+        assert!(val_none.get("requested_width").is_none());
+        assert!(val_none.get("requested_height").is_none());
+        let offer_dims = ScreenShareOffer {
+            requested_width: Some(2160),
+            requested_height: Some(1620),
+            ..ScreenShareOffer::default()
+        };
+        let val_dims = serde_json::to_value(&offer_dims).expect("serialize dims offer");
+        assert_eq!(val_dims["requested_width"], 2160);
+        assert_eq!(val_dims["requested_height"], 1620);
+        let back_dims: ScreenShareOffer =
+            serde_json::from_value(val_dims).expect("deserialize dims offer");
+        assert_eq!(back_dims.requested_width, Some(2160));
+        assert_eq!(back_dims.requested_height, Some(1620));
+    }
+
+    #[test]
+    fn prepare_screen_viewer_requested_dims_and_chroma_roundtrip() {
+        // Legacy requests omitting the new optional fields still decode to None.
+        let legacy: SeatRequest = serde_json::from_value(serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-legacy-m1",
+            "peer_label": "host"
+        }))
+        .expect("legacy PrepareScreenViewer");
+        assert!(matches!(
+            legacy,
+            SeatRequest::PrepareScreenViewer {
+                requested_width: None,
+                requested_height: None,
+                video_chroma: None,
+                ..
+            }
+        ));
+
+        let chroma = VideoChromaCapabilities {
+            hevc_p010_10: true,
+            hevc_444_8: false,
+        };
+        let req: SeatRequest = serde_json::from_value(serde_json::json!({
+            "op": "prepare_screen_viewer",
+            "session_id": "scr-m1",
+            "peer_label": "host",
+            "requested_width": 2160,
+            "requested_height": 1620,
+            "video_chroma": chroma,
+        }))
+        .expect("PrepareScreenViewer with dims and chroma");
+        let raw = serde_json::to_value(&req).expect("serialize PrepareScreenViewer");
+        assert_eq!(raw["requested_width"], 2160);
+        assert_eq!(raw["requested_height"], 1620);
+        assert_eq!(
+            raw["video_chroma"],
+            serde_json::json!({ "hevc_p010_10": true })
+        );
+        let roundtrip: SeatRequest = serde_json::from_value(raw).expect("roundtrip");
+        assert!(matches!(
+            roundtrip,
+            SeatRequest::PrepareScreenViewer {
+                requested_width: Some(2160),
+                requested_height: Some(1620),
+                video_chroma: Some(c),
+                ..
+            } if c == chroma
+        ));
     }
 
     #[test]

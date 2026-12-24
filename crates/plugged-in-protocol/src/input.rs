@@ -3,6 +3,54 @@
 /// Exact wire byte length of a serialized [`InputEvent`].
 pub const INPUT_EVENT_WIRE_LEN: usize = 32;
 
+/// [`InputEvent::flags`] bit: [`InputEvent::epoch`] carries a viewer-monotonic discrete
+/// transition order epoch (`!= 0`), letting [`TransitionOrder`] reject delayed or duplicate
+/// unsequenced (`seq == 0`) releases and stale stamped `ReleaseAll` frames that reorder behind
+/// newer presses.
+pub const INPUT_FLAG_DISCRETE_ORDER_EPOCH: u8 = 0x01;
+
+/// [`InputEvent::flags`] bit: synthetic portal focus-exit / hide / watchdog `ReleaseAll`
+/// emitted by an intermediate portal bridge rather than directly by the viewer.
+///
+/// Unlike a viewer-originated `ReleaseAll`, a synthetic focus-exit release:
+/// - never advances the upstream host's authoritative viewer discrete `PIKS` sequence watermark
+///   with an unrelated pointer `MouseAbs` sequence, and
+/// - may share the exact `order_epoch` of the last discrete press before focus exited, fencing
+///   every event at or below that epoch while still rejecting delayed copies whenever a strictly
+///   newer epoch has already arrived.
+pub const INPUT_FLAG_FOCUS_EXIT_FENCE: u8 = 0x02;
+
+/// [`InputEvent::flags`] bit: the sending leg has already negotiated `MAGIC_PIKE` (50-byte
+/// epoch-tagged `PIKS`), so the receiving host can immediately reject delayed pre-negotiation
+/// 46-byte legacy `PIKS` snapshots even before the first 50-byte snapshot arrives.
+pub const INPUT_FLAG_PIKS_EPOCH_ACTIVE: u8 = 0x04;
+
+/// [`InputEvent::flags`] bit: on a targeted synthetic focus-exit `MouseButton(up)` retry
+/// (`INPUT_FLAG_FOCUS_EXIT_FENCE`, `val_a == 0`), `val_b as u32` carries an unsigned 32-bit
+/// sequence delta (`0..=u32::MAX`) relative to `ev.seq` witnessing a 46-byte `PIKS` heartbeat
+/// (`witness_seq = ev.seq.wrapping_add(u64::from(ev.val_b as u32))`). When this flag is clear
+/// and `val_b != 0`, `val_b as u32` carries the full untruncated 32-bit 50-byte `PIKS` epoch
+/// witness (`1..=u32::MAX`, including `0x8000_0000+`).
+pub const INPUT_FLAG_LEAK_WITNESS_SEQ: u8 = 0x08;
+
+/// Pack a monotonic host/bridge transition sequence number (`u64`) into `(ev.val_a, ev.val_b)`
+/// for a synthetic `ReleaseAll` carrying [`INPUT_FLAG_FOCUS_EXIT_FENCE`], distinguishing repeated
+/// copies of the same focus exit from a later focus exit sharing the same viewer `order_epoch`
+/// without growing the 32-byte [`InputEvent`] wire format.
+#[inline]
+pub const fn pack_focus_exit_transition_seq(ev: &mut InputEvent, transition_seq: u64) {
+    ev.val_a = (transition_seq & 0xFFFF_FFFF) as i32;
+    ev.val_b = (transition_seq >> 32) as i32;
+}
+
+/// Unpack the transition sequence number previously packed by
+/// [`pack_focus_exit_transition_seq`] (`0` if absent / legacy unstamped focus exit).
+#[inline]
+#[must_use]
+pub const fn unpack_focus_exit_transition_seq(ev: &InputEvent) -> u64 {
+    ((ev.val_a as u32) as u64) | (((ev.val_b as u32) as u64) << 32)
+}
+
 /// Input event discriminant on the wire.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +439,23 @@ impl SeqWindow {
         }
     }
 
+    /// Read-only check matching [`Self::mark_seen`] without advancing the window or recording
+    /// `seq`. Used so events rejected by downstream ordering checks never slide the dedup window.
+    #[inline]
+    #[must_use]
+    pub const fn would_accept(&self, seq: u64) -> bool {
+        if !self.initialized || seq > self.max_seq {
+            return true;
+        }
+        let age = (self.max_seq - seq) as usize;
+        if age >= 256 {
+            return false;
+        }
+        let word = age >> 6;
+        let bit = age & 63;
+        (self.bits[word] & (1u64 << bit)) == 0
+    }
+
     #[inline]
     pub fn mark_seen(&mut self, seq: u64) -> bool {
         if !self.initialized {
@@ -450,10 +515,29 @@ pub struct TransitionOrder {
     keys: [u64; 256],
     buttons: [u64; 16],
     last_gesture_seq: u64,
+    active_gesture_seq: u64,
+    active_gesture_kind: u8,
+    active_gesture_order_epoch: u32,
     released_through: u64,
     gesture_released_through: u64,
     highest_seen_seq: u64,
     require_gesture_began: bool,
+    gesture_fence_on_next_pointer_reentry: bool,
+    last_focus_exit_order_epoch: u32,
+    last_focus_exit_seq: u64,
+    last_focus_exit_transition_seq: u64,
+    key_order_epochs: [u32; 256],
+    button_order_epochs: [u32; 16],
+    key_held_release_floor_epochs: [u32; 256],
+    button_held_release_floor_epochs: [u32; 16],
+    key_held_release_floor_seqs: [u64; 256],
+    button_held_release_floor_seqs: [u64; 16],
+    button_snapshot_restored_floor_epochs: [u32; 16],
+    button_snapshot_restored_floor_seqs: [u64; 16],
+    released_order_epoch: u32,
+    last_release_all_order_epoch: u32,
+    highest_discrete_input_order_epoch: u32,
+    highest_seen_order_epoch: u32,
 }
 
 impl Default for TransitionOrder {
@@ -462,12 +546,41 @@ impl Default for TransitionOrder {
             keys: [0; 256],
             buttons: [0; 16],
             last_gesture_seq: 0,
+            active_gesture_seq: 0,
+            active_gesture_kind: 0,
+            active_gesture_order_epoch: 0,
             released_through: 0,
             gesture_released_through: 0,
             highest_seen_seq: 0,
             require_gesture_began: false,
+            gesture_fence_on_next_pointer_reentry: false,
+            last_focus_exit_order_epoch: 0,
+            last_focus_exit_seq: 0,
+            last_focus_exit_transition_seq: 0,
+            key_order_epochs: [0; 256],
+            button_order_epochs: [0; 16],
+            key_held_release_floor_epochs: [0; 256],
+            button_held_release_floor_epochs: [0; 16],
+            key_held_release_floor_seqs: [0; 256],
+            button_held_release_floor_seqs: [0; 16],
+            button_snapshot_restored_floor_epochs: [0; 16],
+            button_snapshot_restored_floor_seqs: [0; 16],
+            released_order_epoch: 0,
+            last_release_all_order_epoch: 0,
+            highest_discrete_input_order_epoch: 0,
+            highest_seen_order_epoch: 0,
         }
     }
+}
+
+#[inline]
+const fn order_epoch_is_strictly_newer(candidate: u32, baseline: u32) -> bool {
+    candidate != 0 && (baseline == 0 || (candidate.wrapping_sub(baseline) as i32) > 0)
+}
+
+#[inline]
+const fn seq_is_strictly_newer_u64(candidate: u64, baseline: u64) -> bool {
+    candidate != 0 && (baseline == 0 || (candidate.wrapping_sub(baseline) as i64) > 0)
 }
 
 impl TransitionOrder {
@@ -479,39 +592,594 @@ impl TransitionOrder {
         if seq > 0 {
             self.released_through = self.released_through.max(seq);
         }
+        self.clear_all_held_and_restored_release_floors();
+    }
+
+    /// Returns `true` when an active trackpad gesture (`Began`) is in progress and has NOT been
+    /// invalidated by a newer release or focus exit, so older focus-exit releases preserve OS
+    /// touchpad contacts instead of invoking full injector `release_all` (R31 M5).
+    #[must_use]
+    pub const fn has_active_preserved_gesture(&self) -> bool {
+        self.active_gesture_seq != 0 && !self.require_gesture_began
+    }
+
+    /// Latest accepted sequence number for USB HID key `hid` (`0` if never sequenced).
+    #[must_use]
+    pub fn key_seq(&self, hid: u8) -> u64 {
+        self.keys[usize::from(hid)]
+    }
+
+    /// Viewer `order_epoch` of the latest accepted ordinary (non-focus-exit) `ReleaseAll` (`0` if
+    /// none).
+    #[must_use]
+    pub const fn last_release_all_order_epoch(&self) -> u32 {
+        self.last_release_all_order_epoch
+    }
+
+    /// Record `epoch` as an accepted ordinary `ReleaseAll` order epoch when applying a delayed
+    /// ordinary stamped `ReleaseAll` selectively, preventing duplicate replays at or below `epoch`.
+    pub fn record_ordinary_release_all_epoch(&mut self, epoch: u32) {
+        if epoch != 0
+            && (self.last_release_all_order_epoch == 0
+                || order_epoch_is_strictly_newer(epoch, self.last_release_all_order_epoch))
+        {
+            self.last_release_all_order_epoch = epoch;
+        }
+    }
+
+    /// Latest accepted sequence number for mouse button `btn` (`0` if never sequenced).
+    #[must_use]
+    pub fn button_seq(&self, btn: u8) -> u64 {
+        self.buttons.get(usize::from(btn)).copied().unwrap_or(0)
+    }
+
+    /// Highest accepted sequence number across keys, buttons, gestures, pointer events, and
+    /// `ReleaseAll` (`0` if none).
+    #[must_use]
+    pub const fn highest_seen_seq(&self) -> u64 {
+        self.highest_seen_seq
+    }
+
+    /// Fence active gestures on a portal focus boundary (entry or exit) so `Changed`/`None`/
+    /// `MayBegin` events cannot cross focus transitions without a fresh `Began`.
+    pub fn fence_gesture_focus_exit(&mut self, transition_seq: u64) {
+        self.require_gesture_began = true;
+        self.gesture_released_through = self
+            .gesture_released_through
+            .max(transition_seq)
+            .max(self.last_gesture_seq);
+    }
+
+    /// Advance `gesture_released_through` on pointer re-entry after a legacy focus exit without
+    /// a packed `transition_seq`, fencing delayed pre-exit `Began` packets while clearing the
+    /// armed flag once applied.
+    pub fn note_pointer_reentry(&mut self, seq: u64) {
+        if self.gesture_fence_on_next_pointer_reentry && seq != 0 {
+            self.gesture_released_through = self.gesture_released_through.max(seq);
+            self.gesture_fence_on_next_pointer_reentry = false;
+        }
+    }
+
+    #[inline]
+    const fn is_duplicate_focus_exit(
+        &self,
+        has_order_epoch: bool,
+        exit_epoch: u32,
+        exit_seq: u64,
+        exit_tx_seq: u64,
+    ) -> bool {
+        if exit_tx_seq != 0 {
+            exit_tx_seq <= self.last_focus_exit_transition_seq
+        } else if has_order_epoch {
+            self.last_focus_exit_order_epoch != 0
+                && !order_epoch_is_strictly_newer(exit_epoch, self.last_focus_exit_order_epoch)
+                && (exit_seq == 0 || exit_seq <= self.last_focus_exit_seq)
+        } else {
+            exit_seq != 0 && exit_seq <= self.last_focus_exit_seq
+        }
+    }
+
+    #[inline]
+    fn record_focus_exit(
+        &mut self,
+        has_order_epoch: bool,
+        exit_epoch: u32,
+        exit_seq: u64,
+        exit_tx_seq: u64,
+    ) {
+        if exit_tx_seq != 0 {
+            self.last_focus_exit_transition_seq =
+                self.last_focus_exit_transition_seq.max(exit_tx_seq);
+        }
+        if has_order_epoch {
+            if order_epoch_is_strictly_newer(exit_epoch, self.last_focus_exit_order_epoch) {
+                self.last_focus_exit_order_epoch = exit_epoch;
+                self.last_focus_exit_seq = exit_seq;
+            } else if exit_epoch == self.last_focus_exit_order_epoch {
+                self.last_focus_exit_seq = self.last_focus_exit_seq.max(exit_seq);
+            }
+        } else {
+            self.last_focus_exit_seq = self.last_focus_exit_seq.max(exit_seq);
+        }
+    }
+
+    /// Latest accepted viewer discrete order epoch for USB HID key `hid` (`0` if never stamped).
+    #[must_use]
+    pub fn key_order_epoch(&self, hid: u8) -> u32 {
+        self.key_order_epochs[usize::from(hid)]
+    }
+
+    /// Latest accepted viewer discrete order epoch for mouse button `btn` (`0` if never stamped).
+    #[must_use]
+    pub fn button_order_epoch(&self, btn: u8) -> u32 {
+        self.button_order_epochs
+            .get(usize::from(btn))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Highest accepted viewer discrete order epoch across keys, buttons, and `ReleaseAll`
+    /// (`0` if no stamped event has been accepted).
+    #[must_use]
+    pub fn highest_seen_order_epoch(&self) -> u32 {
+        self.highest_seen_order_epoch
+    }
+
+    /// Viewer discrete order epoch of the newest accepted `ReleaseAll` or empty `PIKS` fence
+    /// (`0` if none).
+    #[must_use]
+    pub fn released_order_epoch(&self) -> u32 {
+        self.released_order_epoch
+    }
+
+    /// Record an observed viewer discrete `order_epoch` (e.g. from an accepted epoch-tagged
+    /// `PIKS` snapshot) without altering per-control or release fences, so delayed older stamped
+    /// `ReleaseAll` datagrams cannot clear fresher state.
+    pub fn note_order_epoch(&mut self, order_epoch: u32) {
+        if order_epoch_is_strictly_newer(order_epoch, self.highest_seen_order_epoch) {
+            self.highest_seen_order_epoch = order_epoch;
+        }
+    }
+
+    /// Advance `released_order_epoch` and `last_release_all_order_epoch` up through `exit_epoch`
+    /// and selectively fence older active gestures for a delayed ordinary (non-focus-exit)
+    /// stamped `ReleaseAll` without polluting focus-exit deduplication state (R37 M4).
+    pub fn apply_selective_ordinary_release_epoch(&mut self, exit_epoch: u32, exit_seq: u64) {
+        if exit_epoch == 0 {
+            return;
+        }
+        self.record_ordinary_release_all_epoch(exit_epoch);
+        if order_epoch_is_strictly_newer(exit_epoch, self.released_order_epoch) {
+            self.released_order_epoch = exit_epoch;
+        }
+        if exit_seq != 0 {
+            self.gesture_released_through = self.gesture_released_through.max(exit_seq);
+        }
+        if !self.require_gesture_began && self.active_gesture_seq != 0 {
+            let should_cancel = (exit_seq != 0 && self.active_gesture_seq <= exit_seq)
+                || (exit_seq == 0
+                    && (self.active_gesture_order_epoch == 0
+                        || !order_epoch_is_strictly_newer(
+                            self.active_gesture_order_epoch,
+                            exit_epoch,
+                        )));
+            if should_cancel {
+                self.require_gesture_began = true;
+                self.gesture_released_through =
+                    self.gesture_released_through.max(self.last_gesture_seq);
+            }
+        }
+    }
+
+    /// Advance `released_order_epoch` up through `exit_epoch` without altering
+    /// `highest_seen_order_epoch`, used when a delayed synthetic portal focus-exit release
+    /// (`INPUT_FLAG_FOCUS_EXIT_FENCE`) or stale empty `PIKS` arrives after a strictly newer
+    /// post-re-entry press (`highest_seen_order_epoch > exit_epoch`).
+    ///
+    /// Pass `gesture_exit = Some((exit_seq, exit_tx_seq))` only for `ReleaseAll(FOCUS_EXIT)` so
+    /// ordinary key-only empty `PIKS` snapshots never disrupt active gestures.
+    pub fn apply_selective_focus_exit_epoch(
+        &mut self,
+        exit_epoch: u32,
+        gesture_exit: Option<(u64, u64)>,
+    ) {
+        if exit_epoch == 0 {
+            return;
+        }
+        if order_epoch_is_strictly_newer(exit_epoch, self.released_order_epoch) {
+            self.released_order_epoch = exit_epoch;
+        }
+        if let Some((exit_seq, exit_tx_seq)) = gesture_exit {
+            if self.is_duplicate_focus_exit(true, exit_epoch, exit_seq, exit_tx_seq) {
+                return;
+            }
+            self.record_focus_exit(true, exit_epoch, exit_seq, exit_tx_seq);
+            let fence = if exit_tx_seq != 0 {
+                exit_tx_seq
+            } else {
+                exit_seq
+            };
+            self.gesture_released_through = self.gesture_released_through.max(fence);
+            if !self.require_gesture_began {
+                let should_cancel = (exit_tx_seq != 0 && self.active_gesture_seq <= exit_tx_seq)
+                    || (exit_tx_seq == 0
+                        && (self.active_gesture_order_epoch == 0
+                            || !order_epoch_is_strictly_newer(
+                                self.active_gesture_order_epoch,
+                                exit_epoch,
+                            )));
+                if should_cancel {
+                    self.require_gesture_began = true;
+                    self.gesture_released_through =
+                        self.gesture_released_through.max(self.last_gesture_seq);
+                }
+            }
+        }
+    }
+
+    /// Advance `released_through` up through `exit_seq` and selectively fence older active
+    /// gestures for a delayed unstamped baseline `ReleaseAll(FOCUS_EXIT)`.
+    pub fn apply_selective_focus_exit_seq(&mut self, exit_seq: u64, exit_tx_seq: u64) {
+        if exit_seq == 0 {
+            return;
+        }
+        self.released_through = self.released_through.max(exit_seq);
+        if self.is_duplicate_focus_exit(false, 0, exit_seq, exit_tx_seq) {
+            return;
+        }
+        self.record_focus_exit(false, 0, exit_seq, exit_tx_seq);
+        let fence = if exit_tx_seq != 0 {
+            exit_tx_seq
+        } else {
+            exit_seq
+        };
+        self.gesture_released_through = self.gesture_released_through.max(fence);
+        if !self.require_gesture_began && self.active_gesture_seq <= fence {
+            self.require_gesture_began = true;
+            self.gesture_released_through =
+                self.gesture_released_through.max(self.last_gesture_seq);
+        }
+    }
+
+    /// Fence all keys and mouse buttons in viewer `order_epoch` space up through `order_epoch`
+    /// after accepting an empty epoch-tagged `PIKS` snapshot.
+    pub fn fence_empty_key_snapshot_epoch(&mut self, order_epoch: u32) {
+        if order_epoch == 0 {
+            return;
+        }
+        if order_epoch_is_strictly_newer(order_epoch, self.released_order_epoch) {
+            self.released_order_epoch = order_epoch;
+        }
+        self.note_order_epoch(order_epoch);
+        self.clear_all_held_and_restored_release_floors();
+    }
+
+    /// Fence a single key or mouse button absent from an authoritative epoch-tagged `PIKS`
+    /// snapshot at `order_epoch` without disturbing any control that already has a strictly newer
+    /// accepted `order_epoch`.
+    pub fn fence_absent_control_epoch(&mut self, kind: InputKind, code: u16, order_epoch: u32) {
+        if order_epoch == 0 {
+            return;
+        }
+        let slot = match kind {
+            InputKind::KeyDown | InputKind::KeyUp => {
+                self.key_order_epochs.get_mut(usize::from(code))
+            }
+            InputKind::MouseButton => self.button_order_epochs.get_mut(usize::from(code)),
+            _ => None,
+        };
+        if let Some(slot) = slot
+            && order_epoch_is_strictly_newer(order_epoch, *slot)
+        {
+            *slot = order_epoch;
+        }
+        self.note_order_epoch(order_epoch);
+    }
+
+    /// Fence **releases only** (`KeyUp` / `MouseButton(up)`) strictly older than a held control's
+    /// snapshot `order_epoch` (`prev_order_epoch = snap_order_epoch - 1`) without suppressing
+    /// delayed legitimate **presses** (`KeyDown` / `MouseButton(down)`) belonging to an active
+    /// chord (e.g. `Ctrl(ep=1) + C(ep=2)` arriving after `PIKS(ep=2, held=[Ctrl, C])`).
+    pub fn fence_held_control_release_epoch(
+        &mut self,
+        kind: InputKind,
+        code: u16,
+        prev_order_epoch: u32,
+    ) {
+        if prev_order_epoch == 0 {
+            return;
+        }
+        let slot = match kind {
+            InputKind::KeyDown | InputKind::KeyUp => self
+                .key_held_release_floor_epochs
+                .get_mut(usize::from(code)),
+            InputKind::MouseButton => self
+                .button_held_release_floor_epochs
+                .get_mut(usize::from(code)),
+            _ => None,
+        };
+        if let Some(slot) = slot
+            && order_epoch_is_strictly_newer(prev_order_epoch, *slot)
+        {
+            *slot = prev_order_epoch;
+        }
+    }
+
+    /// Fence ordinary **releases only** (`KeyUp` / `MouseButton(up)` with `!is_focus_exit`)
+    /// through `seq` for a control confirmed held in an accepted `PIKS` snapshot, without blocking
+    /// reordered presses (`KeyDown` / `MouseButton(down)`) belonging to an active click or chord
+    /// (R48 H2, R48 H3).
+    pub fn fence_held_control_release_seq(&mut self, kind: InputKind, code: u16, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let slot = match kind {
+            InputKind::KeyDown | InputKind::KeyUp => {
+                self.key_held_release_floor_seqs.get_mut(usize::from(code))
+            }
+            InputKind::MouseButton => self
+                .button_held_release_floor_seqs
+                .get_mut(usize::from(code)),
+            _ => None,
+        };
+        if let Some(slot) = slot
+            && seq_is_strictly_newer_u64(seq, *slot)
+        {
+            *slot = seq;
+        }
+    }
+
+    /// Clear all held and snapshot-restored release floors for a single key or button once a
+    /// snapshot, release, or watchdog confirms that control is up (R48 M5).
+    pub fn clear_held_and_restored_release_floors(&mut self, kind: InputKind, code: u16) {
+        let idx = usize::from(code);
+        match kind {
+            InputKind::KeyDown | InputKind::KeyUp => {
+                if let Some(slot) = self.key_held_release_floor_epochs.get_mut(idx) {
+                    *slot = 0;
+                }
+                if let Some(slot) = self.key_held_release_floor_seqs.get_mut(idx) {
+                    *slot = 0;
+                }
+            }
+            InputKind::MouseButton => {
+                if let Some(slot) = self.button_held_release_floor_epochs.get_mut(idx) {
+                    *slot = 0;
+                }
+                if let Some(slot) = self.button_held_release_floor_seqs.get_mut(idx) {
+                    *slot = 0;
+                }
+                if let Some(slot) = self.button_snapshot_restored_floor_epochs.get_mut(idx) {
+                    *slot = 0;
+                }
+                if let Some(slot) = self.button_snapshot_restored_floor_seqs.get_mut(idx) {
+                    *slot = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Clear every held and snapshot-restored release floor across all keys and buttons after an
+    /// empty `PIKS` snapshot or `ReleaseAll` (R48 M5).
+    pub fn clear_all_held_and_restored_release_floors(&mut self) {
+        self.key_held_release_floor_epochs = [0; 256];
+        self.button_held_release_floor_epochs = [0; 16];
+        self.key_held_release_floor_seqs = [0; 256];
+        self.button_held_release_floor_seqs = [0; 16];
+        self.button_snapshot_restored_floor_epochs = [0; 16];
+        self.button_snapshot_restored_floor_seqs = [0; 16];
+    }
+
+    /// Fence a button whose drag-lock was restored from a strictly newer epoch-tagged `PIKS`
+    /// snapshot while absent locally so delayed focus-exit `MouseButton(up)` retries at or below
+    /// `prev_order_epoch` cannot clear the restored drag-lock, without blocking leaked pre-exit
+    /// buttons or keys that were already held locally before the snapshot arrived (R40 #3, R41 H1).
+    pub fn fence_snapshot_restored_button_release_epoch(
+        &mut self,
+        code: u16,
+        prev_order_epoch: u32,
+    ) {
+        if prev_order_epoch == 0 {
+            return;
+        }
+        if let Some(slot) = self
+            .button_snapshot_restored_floor_epochs
+            .get_mut(usize::from(code))
+            && order_epoch_is_strictly_newer(prev_order_epoch, *slot)
+        {
+            *slot = prev_order_epoch;
+        }
+    }
+
+    /// Fence a button whose drag-lock was restored from a `PIKS` snapshot at `seq` while absent
+    /// locally so delayed focus-exit `MouseButton(up)` retries older than `seq` cannot clear the
+    /// restored drag-lock (R46 H1).
+    pub fn fence_snapshot_restored_button_release_seq(&mut self, code: u16, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if let Some(slot) = self
+            .button_snapshot_restored_floor_seqs
+            .get_mut(usize::from(code))
+            && seq_is_strictly_newer_u64(seq, *slot)
+        {
+            *slot = seq;
+        }
+    }
+
+    /// Clear the snapshot-restored button floor (both epoch and sequence) when a live focus-exit
+    /// leak witness or genuine button event confirms the button is released (R42 #1, R46 H1).
+    pub fn clear_snapshot_restored_button_release_epoch(&mut self, code: u16) {
+        if let Some(slot) = self
+            .button_snapshot_restored_floor_epochs
+            .get_mut(usize::from(code))
+        {
+            *slot = 0;
+        }
+        if let Some(slot) = self
+            .button_snapshot_restored_floor_seqs
+            .get_mut(usize::from(code))
+        {
+            *slot = 0;
+        }
+    }
+
+    /// Returns `true` when button `code` currently carries an active snapshot-restored release
+    /// floor (epoch or sequence), so subsequent confirming snapshots can advance that floor until
+    /// an authoritative discrete button event arrives (R47 H1).
+    #[must_use]
+    pub fn has_snapshot_restored_button_floor(&self, code: u16) -> bool {
+        let idx = usize::from(code);
+        self.button_snapshot_restored_floor_epochs
+            .get(idx)
+            .copied()
+            .unwrap_or(0)
+            != 0
+            || self
+                .button_snapshot_restored_floor_seqs
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                != 0
     }
 
     /// Call once per distinct event, before changing key state. Sequence zero is
-    /// unsequenced (including the pinned viewer's unconditional release burst).
-    /// Emergency `ReleaseAll` with `seq == 0` fences all events up through the
-    /// highest observed sequence number; sequenced `ReleaseAll` (`seq > 0`) fences
-    /// strictly through `ev.seq`. Both require a fresh `Began` before accepting
+    /// unsequenced (including unstamped emergency `ReleaseAll` bursts).
+    /// Stamped `ReleaseAll` (`INPUT_FLAG_DISCRETE_ORDER_EPOCH` with `epoch != 0`) is rejected if
+    /// its order epoch is not strictly newer than `highest_seen_order_epoch`, preventing delayed
+    /// or duplicate `ReleaseAll` copies from wiping fresher presses.
+    /// Emergency unstamped `ReleaseAll` with `seq == 0` fences all events up through the
+    /// highest accepted sequence number and order epoch; sequenced `ReleaseAll` (`seq > 0`)
+    /// fences strictly through `ev.seq`. Both require a fresh `Began` before accepting
     /// further active gesture events.
     /// For gesture events, sequence zero is accepted only for terminal phases
     /// (`Ended | Cancelled`) so unsequenced packets cannot reactivate contacts.
     pub fn accept(&mut self, ev: &InputEvent) -> bool {
-        if ev.seq > 0 {
-            self.highest_seen_seq = self.highest_seen_seq.max(ev.seq);
-        }
+        let has_order_epoch = (ev.flags & INPUT_FLAG_DISCRETE_ORDER_EPOCH) != 0 && ev.epoch != 0;
+        let is_focus_exit = (ev.flags & INPUT_FLAG_FOCUS_EXIT_FENCE) != 0;
         if ev.kind == InputKind::ReleaseAll {
-            let fence = if ev.seq == 0 {
-                self.highest_seen_seq
+            let exit_tx_seq = if is_focus_exit {
+                unpack_focus_exit_transition_seq(ev)
             } else {
-                ev.seq
+                0
             };
-            self.released_through = self.released_through.max(fence);
-            self.gesture_released_through = self.gesture_released_through.max(fence);
-            self.require_gesture_began = true;
+            if is_focus_exit
+                && self.is_duplicate_focus_exit(has_order_epoch, ev.epoch, ev.seq, exit_tx_seq)
+            {
+                return false;
+            }
+            if !has_order_epoch
+                && ev.seq > 0
+                && self.highest_seen_seq != 0
+                && ev.seq < self.highest_seen_seq
+            {
+                return false;
+            }
+            if is_focus_exit && !has_order_epoch && self.highest_seen_order_epoch != 0 {
+                return false;
+            }
+            if has_order_epoch {
+                if !is_focus_exit
+                    && self.last_release_all_order_epoch != 0
+                    && !order_epoch_is_strictly_newer(ev.epoch, self.last_release_all_order_epoch)
+                {
+                    return false;
+                }
+                if self.highest_seen_order_epoch != 0
+                    && order_epoch_is_strictly_newer(self.highest_seen_order_epoch, ev.epoch)
+                {
+                    return false;
+                }
+                if !is_focus_exit
+                    && self.highest_discrete_input_order_epoch != 0
+                    && self.highest_discrete_input_order_epoch == ev.epoch
+                {
+                    return false;
+                }
+            }
+            if is_focus_exit {
+                self.record_focus_exit(has_order_epoch, ev.epoch, ev.seq, exit_tx_seq);
+                let fence = if exit_tx_seq != 0 {
+                    exit_tx_seq
+                } else {
+                    ev.seq
+                };
+                self.gesture_released_through = self.gesture_released_through.max(fence);
+                if exit_tx_seq == 0 {
+                    self.gesture_fence_on_next_pointer_reentry = true;
+                }
+            }
+            if is_focus_exit && has_order_epoch {
+                // Synthetic portal focus-exit release stamped with viewer `order_epoch`: fence
+                // strictly in epoch space so pointer `MouseAbs` sequence numbers never pollute
+                // discrete sequence watermarks.
+            } else if ev.seq > 0 {
+                self.highest_seen_seq = self.highest_seen_seq.max(ev.seq);
+                self.released_through = self.released_through.max(ev.seq);
+                if !is_focus_exit {
+                    self.gesture_released_through = self.gesture_released_through.max(ev.seq);
+                }
+            } else if !has_order_epoch {
+                let fence = self.highest_seen_seq;
+                self.released_through = self.released_through.max(fence);
+                self.gesture_released_through = self.gesture_released_through.max(fence);
+            } else {
+                // Viewer-stamped `ReleaseAll` with `seq == 0` fences discrete controls strictly in
+                // viewer `order_epoch` space rather than borrowing `highest_seen_seq` from an
+                // unrelated pointer `MouseAbs` stream, so a newer press (`seq=8, epoch=3`) after
+                // `MouseAbs(9)` is never rejected.
+                self.gesture_released_through =
+                    self.gesture_released_through.max(self.last_gesture_seq);
+            }
+            if has_order_epoch {
+                if !is_focus_exit {
+                    self.last_release_all_order_epoch = ev.epoch;
+                }
+                if order_epoch_is_strictly_newer(ev.epoch, self.highest_seen_order_epoch) {
+                    self.highest_seen_order_epoch = ev.epoch;
+                }
+                if order_epoch_is_strictly_newer(ev.epoch, self.released_order_epoch) {
+                    self.released_order_epoch = ev.epoch;
+                }
+            } else if ev.seq == 0
+                && order_epoch_is_strictly_newer(
+                    self.highest_seen_order_epoch,
+                    self.released_order_epoch,
+                )
+            {
+                self.released_order_epoch = self.highest_seen_order_epoch;
+            }
+            if is_focus_exit {
+                if exit_tx_seq == 0 || self.active_gesture_seq <= exit_tx_seq {
+                    self.require_gesture_began = true;
+                    self.gesture_released_through =
+                        self.gesture_released_through.max(self.last_gesture_seq);
+                }
+            } else if ev.seq == 0
+                || (self.active_gesture_seq != 0 && self.active_gesture_seq <= ev.seq)
+                || ev.seq >= self.last_gesture_seq
+            {
+                self.require_gesture_began = true;
+            }
+            self.clear_all_held_and_restored_release_floors();
             return true;
         }
         if matches!(ev.kind, InputKind::GesturePinch | InputKind::GestureSwipe) {
-            let phase = match ev.kind {
-                InputKind::GesturePinch => ScrollPhase::unpack(ev.code).0,
-                InputKind::GestureSwipe => unpack_gesture_code(ev.code).0,
+            let (phase, kind_tag) = match ev.kind {
+                InputKind::GesturePinch => (ScrollPhase::unpack(ev.code).0, 1u8),
+                InputKind::GestureSwipe => (unpack_gesture_code(ev.code).0, 2u8),
                 _ => unreachable!(),
             };
             if ev.seq == 0 {
-                return matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled);
+                if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                    if self.active_gesture_kind == kind_tag {
+                        self.active_gesture_seq = 0;
+                        self.active_gesture_kind = 0;
+                    }
+                    return true;
+                }
+                return false;
             }
             if ev.seq <= self.last_gesture_seq.max(self.gesture_released_through) {
                 return false;
@@ -526,23 +1194,307 @@ impl TransitionOrder {
                     return false;
                 }
             }
+            if phase == ScrollPhase::Began {
+                self.active_gesture_seq = ev.seq;
+                self.active_gesture_kind = kind_tag;
+                self.active_gesture_order_epoch = self.highest_seen_order_epoch;
+                self.gesture_fence_on_next_pointer_reentry = false;
+            } else if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                if self.active_gesture_kind == kind_tag {
+                    self.active_gesture_seq = 0;
+                    self.active_gesture_kind = 0;
+                }
+            } else if phase == ScrollPhase::MayBegin {
+                // `MayBegin` is a pre-gesture hint (e.g. a no-op in Linux UHID): never overwrite
+                // an already-active gesture of a different kind, and only establish active
+                // ordering state when no gesture is currently active (R34 M6).
+                if self.active_gesture_seq == 0 {
+                    self.active_gesture_seq = ev.seq;
+                    self.active_gesture_kind = kind_tag;
+                    self.active_gesture_order_epoch = self.highest_seen_order_epoch;
+                    self.gesture_fence_on_next_pointer_reentry = false;
+                }
+            } else if self.active_gesture_seq == 0 || self.active_gesture_kind != kind_tag {
+                // Lost `Began`: an accepted non-terminal gesture event (`Changed` / `None`) starts
+                // OS gesture activity, so establish active ordering state so selective focus exits
+                // still cancel it (R33 M6).
+                self.active_gesture_seq = ev.seq;
+                self.active_gesture_kind = kind_tag;
+                self.active_gesture_order_epoch = self.highest_seen_order_epoch;
+                self.gesture_fence_on_next_pointer_reentry = false;
+            }
             self.last_gesture_seq = ev.seq;
-            return true;
-        }
-        if ev.seq == 0 {
+            self.highest_seen_seq = self.highest_seen_seq.max(ev.seq);
             return true;
         }
         let code = usize::from(ev.code);
-        let last = match ev.kind {
-            InputKind::KeyDown | InputKind::KeyUp => self.keys.get_mut(code),
-            InputKind::MouseButton => self.buttons.get_mut(code),
-            _ => return true,
+        let is_release =
+            ev.kind == InputKind::KeyUp || (ev.kind == InputKind::MouseButton && ev.val_a == 0);
+        let is_leak_witness_seq = (ev.flags & INPUT_FLAG_LEAK_WITNESS_SEQ) != 0;
+        if ev.seq == 0 && !has_order_epoch {
+            if is_release && ev.kind == InputKind::MouseButton {
+                let restored_btn_floor = self
+                    .button_snapshot_restored_floor_epochs
+                    .get(code)
+                    .copied()
+                    .unwrap_or(0);
+                let restored_btn_seq = self
+                    .button_snapshot_restored_floor_seqs
+                    .get(code)
+                    .copied()
+                    .unwrap_or(0);
+                if is_focus_exit {
+                    if restored_btn_floor != 0 {
+                        if is_leak_witness_seq
+                            || ev.val_b == 0
+                            || !order_epoch_is_strictly_newer(ev.val_b as u32, restored_btn_floor)
+                        {
+                            return false;
+                        }
+                    } else if restored_btn_seq != 0 {
+                        let wseq = if is_leak_witness_seq {
+                            ev.seq.wrapping_add(u64::from(ev.val_b as u32))
+                        } else {
+                            ev.seq
+                        };
+                        if wseq == 0 || seq_is_strictly_newer_u64(restored_btn_seq, wseq) {
+                            return false;
+                        }
+                    }
+                } else if restored_btn_floor != 0 || restored_btn_seq != 0 {
+                    // R47 H2: Unstamped unsequenced ordinary release cannot clear a newer
+                    // snapshot-restored button hold.
+                    return false;
+                }
+            }
+            if !is_focus_exit && is_release {
+                self.clear_held_and_restored_release_floors(ev.kind, ev.code);
+            }
+            return true;
+        }
+        let is_focus_exit_release = is_focus_exit && is_release && has_order_epoch;
+        let (
+            last_seq,
+            last_epoch,
+            held_release_floor,
+            held_release_seq,
+            restored_btn_floor,
+            restored_btn_seq,
+        ) = match ev.kind {
+            InputKind::KeyDown | InputKind::KeyUp => (
+                self.keys.get_mut(code),
+                self.key_order_epochs.get_mut(code),
+                self.key_held_release_floor_epochs.get(code).copied(),
+                self.key_held_release_floor_seqs.get(code).copied(),
+                Some(0u32),
+                Some(0u64),
+            ),
+            InputKind::MouseButton => (
+                self.buttons.get_mut(code),
+                self.button_order_epochs.get_mut(code),
+                self.button_held_release_floor_epochs.get(code).copied(),
+                self.button_held_release_floor_seqs.get(code).copied(),
+                self.button_snapshot_restored_floor_epochs
+                    .get(code)
+                    .copied(),
+                self.button_snapshot_restored_floor_seqs.get(code).copied(),
+            ),
+            _ => {
+                if ev.seq > 0 {
+                    self.highest_seen_seq = self.highest_seen_seq.max(ev.seq);
+                }
+                return true;
+            }
         };
-        let Some(last) = last else { return false };
-        if ev.seq <= (*last).max(self.released_through) {
+        let (
+            Some(last_seq),
+            Some(last_epoch),
+            Some(held_release_floor),
+            Some(held_release_seq),
+            Some(restored_btn_floor),
+            Some(restored_btn_seq),
+        ) = (
+            last_seq,
+            last_epoch,
+            held_release_floor,
+            held_release_seq,
+            restored_btn_floor,
+            restored_btn_seq,
+        )
+        else {
+            return false;
+        };
+        let is_seq_witness_retry = is_focus_exit
+            && is_release
+            && (!has_order_epoch
+                || (ev.kind == InputKind::MouseButton && (is_leak_witness_seq || ev.val_b != 0)));
+        if ev.seq != 0
+            && if is_seq_witness_retry {
+                ev.seq < *last_seq || ev.seq <= self.released_through
+            } else {
+                ev.seq <= (*last_seq).max(self.released_through)
+            }
+        {
             return false;
         }
-        *last = ev.seq;
+        if is_seq_witness_retry && !has_order_epoch && *last_epoch != 0 {
+            return false;
+        }
+        if is_release && ev.kind == InputKind::KeyUp && !is_focus_exit {
+            // R48 H2: Ordinary delayed sequenced KeyUp cannot terminate a key confirmed held by a
+            // newer `PIKS` snapshot.
+            if held_release_seq != 0
+                && ev.seq != 0
+                && !seq_is_strictly_newer_u64(ev.seq, held_release_seq)
+            {
+                return false;
+            }
+        }
+        if is_release && ev.kind == InputKind::MouseButton {
+            if is_focus_exit {
+                if restored_btn_floor != 0 {
+                    let witness_clears_floor = !is_leak_witness_seq
+                        && ev.val_b != 0
+                        && order_epoch_is_strictly_newer(ev.val_b as u32, restored_btn_floor);
+                    let epoch_clears_floor = has_order_epoch
+                        && order_epoch_is_strictly_newer(ev.epoch, restored_btn_floor);
+                    if !witness_clears_floor && !epoch_clears_floor {
+                        return false;
+                    }
+                } else if restored_btn_seq != 0 {
+                    let wseq = if is_leak_witness_seq {
+                        ev.seq.wrapping_add(u64::from(ev.val_b as u32))
+                    } else {
+                        ev.seq
+                    };
+                    if wseq == 0 || seq_is_strictly_newer_u64(restored_btn_seq, wseq) {
+                        return false;
+                    }
+                }
+            } else {
+                // R47 H2 / R48 H1 / R48 H2: Ordinary delayed releases (`!is_focus_exit`) must
+                // respect both snapshot-restored and snapshot-confirmed held button release floors
+                // (epoch and sequence), even if an earlier reordered press arrived in between.
+                let effective_ep_floor = if restored_btn_floor != 0
+                    && order_epoch_is_strictly_newer(restored_btn_floor, held_release_floor)
+                {
+                    restored_btn_floor
+                } else {
+                    held_release_floor
+                };
+                let effective_seq_floor = if restored_btn_seq != 0
+                    && seq_is_strictly_newer_u64(restored_btn_seq, held_release_seq)
+                {
+                    restored_btn_seq
+                } else {
+                    held_release_seq
+                };
+                if effective_ep_floor != 0 {
+                    let epoch_clears_floor = has_order_epoch
+                        && order_epoch_is_strictly_newer(ev.epoch, effective_ep_floor)
+                        && (ev.seq == 0
+                            || effective_seq_floor == 0
+                            || seq_is_strictly_newer_u64(ev.seq, effective_seq_floor));
+                    let seq_clears_floor = !has_order_epoch
+                        && effective_seq_floor != 0
+                        && ev.seq != 0
+                        && seq_is_strictly_newer_u64(ev.seq, effective_seq_floor);
+                    if !epoch_clears_floor && !seq_clears_floor {
+                        return false;
+                    }
+                } else if effective_seq_floor != 0 {
+                    let unseq_stamped = ev.seq == 0 && has_order_epoch;
+                    if !unseq_stamped
+                        && (ev.seq == 0 || !seq_is_strictly_newer_u64(ev.seq, effective_seq_floor))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        if has_order_epoch {
+            if is_focus_exit_release {
+                // Targeted focus-exit release shares the exited control's epoch (`ev.epoch ==
+                // *last_epoch`): accept equal or newer epochs while still rejecting strictly older
+                // ones, and leave `*last_seq` / `highest_seen_seq` untouched so pointer transition
+                // sequence numbers never pollute discrete key watermarks.
+                if *last_epoch != 0 && order_epoch_is_strictly_newer(*last_epoch, ev.epoch) {
+                    return false;
+                }
+            } else if *last_epoch != 0 && !order_epoch_is_strictly_newer(ev.epoch, *last_epoch) {
+                return false;
+            }
+            if self.released_order_epoch != 0
+                && if is_focus_exit_release {
+                    order_epoch_is_strictly_newer(self.released_order_epoch, ev.epoch)
+                } else {
+                    !order_epoch_is_strictly_newer(ev.epoch, self.released_order_epoch)
+                }
+            {
+                return false;
+            }
+            // Ordinary releases respect `held_release_floor` (`snap_epoch - 1`). Targeted
+            // focus-exit `KeyUp` bypasses `held_release_floor` because snapshots never press keys
+            // (a genuine re-press advances `*last_epoch`, already checked above), so a reordered
+            // heartbeat arriving before synthetic `Ctrl↑(ep=1)` never strands leaked keys (R41 H1).
+            // Targeted focus-exit `MouseButton(up)` checks only `restored_btn_floor` (buttons
+            // whose drag-lock was restored from a newer snapshot while absent locally, R40 #3).
+            let effective_release_floor = if is_focus_exit_release {
+                restored_btn_floor
+            } else {
+                held_release_floor
+            };
+            // On a targeted focus-exit `MouseButton(up)` heartbeat retry without
+            // `INPUT_FLAG_LEAK_WITNESS_SEQ`, non-zero `ev.val_b as u32` carries the full
+            // untruncated 32-bit 50-byte heartbeat snapshot epoch (including `0x8000_0000+`)
+            // witnessing that the button is still an exited leak on the intermediate bridge
+            // (R42 #1, R44 H4); when `INPUT_FLAG_LEAK_WITNESS_SEQ` is set, `ev.val_b as u32` is a
+            // 46-byte sequence delta and must never be interpreted as an epoch. Use
+            // `max(ev.epoch, witness_ep)` ONLY against `restored_btn_floor` (`*last_epoch` was
+            // already checked strictly against `ev.epoch` above so genuine re-presses stay
+            // protected).
+            let floor_check_epoch = if is_focus_exit_release
+                && ev.kind == InputKind::MouseButton
+                && !is_leak_witness_seq
+                && ev.val_b != 0
+            {
+                let witness_ep = ev.val_b as u32;
+                if order_epoch_is_strictly_newer(witness_ep, ev.epoch) {
+                    witness_ep
+                } else {
+                    ev.epoch
+                }
+            } else {
+                ev.epoch
+            };
+            if is_release
+                && effective_release_floor != 0
+                && !order_epoch_is_strictly_newer(floor_check_epoch, effective_release_floor)
+            {
+                return false;
+            }
+        }
+        if ev.seq != 0 && !is_focus_exit_release {
+            *last_seq = ev.seq;
+            self.highest_seen_seq = self.highest_seen_seq.max(ev.seq);
+        }
+        if has_order_epoch {
+            if order_epoch_is_strictly_newer(ev.epoch, *last_epoch) {
+                *last_epoch = ev.epoch;
+            }
+            if order_epoch_is_strictly_newer(ev.epoch, self.highest_discrete_input_order_epoch) {
+                self.highest_discrete_input_order_epoch = ev.epoch;
+            }
+            if order_epoch_is_strictly_newer(ev.epoch, self.highest_seen_order_epoch) {
+                self.highest_seen_order_epoch = ev.epoch;
+            }
+        }
+        // Only clear held / snapshot-restored release floors on an authoritative RELEASE
+        // (`is_release`), never on a press (which may be a delayed reordered press older than the
+        // confirming snapshot, R48 H1 / R48 H3).
+        if !is_focus_exit && is_release {
+            self.clear_held_and_restored_release_floors(ev.kind, ev.code);
+        }
         true
     }
 }

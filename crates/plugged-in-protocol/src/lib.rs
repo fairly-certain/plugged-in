@@ -15,8 +15,10 @@ pub mod key_state;
 pub mod key_translator;
 pub mod mobile;
 pub mod permissions;
+pub mod portal;
 pub mod seat;
 pub mod text_commit;
+pub mod tile;
 pub mod wan;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
@@ -50,12 +52,15 @@ pub use identity::{
     TrustAuthority, is_valid_sha256_hex,
 };
 pub use input::{
-    INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, MAX_GESTURE_SWIPE_FINGERS, MouseAccumulator,
-    ScrollPhase, SeqWindow, TransitionOrder, pack_gesture_code, unpack_gesture_code,
+    INPUT_EVENT_WIRE_LEN, INPUT_FLAG_DISCRETE_ORDER_EPOCH, INPUT_FLAG_FOCUS_EXIT_FENCE,
+    INPUT_FLAG_PIKS_EPOCH_ACTIVE, InputEvent, InputKind, MAX_GESTURE_SWIPE_FINGERS,
+    MouseAccumulator, ScrollPhase, SeqWindow, TransitionOrder, pack_gesture_code,
+    unpack_gesture_code,
 };
 pub use key_state::{
-    KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition,
-    MAGIC_PIKS, PressedKeys, ReceiverKeyState, ReleaseResult,
+    KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN,
+    KEY_STATE_SNAPSHOT_WIRE_LEN, KeyStateSnapshot, KeyTransition, MAGIC_PIKE, MAGIC_PIKS,
+    PressedKeys, ReceiverKeyState, ReleaseResult,
 };
 pub use key_translator::{
     KeyAction, KeyTranslator, KeyboardProfile, TranslatedKeys, TranslatedKeysIter,
@@ -65,6 +70,13 @@ pub use mobile::{
     MobileNetworkStateMachine, MobileNetworkTransition,
 };
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};
+pub use portal::{
+    InputTarget, MAGIC_PKFR, MAGIC_PRCA, MAGIC_PRCT, MAGIC_PRTL, MAGIC_PVID, MAX_PORTAL_STREAMS,
+    PORTAL_KEYFRAME_REQUEST_WIRE_LEN, PORTAL_RECT_ACK_WIRE_LEN, PORTAL_STREAM_ID_MAX,
+    PORTAL_STREAM_ID_MIN, PortalInputRouter, PortalRect, PortalRouteDecision,
+    decode_portal_keyframe_request, decode_portal_rect_ack, encode_portal_keyframe_request,
+    encode_portal_rect_ack,
+};
 pub use seat::{
     ActiveScreenSession, ActiveSeatSession, CandidateAddr, CandidateKind, FormFactor,
     NegotiatedChroma, NetworkPath, PifsCapabilities, PinScheme, SEAT_KVM_MIN_PROTOCOL_VERSION,
@@ -77,6 +89,11 @@ pub use seat::{
 pub use text_commit::{
     MAX_QUEUED_TEXT_CHUNKS, TEXT_COMMIT_MAX_RETRIES, TEXT_COMMIT_RETRY_INTERVAL_US,
     TextCommitDecision, TextCommitDeduper, TextCommitReliabilityQueue, normalize_and_chunk_utf8,
+};
+pub use tile::{
+    DEFAULT_TILE_SETTLE_US, MAGIC_RTIL, MAX_TILE_DIM, MAX_TILE_ENCODED_BYTES,
+    STATIC_TILE_HEADER_LEN, StaticTileLane, StaticTileWireFrame, TILE_SIZE_PX, TileCodecError,
+    TileRect, decode_qoi_rgbx, diff_dirty_tiles, encode_qoi_rgbx,
 };
 pub use wan::{
     CarrierTier, FORBIDDEN_PUBLIC_RELAY_DOMAINS, IrohEndpointsError, IrohSessionEndpoints,

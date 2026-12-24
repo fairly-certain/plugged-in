@@ -105,12 +105,20 @@ impl PressedKeys {
 /// 4-byte wire magic prefix for authoritative viewer -> host key-state snapshot datagrams on `VO`.
 pub const MAGIC_PIKS: [u8; 4] = *b"PIKS";
 
+/// 4-byte control-leg capability magic advertising support for 50-byte epoch-tagged `MAGIC_PIKS`
+/// datagrams (`"PIKE"`). Legacy hosts ignore `MAGIC_PIKE` and continue receiving 46-byte `PIKS`.
+pub const MAGIC_PIKE: [u8; 4] = *b"PIKE";
+
 /// Exact wire byte length of a serialized [`KeyStateSnapshot`] payload (`seq: u64` + 256-bit
 /// `held_keys` bitmap + `held_buttons: u16`).
 pub const KEY_STATE_SNAPSHOT_WIRE_LEN: usize = 42;
 
 /// Exact wire byte length of a tagged `PIKS` datagram (`MAGIC_PIKS` + [`KeyStateSnapshot`]).
 pub const KEY_STATE_SNAPSHOT_DATAGRAM_LEN: usize = 4 + KEY_STATE_SNAPSHOT_WIRE_LEN;
+
+/// Exact wire byte length of an epoch-tagged `PIKS` datagram (`MAGIC_PIKS` +
+/// [`KeyStateSnapshot`] + trailing little-endian `order_epoch: u32`).
+pub const KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN: usize = KEY_STATE_SNAPSHOT_DATAGRAM_LEN + 4;
 
 /// Authoritative viewer-to-host pressed key/button snapshot (`PIKS`).
 ///
@@ -176,13 +184,48 @@ impl KeyStateSnapshot {
         out[4..].copy_from_slice(&body);
     }
 
-    /// Decode a tagged 46-byte `PIKS` datagram (`None` if magic or length does not match).
+    /// Encode a 50-byte epoch-tagged `PIKS` datagram (`MAGIC_PIKS` + payload + non-zero
+    /// `order_epoch: u32 LE`) on the stack.
+    #[inline]
+    pub fn encode_datagram_with_epoch(
+        &self,
+        order_epoch: u32,
+        out: &mut [u8; KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN],
+    ) {
+        out[0..4].copy_from_slice(&MAGIC_PIKS);
+        let mut body = [0u8; KEY_STATE_SNAPSHOT_WIRE_LEN];
+        self.encode(&mut body);
+        out[4..KEY_STATE_SNAPSHOT_DATAGRAM_LEN].copy_from_slice(&body);
+        out[KEY_STATE_SNAPSHOT_DATAGRAM_LEN..].copy_from_slice(&order_epoch.to_le_bytes());
+    }
+
+    /// Decode a tagged 46-byte or 50-byte `PIKS` datagram, returning `(snapshot, order_epoch)`
+    /// (`order_epoch == 0` for legacy 46-byte frames; `0` is rejected on 50-byte frames).
+    #[inline]
+    pub fn decode_datagram_with_epoch(dgram: &[u8]) -> Option<(Self, u32)> {
+        if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
+            return Self::decode(&dgram[4..]).map(|snap| (snap, 0));
+        }
+        if dgram.len() == KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
+            let order_epoch = u32::from_le_bytes(
+                dgram[KEY_STATE_SNAPSHOT_DATAGRAM_LEN..KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN]
+                    .try_into()
+                    .ok()?,
+            );
+            if order_epoch == 0 {
+                return None;
+            }
+            return Self::decode(&dgram[4..KEY_STATE_SNAPSHOT_DATAGRAM_LEN])
+                .map(|snap| (snap, order_epoch));
+        }
+        None
+    }
+
+    /// Decode a tagged 46-byte or 50-byte `PIKS` datagram (`None` if magic or length does not
+    /// match).
     #[inline]
     pub fn decode_datagram(dgram: &[u8]) -> Option<Self> {
-        if dgram.len() != KEY_STATE_SNAPSHOT_DATAGRAM_LEN || dgram[0..4] != MAGIC_PIKS {
-            return None;
-        }
-        Self::decode(&dgram[4..])
+        Self::decode_datagram_with_epoch(dgram).map(|(snap, _)| snap)
     }
 }
 
@@ -728,6 +771,22 @@ impl ReceiverKeyState {
         inject: impl FnMut(KeyTransition) -> Result<(), E>,
     ) -> ReleaseResult<E> {
         self.last_activity_us = now_us;
+        self.try_reconcile_releases_preserving_activity(
+            authoritative_keys,
+            authoritative_buttons,
+            inject,
+        )
+    }
+
+    /// OS-before-logical **release-only** reconciliation against an authoritative bitset without
+    /// modifying `last_activity_us`, so selective stale empty snapshots never postpone the deadman
+    /// watchdog for newer held controls.
+    pub fn try_reconcile_releases_preserving_activity<E>(
+        &mut self,
+        authoritative_keys: PressedKeys,
+        authoritative_buttons: u16,
+        inject: impl FnMut(KeyTransition) -> Result<(), E>,
+    ) -> ReleaseResult<E> {
         let keys_to_release = PressedKeys([
             (self.keys.0[0] | self.dirty_release_keys.0[0]) & !authoritative_keys.0[0],
             (self.keys.0[1] | self.dirty_release_keys.0[1]) & !authoritative_keys.0[1],
@@ -751,6 +810,42 @@ impl ReceiverKeyState {
         now_us: u64,
         inject: impl FnMut(KeyTransition) -> Result<(), E>,
     ) -> Option<ReleaseResult<E>> {
+        self.try_apply_snapshot_inner(snapshot, now_us, false, inject)
+    }
+
+    /// Like [`Self::try_apply_snapshot`], for epoch-tagged `PIKS` snapshots whose viewer discrete
+    /// `order_epoch` is strictly newer than the last `release_all` on this host. Because the
+    /// snapshot is proven to be post-`release_all`, an equal `snapshot.seq == release_all_seq_floor`
+    /// (produced by post-release unsequenced events) is still accepted rather than rejected.
+    pub fn try_apply_snapshot_post_release_all<E>(
+        &mut self,
+        snapshot: &KeyStateSnapshot,
+        now_us: u64,
+        inject: impl FnMut(KeyTransition) -> Result<(), E>,
+    ) -> Option<ReleaseResult<E>> {
+        self.try_apply_snapshot_inner(snapshot, now_us, true, inject)
+    }
+
+    /// Apply an epoch-tagged unsequenced (`snapshot.seq == 0`) `PIKS` snapshot after the caller
+    /// has already validated its `order_epoch` monotonicity against prior snapshots, sequenced
+    /// discrete inputs, and `release_all` floors. Reconciles releases and refreshes `last_activity_us`
+    /// without altering `last_snapshot_seq`.
+    pub fn try_apply_snapshot_epoch_unsequenced<E>(
+        &mut self,
+        snapshot: &KeyStateSnapshot,
+        now_us: u64,
+        inject: impl FnMut(KeyTransition) -> Result<(), E>,
+    ) -> ReleaseResult<E> {
+        self.try_reconcile_releases(snapshot.held_keys, snapshot.held_buttons, now_us, inject)
+    }
+
+    fn try_apply_snapshot_inner<E>(
+        &mut self,
+        snapshot: &KeyStateSnapshot,
+        now_us: u64,
+        allow_equal_release_all_floor: bool,
+        inject: impl FnMut(KeyTransition) -> Result<(), E>,
+    ) -> Option<ReleaseResult<E>> {
         if snapshot.seq == 0 {
             return None;
         }
@@ -760,7 +855,8 @@ impl ReceiverKeyState {
         if self.last_snapshot_seq != 0 && !seq_is_not_older(snapshot.seq, self.last_snapshot_seq) {
             return None;
         }
-        if self.release_all_seq_floor != 0
+        if !allow_equal_release_all_floor
+            && self.release_all_seq_floor != 0
             && !seq_is_strictly_newer(snapshot.seq, self.release_all_seq_floor)
         {
             return None;
@@ -1293,5 +1389,48 @@ mod tests {
         all.clear();
         assert_eq!(all.cg_event_flags(), 0);
         assert!(all.is_empty());
+    }
+
+    #[test]
+    fn piks_epoch_datagram_roundtrips_and_validates_legacy_and_epoch_zero() {
+        let mut keys = PressedKeys::default();
+        keys.insert(0x04);
+        keys.insert(0xe1);
+        let snap = KeyStateSnapshot::new(42, keys, 0b101);
+
+        // Legacy 46-byte datagram decodes with epoch 0.
+        let mut legacy = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+        snap.encode_datagram(&mut legacy);
+        assert_eq!(
+            KeyStateSnapshot::decode_datagram_with_epoch(&legacy),
+            Some((snap, 0))
+        );
+        assert_eq!(KeyStateSnapshot::decode_datagram(&legacy), Some(snap));
+
+        // 50-byte epoch-tagged datagram round-trips non-zero epoch.
+        let mut tagged = [0u8; KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN];
+        snap.encode_datagram_with_epoch(77, &mut tagged);
+        assert_eq!(
+            KeyStateSnapshot::decode_datagram_with_epoch(&tagged),
+            Some((snap, 77))
+        );
+        assert_eq!(KeyStateSnapshot::decode_datagram(&tagged), Some(snap));
+
+        // 50-byte frame with epoch == 0 is rejected.
+        let mut zero_epoch = [0u8; KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN];
+        snap.encode_datagram_with_epoch(0, &mut zero_epoch);
+        assert_eq!(
+            KeyStateSnapshot::decode_datagram_with_epoch(&zero_epoch),
+            None
+        );
+        assert_eq!(KeyStateSnapshot::decode_datagram(&zero_epoch), None);
+
+        // Truncated or bad-magic frames are rejected.
+        assert_eq!(
+            KeyStateSnapshot::decode_datagram_with_epoch(&tagged[..49]),
+            None
+        );
+        tagged[0] = b'X';
+        assert_eq!(KeyStateSnapshot::decode_datagram_with_epoch(&tagged), None);
     }
 }
