@@ -277,6 +277,20 @@ impl DualLegInputDeduper {
         }
     }
 
+    /// Read-only duplicate check that does NOT advance the window. Callers can validate
+    /// downstream ordering before committing `seq` via [`Self::accept`].
+    #[inline]
+    #[must_use]
+    pub const fn would_accept(&self, seq: u64) -> bool {
+        self.window.would_accept(seq)
+    }
+
+    /// Account for a duplicate rejected after [`Self::would_accept`] returned `false`.
+    #[inline]
+    pub fn record_duplicate(&mut self) {
+        self.duplicates += 1;
+    }
+
     /// Returns `true` if `seq` is fresh and should be applied; `false` if already seen on the
     /// sibling leg or outside the window.
     #[inline]

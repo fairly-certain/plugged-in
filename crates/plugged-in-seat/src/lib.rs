@@ -879,6 +879,90 @@ impl InputInjector for TrackedInjector {
         }
     }
 
+    fn set_display_bounds(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(st) = guard.as_mut() {
+            let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+            let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+            st.inner.set_display_bounds(x, y, width, height);
+        }
+    }
+
+    fn set_display_bounds_with_generation(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        publication_gen: Option<u64>,
+    ) {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(st) = guard.as_mut() {
+            let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+            let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+            st.inner
+                .set_display_bounds_with_generation(x, y, width, height, publication_gen);
+        }
+    }
+
+    fn set_require_explicit_display_bounds(&mut self, required: bool) {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(st) = guard.as_mut() {
+            let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+            let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+            st.inner.set_require_explicit_display_bounds(required);
+        }
+    }
+
+    fn invalidate_display_bounds(&mut self) {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(st) = guard.as_mut() {
+            let token = AbandonedOpToken::new(Arc::clone(&self.0.fence), AbandonedOpKind::Input);
+            let _op_guard = OpGuard::new(token, Some(Arc::clone(&self.0.active_op)));
+            st.inner.invalidate_display_bounds();
+        }
+    }
+
     fn supports_text_commit(&self) -> bool {
         if self.0.revoked.load(Ordering::Acquire) {
             return false;
@@ -982,6 +1066,9 @@ pub struct SeatOptions {
     /// Host-side `diagnostics_stress` permission: accept authorized `STRS` stress directives
     /// from the viewer (`PLUGGED_IN_DIAGNOSTICS_STRESS=1`; default OFF).
     pub diagnostics_stress: bool,
+    /// Prefer hardware HEVC 4:4:4 8-bit (`NegotiatedChroma::P444_8`) when both host and viewer
+    /// advertise hardware-verified `hevc_444_8` support (default ON; R41 M8).
+    pub prefer_hevc_444_8: bool,
 }
 
 impl Default for SeatOptions {
@@ -995,9 +1082,22 @@ impl Default for SeatOptions {
             iroh_tier: IrohTierOptions::default(),
             interactive_consent: false,
             diagnostics_stress: false,
+            prefer_hevc_444_8: true,
         }
     }
 }
+
+/// Factory building an optional Phase 3B/3D [`plugged_in_session::PortalHostAttachment`] for a
+/// newly accepted seat-mediated host screen session (`session_id`, `allow_input`).
+pub type PortalAttachmentFactory =
+    Arc<dyn Fn(&str, bool) -> Option<plugged_in_session::PortalHostAttachment> + Send + Sync>;
+
+/// Factory building an optional external Phase 4A [`plugged_in_session::StaticTileWireReceiver`]
+/// for a newly accepted seat-mediated host screen session (`session_id`). When `None` is
+/// returned (or no factory is configured), the host streamer still runs its built-in automatic
+/// static-tile producer whenever a viewer negotiates `MAGIC_RTIL`.
+pub type StaticTileRxFactory =
+    Arc<dyn Fn(&str) -> Option<plugged_in_session::StaticTileWireReceiver> + Send + Sync>;
 
 /// Tier 3 sovereign `iroh` WAN options (`PLUGGED_IN_IROH_WAN`, `PLUGGED_IN_IROH_RELAY_URLS`,
 /// `PLUGGED_IN_IROH_RELAY_TOKEN`, `PLUGGED_IN_RELAY_FALLBACK`).
@@ -2318,6 +2418,9 @@ struct PrepareScreenViewerArgs {
     control_candidates: Vec<CandidateAddr>,
     media_candidates: Vec<CandidateAddr>,
     max_fps: Option<u32>,
+    requested_width: Option<u32>,
+    requested_height: Option<u32>,
+    video_chroma: Option<VideoChromaCapabilities>,
 }
 
 /// `(error code, message)` returned as `SeatResponse::Error` (kept small for `Result`).
@@ -2373,6 +2476,8 @@ pub struct SeatService {
     probe_cache: Mutex<Option<CachedProbe>>,
     shutdown_tx: watch::Sender<bool>,
     injector_factory: Option<InjectorFactory>,
+    portal_attachment_factory: Mutex<Option<PortalAttachmentFactory>>,
+    static_tile_rx_factory: Mutex<Option<StaticTileRxFactory>>,
     /// Effective `seat.sock` peer policy, resolved once in [`SeatService::new`].
     auth_policy: SeatAuthPolicy,
     power: Option<Arc<PowerCoordinator>>,
@@ -2425,6 +2530,8 @@ impl SeatService {
             probe_cache: Mutex::new(None),
             shutdown_tx,
             injector_factory: None,
+            portal_attachment_factory: Mutex::new(None),
+            static_tile_rx_factory: Mutex::new(None),
             auth_policy,
             power: None,
             network: None,
@@ -2487,6 +2594,41 @@ impl SeatService {
     pub fn with_custom_injector_factory(mut self, factory: InjectorFactory) -> Self {
         self.injector_factory = Some(factory);
         self
+    }
+
+    /// Attach a [`PortalAttachmentFactory`] so seat-mediated host screen sessions wire live
+    /// Phase 3B/3D zero-reencode HEVC portals and direct input bypass (R41 H6).
+    #[must_use]
+    pub fn with_portal_attachment_factory(self, factory: PortalAttachmentFactory) -> Self {
+        self.set_portal_attachment_factory(Some(factory));
+        self
+    }
+
+    /// Dynamically install or clear the [`PortalAttachmentFactory`] used by newly accepted
+    /// seat-mediated host screen sessions.
+    pub fn set_portal_attachment_factory(&self, factory: Option<PortalAttachmentFactory>) {
+        *self
+            .portal_attachment_factory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = factory;
+    }
+
+    /// Attach an external [`StaticTileRxFactory`] supplying Phase 4A `MAGIC_RTIL` static tile
+    /// payloads for seat-mediated host screen sessions (overrides the built-in automatic
+    /// encoder static-tile producer when returning `Some`).
+    #[must_use]
+    pub fn with_static_tile_rx_factory(self, factory: StaticTileRxFactory) -> Self {
+        self.set_static_tile_rx_factory(Some(factory));
+        self
+    }
+
+    /// Dynamically install or clear the [`StaticTileRxFactory`] used by newly accepted
+    /// seat-mediated host screen sessions.
+    pub fn set_static_tile_rx_factory(&self, factory: Option<StaticTileRxFactory>) {
+        *self
+            .static_tile_rx_factory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = factory;
     }
 
     fn probe_cached(
@@ -2875,6 +3017,9 @@ impl SeatService {
                 control_candidates,
                 media_candidates,
                 max_fps,
+                requested_width,
+                requested_height,
+                video_chroma,
             } => {
                 self.handle_prepare_screen_viewer(PrepareScreenViewerArgs {
                     session_id,
@@ -2890,6 +3035,9 @@ impl SeatService {
                     control_candidates,
                     media_candidates,
                     max_fps,
+                    requested_width,
+                    requested_height,
+                    video_chroma,
                 })
                 .await
             }
@@ -3601,6 +3749,10 @@ impl SeatService {
                 "screen max_fps must be between 1 and 240 when specified",
             );
         }
+        if let Err(msg) = validate_requested_dimensions(args.requested_width, args.requested_height)
+        {
+            return error_response("invalid_request", msg);
+        }
         let source_mode = normalize_screen_source(&args.source_mode).to_owned();
 
         // Reserve under the state lock before binding and gathering, so a stop or sleep that
@@ -3663,6 +3815,9 @@ impl SeatService {
             control_candidates,
             media_candidates,
             max_fps,
+            requested_width,
+            requested_height,
+            video_chroma,
             ..
         } = args;
         let effective_allow_input = permissions == ScreenPermission::Interactive;
@@ -3732,8 +3887,16 @@ impl SeatService {
             };
 
         let expires_at_unix_s = now_unix_secs().saturating_add(OFFER_TTL_SECS);
-        let local_chroma = local_chroma_capabilities();
-        let advertised_chroma = (!local_chroma.is_nv12_only()).then_some(local_chroma);
+        // Never substitute the preparing agent's own decoder capabilities when a delegated
+        // external viewer omits `video_chroma` (fail safe to NV12-only, R41 M7).
+        let advertised_chroma = match (video_chroma, &custody) {
+            (Some(explicit), _) => Some(explicit),
+            (None, ViewerCustody::Delegated) => None,
+            (None, ViewerCustody::AgentOwned(_)) => {
+                let local_chroma = local_viewer_chroma_capabilities();
+                (!local_chroma.is_nv12_only()).then_some(local_chroma)
+            }
+        };
         let offer = ScreenShareOffer {
             protocol_version: SEAT_PROTOCOL_VERSION,
             session_id: session_id.clone(),
@@ -3753,6 +3916,8 @@ impl SeatService {
             ttl_secs: OFFER_TTL_SECS,
             iroh: None,
             max_fps,
+            requested_width,
+            requested_height,
             pifs_capabilities: Some(plugged_in_protocol::PifsCapabilities::eager_and_lazy()),
             video_chroma: advertised_chroma,
             allow_mic: None,
@@ -3996,7 +4161,7 @@ impl SeatService {
         drop(custody);
         match res {
             Ok(started) => {
-                let local_chroma = local_chroma_capabilities();
+                let local_chroma = local_host_encode_chroma_capabilities();
                 SeatResponse::ScreenAnswer {
                     answer: ScreenShareAnswer {
                         protocol_version: SEAT_PROTOCOL_VERSION,
@@ -4510,6 +4675,17 @@ impl SeatService {
         } else {
             None
         };
+        let portal_attachment_factory = self
+            .portal_attachment_factory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let static_tile_rx_factory = self
+            .static_tile_rx_factory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let session_id_for_factories = offer.session_id.clone();
 
         let peer_addr_slot: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(false));
@@ -4658,10 +4834,13 @@ impl SeatService {
         let (offer_video_capability, negotiated_chroma) =
             resolve_offer_video_capability_with_chroma(
                 offer.max_fps,
-                Some(local_chroma_capabilities()),
+                Some(local_host_encode_chroma_capabilities()),
                 offer.video_chroma,
-                false,
+                self.options.prefer_hevc_444_8,
             );
+        let offer_requested_width = offer.requested_width;
+        let offer_requested_height = offer.requested_height;
+        let offer_viewer_chroma = offer.video_chroma;
         let negotiated_pixel_format = plugged_in_session::PixelFormat::from(negotiated_chroma);
         let task = tokio::spawn(async move {
             let legs = legs_task;
@@ -4790,6 +4969,19 @@ impl SeatService {
                 } else {
                     None
                 };
+                let portal = portal_attachment_factory
+                    .as_ref()
+                    .and_then(|make| make(&session_id_for_factories, granted_allow_input))
+                    .map(|att| att.with_viewer_video_chroma(offer_viewer_chroma))
+                    .filter(|att| {
+                        plugged_in_session::portal_chroma_compatible_with_viewer(
+                            att.frame_tap.source_chroma(),
+                            att.viewer_video_chroma,
+                        )
+                    });
+                let static_tile_rx = static_tile_rx_factory
+                    .as_ref()
+                    .and_then(|make| make(&session_id_for_factories));
                 let config = PinnedHostConfig {
                     control_session: control_session.clone(),
                     media_session: media_session.clone(),
@@ -4814,11 +5006,16 @@ impl SeatService {
                     high_entropy_synthetic: false,
                     vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
                     receiver_video_capability: offer_video_capability,
+                    requested_width: offer_requested_width,
+                    requested_height: offer_requested_height,
                     pixel_format: Some(negotiated_pixel_format),
                     diagnostics_stress,
                     relay_clamp: Some(relay_clamp),
                     recovery: Some(recovery),
                     iroh_rig,
+                    portal,
+                    static_tile_rx,
+                    gdr_loss_recovery: false,
                 };
                 #[cfg(target_os = "linux")]
                 let res = sound::run(
@@ -5002,7 +5199,7 @@ impl SeatService {
                 None,
                 answer.video_chroma,
                 pending.viewer_video_chroma,
-                false,
+                self.options.prefer_hevc_444_8,
             )
             .1
         });
@@ -6045,6 +6242,8 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
             "screen offer max_fps must be between 1 and 240 when specified".into(),
         ));
     }
+    validate_requested_dimensions(offer.requested_width, offer.requested_height)
+        .map_err(|msg| ("invalid_offer", msg))?;
     let expected_viewer_control = NodeId::from_hex(&offer.viewer_node_id)
         .map_err(|e| ("invalid_offer", format!("invalid viewer_node_id: {e}")))?;
     let expected_viewer_media = offer
@@ -6074,6 +6273,20 @@ fn validate_screen_offer(offer: &ScreenShareOffer) -> Result<ValidatedScreenOffe
         requested_interactive: offer.permissions == ScreenPermission::Interactive
             && offer.allow_input,
     })
+}
+
+fn validate_requested_dimensions(
+    requested_width: Option<u32>,
+    requested_height: Option<u32>,
+) -> Result<(), String> {
+    match (requested_width, requested_height) {
+        (Some(w), Some(h)) if (320..=7680).contains(&w) && (240..=4320).contains(&h) => Ok(()),
+        (None, None) => Ok(()),
+        _ => Err(
+            "screen requested_width/requested_height must both be set within 320..=7680 x 240..=4320"
+                .into(),
+        ),
+    }
 }
 
 fn parse_p010_opt_in(value: Option<&str>) -> bool {
@@ -6110,15 +6323,15 @@ pub const fn local_chroma_capabilities_for(
     }
 }
 
-/// Hardware HEVC chroma capabilities advertised by this host platform.
+/// Hardware HEVC encode chroma capabilities advertised by this host platform.
 ///
 /// Main 10 `P010` is **opt-in** (`PLUGGED_IN_ENABLE_P010=1`) and gated on a runtime
 /// hardware encoder probe (`plugged_in_media::probe_platform_p010_support()`), never
 /// assumed solely from `#[cfg(target_os = ...)]`. By default, Linux advertises `NV12`
-/// only and Apple Silicon advertises `hevc_444_8` (which still negotiates `NV12` unless
-/// the viewer also sets `prefer_hevc_444_8`).
+/// only and Apple Silicon advertises `hevc_444_8` (which negotiates `P444_8` when both
+/// peers advertise hardware-verified `hevc_444_8` and `SeatOptions::prefer_hevc_444_8` is enabled).
 #[must_use]
-pub fn local_chroma_capabilities() -> VideoChromaCapabilities {
+pub fn local_host_encode_chroma_capabilities() -> VideoChromaCapabilities {
     let enable_p010 = p010_opt_in_enabled();
     let probed_p010 = enable_p010 && plugged_in_session::probe_platform_p010_support();
     local_chroma_capabilities_for(
@@ -6126,6 +6339,53 @@ pub fn local_chroma_capabilities() -> VideoChromaCapabilities {
         enable_p010,
         probed_p010,
     )
+}
+
+/// Alias for [`local_host_encode_chroma_capabilities`] preserved for existing callers and tests.
+#[must_use]
+pub fn local_chroma_capabilities() -> VideoChromaCapabilities {
+    local_host_encode_chroma_capabilities()
+}
+
+/// Pure helper computing advertised viewer HEVC decode chroma capabilities.
+///
+/// Apple viewers (`is_apple == true`) advertise ONLY the runtime hardware-verified decode probe
+/// result (never encoder/arch guesses), so an A13 iPad never advertises `hevc_444_8`.
+#[must_use]
+pub const fn local_viewer_chroma_capabilities_for(
+    is_apple: bool,
+    probed_apple_decode: VideoChromaCapabilities,
+    enable_p010: bool,
+    probed_p010: bool,
+) -> VideoChromaCapabilities {
+    if is_apple {
+        probed_apple_decode
+    } else if enable_p010 && probed_p010 {
+        VideoChromaCapabilities::hevc_p010_10()
+    } else {
+        VideoChromaCapabilities::nv12_only()
+    }
+}
+
+/// Hardware-verified HEVC decode chroma capabilities advertised by this viewer platform.
+///
+/// On macOS/iOS, calls `plugged_in_session::probe_platform_hevc_decode_chroma()` (real IDR
+/// decode with `RequireHardwareAcceleratedVideoDecoder` and `IOSurface` output checks). On
+/// non-Apple platforms, stays conservative (`NV12` unless opt-in `P010` is probed).
+#[must_use]
+pub fn local_viewer_chroma_capabilities() -> VideoChromaCapabilities {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        plugged_in_session::probe_platform_hevc_decode_chroma()
+    } else {
+        let enable_p010 = p010_opt_in_enabled();
+        let probed_p010 = enable_p010 && plugged_in_session::probe_platform_p010_support();
+        local_viewer_chroma_capabilities_for(
+            false,
+            VideoChromaCapabilities::nv12_only(),
+            enable_p010,
+            probed_p010,
+        )
+    }
 }
 
 /// Map an optional `ScreenShareOffer::max_fps` into an explicit [`ReceiverVideoCapability`].
@@ -6592,6 +6852,7 @@ mod tests {
             interactive_consent: Default::default(),
             iroh_tier: Default::default(),
             diagnostics_stress: false,
+            prefer_hevc_444_8: true,
         }
     }
 
@@ -6904,6 +7165,9 @@ mod tests {
                 control_candidates,
                 media_candidates,
                 max_fps: None,
+                requested_width: None,
+                requested_height: None,
+                video_chroma: None,
             })
             .await;
         let SeatResponse::ScreenOffer { offer } = resp else {
@@ -7832,6 +8096,8 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
             pifs_capabilities: None,
             video_chroma: None,
             allow_mic: None,
@@ -8198,6 +8464,9 @@ mod tests {
                     control_candidates: control,
                     media_candidates: media,
                     max_fps: None,
+                    requested_width: None,
+                    requested_height: None,
+                    video_chroma: None,
                 })
                 .await
             }
@@ -8577,6 +8846,9 @@ mod tests {
                         control_candidates: Vec::new(),
                         media_candidates: Vec::new(),
                         max_fps: None,
+                        requested_width: None,
+                        requested_height: None,
+                        video_chroma: None,
                     })
                     .expect("prepare agent-owned screen viewer");
                 assert_eq!(offer.protocol_version, SEAT_PROTOCOL_VERSION);
@@ -9503,6 +9775,9 @@ mod tests {
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
+            video_chroma: None,
         }
     }
 
@@ -12830,6 +13105,9 @@ mod tests {
                     control_candidates: Vec::new(),
                     media_candidates: Vec::new(),
                     max_fps: Some(bad_fps),
+                    requested_width: None,
+                    requested_height: None,
+                    video_chroma: None,
                 })
                 .await;
             assert_eq!(
@@ -12855,6 +13133,9 @@ mod tests {
                 control_candidates: Vec::new(),
                 media_candidates: Vec::new(),
                 max_fps: Some(120),
+                requested_width: None,
+                requested_height: None,
+                video_chroma: None,
             })
             .await;
         let SeatResponse::ScreenOffer { mut offer } = ok_resp else {
@@ -12873,6 +13154,111 @@ mod tests {
             validate_screen_offer(&offer),
             Err(("invalid_offer", _))
         ));
+    }
+
+    #[tokio::test]
+    async fn prepare_screen_viewer_propagates_requested_dims_and_delegated_chroma() {
+        let seat = test_seat("viewer-negotiate-m1", None);
+        let explicit_chroma = VideoChromaCapabilities {
+            hevc_p010_10: true,
+            hevc_444_8: false,
+        };
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::PrepareScreenViewer {
+                session_id: "scr-m1".into(),
+                peer_daemon_id: None,
+                peer_label: "host".into(),
+                source_mode: "virtual".into(),
+                allow_input: false,
+                permissions: Some(ScreenPermission::ViewOnly),
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                viewer_node_id: Some("aa".repeat(32)),
+                viewer_media_node_id: Some("bb".repeat(32)),
+                direction: ScreenDialDirection::ViewerDialsHost,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                max_fps: Some(120),
+                requested_width: Some(2160),
+                requested_height: Some(1620),
+                video_chroma: Some(explicit_chroma),
+            })
+            .await;
+        let SeatResponse::ScreenOffer { offer } = resp else {
+            panic!("PrepareScreenViewer with dims and chroma must succeed: {resp:?}");
+        };
+        assert_eq!(offer.requested_width, Some(2160));
+        assert_eq!(offer.requested_height, Some(1620));
+        assert_eq!(offer.video_chroma, Some(explicit_chroma));
+        assert!(validate_screen_offer(&offer).is_ok());
+
+        // Explicit NV12-only delegated viewer capability must not be overwritten by local probe.
+        let nv12_seat = test_seat("viewer-negotiate-m1-nv12", None);
+        let nv12_resp = nv12_seat
+            .svc
+            .handle_request(SeatRequest::PrepareScreenViewer {
+                session_id: "scr-m1-nv12".into(),
+                peer_daemon_id: None,
+                peer_label: "host".into(),
+                source_mode: "virtual".into(),
+                allow_input: false,
+                permissions: Some(ScreenPermission::ViewOnly),
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                viewer_node_id: Some("aa".repeat(32)),
+                viewer_media_node_id: Some("bb".repeat(32)),
+                direction: ScreenDialDirection::ViewerDialsHost,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                max_fps: None,
+                requested_width: None,
+                requested_height: None,
+                video_chroma: Some(VideoChromaCapabilities::nv12_only()),
+            })
+            .await;
+        let SeatResponse::ScreenOffer { offer: nv12_offer } = nv12_resp else {
+            panic!("PrepareScreenViewer with explicit nv12_only must succeed: {nv12_resp:?}");
+        };
+        assert_eq!(
+            nv12_offer.video_chroma,
+            Some(VideoChromaCapabilities::nv12_only())
+        );
+
+        // Partial or out-of-range dimensions must fail closed.
+        for (bad_w, bad_h) in [
+            (Some(2160), None),
+            (None, Some(1620)),
+            (Some(319), Some(1080)),
+            (Some(7681), Some(1080)),
+            (Some(1920), Some(239)),
+            (Some(1920), Some(4321)),
+        ] {
+            let bad = seat
+                .svc
+                .handle_request(SeatRequest::PrepareScreenViewer {
+                    session_id: "scr-m1-bad".into(),
+                    peer_daemon_id: None,
+                    peer_label: "host".into(),
+                    source_mode: "virtual".into(),
+                    allow_input: false,
+                    permissions: Some(ScreenPermission::ViewOnly),
+                    pin_scheme: PinScheme::SpkiDerSha256V2,
+                    viewer_node_id: Some("aa".repeat(32)),
+                    viewer_media_node_id: Some("bb".repeat(32)),
+                    direction: ScreenDialDirection::ViewerDialsHost,
+                    control_candidates: Vec::new(),
+                    media_candidates: Vec::new(),
+                    max_fps: None,
+                    requested_width: bad_w,
+                    requested_height: bad_h,
+                    video_chroma: None,
+                })
+                .await;
+            assert_eq!(
+                error_code(&bad),
+                "invalid_request",
+                "dims ({bad_w:?}, {bad_h:?}) must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -13002,6 +13388,49 @@ mod tests {
         assert!(parse_p010_opt_in(Some("1")));
         assert!(!parse_p010_opt_in(None));
         assert!(!parse_p010_opt_in(Some("0")));
+
+        // Apple viewers advertise ONLY hardware-verified decode caps (never host arch guesses).
+        let a13_decode = VideoChromaCapabilities::hevc_p010_10();
+        assert_eq!(
+            local_viewer_chroma_capabilities_for(true, a13_decode, false, false),
+            VideoChromaCapabilities::hevc_p010_10()
+        );
+        assert_eq!(
+            local_viewer_chroma_capabilities_for(
+                true,
+                VideoChromaCapabilities::nv12_only(),
+                true,
+                true,
+            ),
+            VideoChromaCapabilities::nv12_only()
+        );
+        assert_eq!(
+            local_viewer_chroma_capabilities_for(
+                false,
+                VideoChromaCapabilities::apple_hevc_444_8_and_p010_10(),
+                false,
+                true,
+            ),
+            VideoChromaCapabilities::nv12_only()
+        );
+        assert_eq!(
+            local_viewer_chroma_capabilities_for(
+                false,
+                VideoChromaCapabilities::nv12_only(),
+                true,
+                true,
+            ),
+            VideoChromaCapabilities::hevc_p010_10()
+        );
+        // Host encode intersection still drops any profile not supported by the host encoder.
+        assert_eq!(
+            negotiate_video_chroma(
+                Some(VideoChromaCapabilities::nv12_only()),
+                Some(VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()),
+                true,
+            ),
+            NegotiatedChroma::Nv12
+        );
     }
 
     #[test]
@@ -13269,5 +13698,544 @@ mod tests {
         assert!(!injector.supports_text_commit());
         assert!(!injector.inject_text("after revoke").unwrap());
         assert_eq!(*calls.lock().unwrap(), vec!["Fáilte 🌍".to_string()]);
+    }
+
+    /// Astra Round 41 M7 & M8:
+    /// - Delegated viewers omitting `video_chroma` MUST keep `offer.video_chroma == None` (never
+    ///   inheriting the preparing agent's own decoder probe capabilities).
+    /// - `SeatOptions::default().prefer_hevc_444_8` is `true` so mutually advertised hardware
+    ///   4:4:4 negotiates `NegotiatedChroma::P444_8` in production, while `prefer_hevc_444_8:
+    ///   false` falls back to `P010` / `Nv12`.
+    #[tokio::test]
+    async fn r41_m7_m8_delegated_chroma_and_default_444_negotiation() {
+        assert!(
+            SeatOptions::default().prefer_hevc_444_8,
+            "R41 M8: production default SeatOptions must enable 4:4:4 negotiation when mutually supported"
+        );
+
+        let seat = test_seat("r41-m7-delegated", None);
+        let resp = seat
+            .svc
+            .handle_request(SeatRequest::PrepareScreenViewer {
+                session_id: "scr-r41-m7".into(),
+                peer_daemon_id: None,
+                peer_label: "host".into(),
+                source_mode: "virtual".into(),
+                allow_input: false,
+                permissions: Some(ScreenPermission::ViewOnly),
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                viewer_node_id: Some("aa".repeat(32)),
+                viewer_media_node_id: Some("bb".repeat(32)),
+                direction: ScreenDialDirection::ViewerDialsHost,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                max_fps: Some(60),
+                requested_width: None,
+                requested_height: None,
+                video_chroma: None,
+            })
+            .await;
+        let SeatResponse::ScreenOffer { offer } = resp else {
+            panic!("delegated PrepareScreenViewer must succeed: {resp:?}");
+        };
+        assert_eq!(
+            offer.video_chroma, None,
+            "R41 M7: delegated viewer omitting video_chroma must fail safe to None (NV12-only)"
+        );
+
+        let apple_both = Some(VideoChromaCapabilities::apple_hevc_444_8_and_p010_10());
+        let (_, default_negotiated) = resolve_offer_video_capability_with_chroma(
+            Some(60),
+            apple_both,
+            apple_both,
+            SeatOptions::default().prefer_hevc_444_8,
+        );
+        assert_eq!(default_negotiated, NegotiatedChroma::P444_8);
+
+        let opted_out = SeatOptions {
+            prefer_hevc_444_8: false,
+            ..SeatOptions::default()
+        };
+        let (_, fallback_negotiated) = resolve_offer_video_capability_with_chroma(
+            Some(60),
+            apple_both,
+            apple_both,
+            opted_out.prefer_hevc_444_8,
+        );
+        assert_eq!(fallback_negotiated, NegotiatedChroma::P010);
+
+        // Verify viewer-side fallback in ConnectScreenViewer honors `prefer_hevc_444_8` when the
+        // host answer omits `negotiated_chroma`.
+        let v_seat = test_seat("r41-m8-viewer-fallback", None);
+        let v_resp = v_seat
+            .svc
+            .handle_request(SeatRequest::PrepareScreenViewer {
+                session_id: "scr-r41-m8-v".into(),
+                peer_daemon_id: None,
+                peer_label: "mac-host".into(),
+                source_mode: "virtual".into(),
+                allow_input: false,
+                permissions: Some(ScreenPermission::ViewOnly),
+                pin_scheme: PinScheme::SpkiDerSha256V2,
+                viewer_node_id: Some("11".repeat(32)),
+                viewer_media_node_id: Some("22".repeat(32)),
+                direction: ScreenDialDirection::ViewerDialsHost,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                max_fps: Some(60),
+                requested_width: None,
+                requested_height: None,
+                video_chroma: apple_both,
+            })
+            .await;
+        let SeatResponse::ScreenOffer { offer: v_offer } = v_resp else {
+            panic!("prepare failed: {v_resp:?}");
+        };
+        let answer = ScreenShareAnswer {
+            protocol_version: SEAT_PROTOCOL_VERSION,
+            session_id: v_offer.session_id.clone(),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            host_node_id: "33".repeat(32),
+            host_media_node_id: Some("44".repeat(32)),
+            host_label: "mac-host".into(),
+            source_mode: "virtual".into(),
+            permissions: ScreenPermission::ViewOnly,
+            allow_input: false,
+            control_candidates: vec![CandidateAddr {
+                addr: "127.0.0.1:41001".parse().unwrap(),
+                kind: CandidateKind::DirectLan,
+            }],
+            media_candidates: vec![CandidateAddr {
+                addr: "127.0.0.1:41002".parse().unwrap(),
+                kind: CandidateKind::DirectLan,
+            }],
+            candidates: Vec::new(),
+            topology: DisplayTopology::default(),
+            readiness: SeatReadiness::Ready,
+            os_permissions: PermissionReport::default(),
+            iroh: None,
+            relay: None,
+            pifs_capabilities: None,
+            video_chroma: apple_both,
+            negotiated_chroma: None,
+        };
+        let conn_resp = v_seat
+            .svc
+            .handle_request(SeatRequest::CommitScreenViewer {
+                session_id: v_offer.session_id.clone(),
+                answer,
+            })
+            .await;
+        let SeatResponse::ScreenCommitted {
+            connected: true,
+            viewer_grant: Some(grant),
+            ..
+        } = conn_resp
+        else {
+            panic!("CommitScreenViewer failed: {conn_resp:?}");
+        };
+        assert_eq!(
+            grant.negotiated_chroma,
+            Some(NegotiatedChroma::P444_8),
+            "R41 M8: production SeatService viewer grant must negotiate P444_8 when both peers advertise 4:4:4"
+        );
+        v_seat.svc.shutdown_active().await;
+    }
+
+    /// Astra Round 41 H6: A real seat-mediated host session (`SeatService::AcceptScreenOffer`)
+    /// wires both Phase 3B/3D zero-reencode HEVC portals + direct input bypass AND Phase 4A
+    /// lossless `MAGIC_RTIL` static tiles end-to-end to a real `PinnedViewerConfig`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r41_h6_seat_mediated_session_wires_portal_and_static_tiles() {
+        use plugged_in_protocol::{
+            InputEvent, InputKind, PortalRect, StaticTileWireFrame, encode_qoi_rgbx,
+        };
+        use plugged_in_session::{
+            DecodedStaticTile, EncodedFrame, PinnedViewerConfig, PortalDirectInputBridge,
+            PortalFrameTap, PortalHostAttachment, PortalReceiverSink, PortalUpstreamSink,
+            StaticTileReceiverSink, VideoCodec,
+        };
+
+        let _guard = media_lock().lock().await;
+
+        struct RecordingVo(Mutex<Vec<Vec<u8>>>);
+        impl PortalUpstreamSink for RecordingVo {
+            fn send_upstream_vo(&self, dgram: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().push(dgram.to_vec());
+                Ok(())
+            }
+        }
+        struct RecordingPortalSink {
+            rects: Mutex<Vec<PortalRect>>,
+            frames: Mutex<Vec<(u8, EncodedFrame)>>,
+        }
+        impl PortalReceiverSink for RecordingPortalSink {
+            fn on_portal_rect(&self, rect: PortalRect, _generation: u32) -> bool {
+                self.rects.lock().unwrap().push(rect);
+                true
+            }
+            fn on_portal_encoded_frame(&self, stream_id: u8, frame: EncodedFrame) {
+                self.frames.lock().unwrap().push((stream_id, frame));
+            }
+        }
+        struct RecordingTileSink(Mutex<Vec<DecodedStaticTile>>);
+        impl StaticTileReceiverSink for RecordingTileSink {
+            fn on_static_tile(&self, tile: DecodedStaticTile) {
+                self.0.lock().unwrap().push(tile);
+            }
+        }
+
+        const SID: u8 = 2;
+        let tap = Arc::new(PortalFrameTap::new());
+        let upstream_vo = Arc::new(RecordingVo(Mutex::new(Vec::new())));
+        let portal_rect = PortalRect {
+            stream_id: SID,
+            generation: 1,
+            norm_x: 0.25,
+            norm_y: 0.25,
+            norm_w: 0.50,
+            norm_h: 0.50,
+            z_order: 1,
+            visible: true,
+        };
+        let (_rect_tx, rect_rx) = watch::channel(Some(portal_rect));
+        let (tile_tx, tile_rx) = tokio::sync::mpsc::channel(16);
+        let tile_rx_slot = Arc::new(Mutex::new(Some(tile_rx)));
+
+        let tap_for_factory = Arc::clone(&tap);
+        let vo_for_factory = Arc::clone(&upstream_vo);
+        let host_dir = std::env::temp_dir().join(format!("pi-r41-h6-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let host_lease = SeatLease::acquire_in(&host_dir, "r41-h6-host").expect("lease");
+        let host_svc = Arc::new(
+            SeatService::new(host_lease, loopback_opts())
+                .with_portal_attachment_factory(Arc::new(move |_sid, allow_input| {
+                    let mut bridge = PortalDirectInputBridge::new();
+                    bridge.set_allow_input(allow_input);
+                    let _ = bridge.register_stream(
+                        SID,
+                        Arc::clone(&vo_for_factory) as Arc<dyn PortalUpstreamSink>,
+                        Some(Arc::clone(&tap_for_factory)),
+                    );
+                    let _ = bridge.upsert_rect(portal_rect);
+                    Some(PortalHostAttachment {
+                        stream_id: SID,
+                        frame_tap: Arc::clone(&tap_for_factory),
+                        input_bridge: Some(bridge),
+                        rect_rx: Some(rect_rx.clone()),
+                        text_ack_rx: None,
+                        viewer_video_chroma: None,
+                    })
+                }))
+                .with_static_tile_rx_factory(Arc::new(move |_sid| {
+                    tile_rx_slot.lock().unwrap().take()
+                })),
+        );
+        let viewer_seat = test_seat("r41-h6-viewer", None);
+
+        let (offer, transport, _adv) = prepare_delegated(
+            &viewer_seat,
+            "scr-r41-h6",
+            ScreenDialDirection::ViewerDialsHost,
+            true,
+        )
+        .await;
+        let accept_resp = host_svc
+            .handle_request(SeatRequest::AcceptScreenOffer {
+                offer: offer.clone(),
+                peer_daemon_id: None,
+            })
+            .await;
+        let SeatResponse::ScreenAnswer { answer } = accept_resp else {
+            panic!("AcceptScreenOffer failed: {accept_resp:?}");
+        };
+        let grant = commit(&viewer_seat, &offer.session_id, answer).await;
+
+        let portal_sink = Arc::new(RecordingPortalSink {
+            rects: Mutex::new(Vec::new()),
+            frames: Mutex::new(Vec::new()),
+        });
+        let tile_sink = Arc::new(RecordingTileSink(Mutex::new(Vec::new())));
+        let pixel_sink = Arc::new(PixelSink::default());
+        let viewer_cfg = PinnedViewerConfig::from_grant(&grant, transport)
+            .expect("viewer config from grant")
+            .with_portal_receiver(Arc::clone(&portal_sink) as Arc<dyn PortalReceiverSink>)
+            .with_static_tile_receiver(Arc::clone(&tile_sink) as Arc<dyn StaticTileReceiverSink>);
+        let viewer_handle = spawn_pinned_viewer(
+            viewer_cfg,
+            Arc::clone(&pixel_sink) as Arc<dyn ScreenShareHost>,
+        );
+
+        // 1. Verify Phase 3B PRCT layout reaches viewer via production SeatService host.
+        assert!(
+            wait_until(Duration::from_secs(5), || !portal_sink
+                .rects
+                .lock()
+                .unwrap()
+                .is_empty())
+            .await,
+            "R41 H6: viewer must receive MAGIC_PRCT through production SeatService host"
+        );
+        // Push a zero-reencode HEVC keyframe into the tapped portal and verify Phase 3B PVID.
+        let sample_hevc = vec![0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAA, 0xBB];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if !portal_sink.frames.lock().unwrap().is_empty() {
+                break;
+            }
+            tap.tap_frame(&EncodedFrame {
+                frame_id: 1,
+                capture_seq: 1,
+                capture_ts_us: 1_000,
+                source_pts_us: 1_000,
+                encode_done_us: 1_100,
+                last_injected_input_seq: 0,
+                send_ts_us: 1_200,
+                first_slice_rx_us: 0,
+                fec_recovered: false,
+                width: 640,
+                height: 360,
+                codec: VideoCodec::Hevc,
+                is_keyframe: true,
+                param_sets: None,
+                hvcc_payload: sample_hevc.clone(),
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            !portal_sink.frames.lock().unwrap().is_empty(),
+            "R41 H6: viewer must receive zero-reencode MAGIC_PVID frames through SeatService host"
+        );
+
+        // 2. Verify Phase 3D direct input bypass routes pointer+key inside portal rect to upstream VO.
+        viewer_handle.forward_input(InputEvent::new(
+            1,
+            1_000,
+            InputKind::MouseAbs,
+            0,
+            32_768,
+            32_768,
+        ));
+        viewer_handle.forward_input(InputEvent::new(2, 1_100, InputKind::KeyDown, 4, 1, 0));
+        assert!(
+            wait_until(Duration::from_secs(3), || !upstream_vo
+                .0
+                .lock()
+                .unwrap()
+                .is_empty())
+            .await,
+            "R41 H6: portal input must bypass directly to upstream VO sink via SeatService host"
+        );
+
+        // 3. Verify Phase 4A lossless MAGIC_RTIL tile delivery through production SeatService host.
+        // Wait > 80 ms after input so static tile settle window is open, and stamp the tile with
+        // the live `(stream_gen, frame_id)` fence matching the running synthetic stream.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rgba = vec![0x42u8; 64 * 64 * 4];
+        let qoi = encode_qoi_rgbx(&rgba, 64, 64).expect("qoi encode");
+        let fence_handle = viewer_handle.decoded_frame_stream_gen_handle();
+        let tile_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < tile_deadline {
+            if !tile_sink.0.lock().unwrap().is_empty() {
+                break;
+            }
+            let packed = fence_handle.load(Ordering::Acquire);
+            let live_fid = ((packed >> 32) as u32).saturating_add(120);
+            let live_gen = viewer_handle.active_stream_gen().max(1);
+            let wire = StaticTileWireFrame {
+                frame_id: live_fid,
+                stream_gen: live_gen,
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: 64,
+                tile_h: 64,
+                qoi_bytes: qoi.clone(),
+            }
+            .encode_wire()
+            .expect("encode RTIL");
+            let _ = tile_tx.try_send(wire.into());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !tile_sink.0.lock().unwrap().is_empty(),
+            "R41 H6: viewer must receive lossless MAGIC_RTIL tile through SeatService host"
+        );
+
+        viewer_handle.shutdown();
+        host_svc.shutdown_active().await;
+        viewer_seat.svc.shutdown_active().await;
+        let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    /// Astra Round 42 H5: A zero-reencode portal carrying upstream HEVC 4:4:4 (or P010) MUST NOT
+    /// be attached or activate input routing when the outer viewer is NV12-only (or legacy `None`),
+    /// while compatible portals remain allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r42_h5_incompatible_444_portal_blocked_for_nv12_viewer() {
+        use plugged_in_protocol::{InputEvent, InputKind, PortalRect};
+        use plugged_in_session::{
+            EncodedFrame, PinnedViewerConfig, PortalDirectInputBridge, PortalFrameTap,
+            PortalHostAttachment, PortalReceiverSink, PortalUpstreamSink,
+            portal_chroma_compatible_with_viewer,
+        };
+
+        // Pure compatibility matrix check.
+        assert!(portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::Nv12,
+            None
+        ));
+        assert!(portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::Nv12,
+            Some(VideoChromaCapabilities::nv12_only())
+        ));
+        assert!(!portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P444_8,
+            None
+        ));
+        assert!(!portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P444_8,
+            Some(VideoChromaCapabilities::nv12_only())
+        ));
+        assert!(!portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P444_8,
+            Some(VideoChromaCapabilities::hevc_p010_10())
+        ));
+        assert!(portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P444_8,
+            Some(VideoChromaCapabilities::apple_hevc_444_8())
+        ));
+        assert!(!portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P010,
+            Some(VideoChromaCapabilities::nv12_only())
+        ));
+        assert!(portal_chroma_compatible_with_viewer(
+            NegotiatedChroma::P010,
+            Some(VideoChromaCapabilities::hevc_p010_10())
+        ));
+
+        let _guard = media_lock().lock().await;
+
+        struct RecordingVo(Mutex<Vec<Vec<u8>>>);
+        impl PortalUpstreamSink for RecordingVo {
+            fn send_upstream_vo(&self, dgram: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().push(dgram.to_vec());
+                Ok(())
+            }
+        }
+        struct RecordingPortalSink {
+            rects: Mutex<Vec<PortalRect>>,
+        }
+        impl PortalReceiverSink for RecordingPortalSink {
+            fn on_portal_rect(&self, rect: PortalRect, _generation: u32) -> bool {
+                self.rects.lock().unwrap().push(rect);
+                true
+            }
+            fn on_portal_encoded_frame(&self, _stream_id: u8, _frame: EncodedFrame) {}
+        }
+
+        const SID: u8 = 3;
+        // Upstream portal negotiated HEVC 4:4:4 (`P444_8`), incompatible with an NV12-only viewer.
+        let tap = Arc::new(PortalFrameTap::new().with_source_chroma(NegotiatedChroma::P444_8));
+        let upstream_vo = Arc::new(RecordingVo(Mutex::new(Vec::new())));
+        let portal_rect = PortalRect {
+            stream_id: SID,
+            generation: 1,
+            norm_x: 0.25,
+            norm_y: 0.25,
+            norm_w: 0.50,
+            norm_h: 0.50,
+            z_order: 1,
+            visible: true,
+        };
+        let (_rect_tx, rect_rx) = watch::channel(Some(portal_rect));
+
+        let tap_for_factory = Arc::clone(&tap);
+        let vo_for_factory = Arc::clone(&upstream_vo);
+        let host_dir = std::env::temp_dir().join(format!("pi-r42-h5-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let host_lease = SeatLease::acquire_in(&host_dir, "r42-h5-host").expect("lease");
+        let host_svc = Arc::new(
+            SeatService::new(host_lease, loopback_opts()).with_portal_attachment_factory(Arc::new(
+                move |_sid, allow_input| {
+                    let mut bridge = PortalDirectInputBridge::new();
+                    bridge.set_allow_input(allow_input);
+                    let _ = bridge.register_stream(
+                        SID,
+                        Arc::clone(&vo_for_factory) as Arc<dyn PortalUpstreamSink>,
+                        Some(Arc::clone(&tap_for_factory)),
+                    );
+                    let _ = bridge.upsert_rect(portal_rect);
+                    Some(PortalHostAttachment {
+                        stream_id: SID,
+                        frame_tap: Arc::clone(&tap_for_factory),
+                        input_bridge: Some(bridge),
+                        rect_rx: Some(rect_rx.clone()),
+                        text_ack_rx: None,
+                        viewer_video_chroma: None,
+                    })
+                },
+            )),
+        );
+        let viewer_seat = test_seat("r42-h5-viewer", None);
+        let (mut offer, transport, _adv) = prepare_delegated(
+            &viewer_seat,
+            "scr-r42-h5",
+            ScreenDialDirection::ViewerDialsHost,
+            true,
+        )
+        .await;
+        offer.video_chroma = Some(VideoChromaCapabilities::nv12_only());
+        let accept_resp = host_svc
+            .handle_request(SeatRequest::AcceptScreenOffer {
+                offer: offer.clone(),
+                peer_daemon_id: None,
+            })
+            .await;
+        let SeatResponse::ScreenAnswer { answer } = accept_resp else {
+            panic!("AcceptScreenOffer failed: {accept_resp:?}");
+        };
+        let grant = commit(&viewer_seat, &offer.session_id, answer).await;
+
+        let portal_sink = Arc::new(RecordingPortalSink {
+            rects: Mutex::new(Vec::new()),
+        });
+        let pixel_sink = Arc::new(PixelSink::default());
+        let viewer_cfg = PinnedViewerConfig::from_grant(&grant, transport)
+            .expect("viewer config")
+            .with_portal_receiver(Arc::clone(&portal_sink) as Arc<dyn PortalReceiverSink>);
+        let viewer_handle = spawn_pinned_viewer(
+            viewer_cfg,
+            Arc::clone(&pixel_sink) as Arc<dyn ScreenShareHost>,
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(5), || pixel_sink.frames() >= 1).await,
+            "primary stream should still run normally"
+        );
+        viewer_handle.forward_input(InputEvent::new(
+            1,
+            1_000,
+            InputKind::MouseAbs,
+            0,
+            32_768,
+            32_768,
+        ));
+        viewer_handle.forward_input(InputEvent::new(2, 1_100, InputKind::KeyDown, 4, 1, 0));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert!(
+            portal_sink.rects.lock().unwrap().is_empty(),
+            "R42 H5: NV12-only viewer must never receive PRCT for an undecodable P444_8 portal"
+        );
+        assert!(
+            upstream_vo.0.lock().unwrap().is_empty(),
+            "R42 H5: host must never route input into an undecodable P444_8 portal"
+        );
+
+        viewer_handle.shutdown();
+        host_svc.shutdown_active().await;
+        viewer_seat.svc.shutdown_active().await;
+        let _ = std::fs::remove_dir_all(&host_dir);
     }
 }

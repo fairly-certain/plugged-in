@@ -733,10 +733,15 @@ async fn a05_wedged_host_encoder_releases_os_input_before_encoder_teardown_wait(
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        requested_width: None,
+        requested_height: None,
         pixel_format: None,
         relay_clamp: None,
         diagnostics_stress: false,
         iroh_rig: None,
+        portal: None,
+        static_tile_rx: None,
+        gdr_loss_recovery: false,
     };
 
     let host_task = tokio::spawn(run_pinned_host_streamer_prestarted(cfg, Some(prestarted)));
@@ -1180,10 +1185,15 @@ async fn a05_host_control_and_encoder_abandon_together_with_distinct_names_and_a
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        requested_width: None,
+        requested_height: None,
         pixel_format: None,
         relay_clamp: None,
         diagnostics_stress: false,
         iroh_rig: None,
+        portal: None,
+        static_tile_rx: None,
+        gdr_loss_recovery: false,
     };
 
     let host_task = tokio::spawn(run_pinned_host_streamer_prestarted(cfg, Some(prestarted)));

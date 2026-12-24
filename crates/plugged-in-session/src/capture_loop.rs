@@ -186,6 +186,47 @@ fn should_reconfigure_legacy_vaapi_bitrate(
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+const VD_BOUNDS_RETRY_INTERVAL_US: u64 = 50_000;
+#[cfg(any(target_os = "macos", test))]
+const VD_BOUNDS_REFRESH_INTERVAL_US: u64 = 500_000;
+
+/// Polling cadence for macOS virtual display bounds discovery: 50 ms while awaiting valid
+/// WindowServer bounds, relaxing to 500 ms once valid bounds are published.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn virtual_display_bounds_refresh_interval_us(has_valid_bounds: bool) -> u64 {
+    if has_valid_bounds {
+        VD_BOUNDS_REFRESH_INTERVAL_US
+    } else {
+        VD_BOUNDS_RETRY_INTERVAL_US
+    }
+}
+
+/// Resolve `(hi_dpi, logical_w, logical_h, scale_milli)` for a macOS `CGVirtualDisplay`
+/// from its backing physical pixel dimensions (orientation-independent).
+///
+/// Retina-class modes (`long >= 2000 && short >= 1200 && width % 4 == 0 && height % 4 == 0`,
+/// e.g. iPad 9th Gen landscape `2160x1620 -> 1080x810 @ 2.0x` and portrait `1620x2160 -> 810x1080 @ 2.0x`,
+/// iPad Air/Pro `2360x1640`, `2732x2048`, 4K `3840x2160`, Retina Mac `3024x1964`) enable native
+/// `2.0x` HiDPI while keeping encoded frames at full physical pixels. `1920x1080` and smaller modes
+/// (and dimensions not divisible by 4) stay at `1.0x` (`hi_dpi = false, scale_milli = 1000`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn resolve_virtual_display_geometry(
+    width: u32,
+    height: u32,
+) -> (bool, u32, u32, u32) {
+    let (long, short) = if width >= height {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    if long >= 2000 && short >= 1200 && width.is_multiple_of(4) && height.is_multiple_of(4) {
+        (true, width / 2, height / 2, 2000)
+    } else {
+        (false, width, height, 1000)
+    }
+}
+
 /// Resolve the negotiated video mode for the legacy capture loop: honor
 /// `receiver_video_capability.max_fps` (falling back to 60 fps when both are `None`), and honor
 /// requested modes up to 120 fps cleanly.
@@ -470,6 +511,9 @@ pub(crate) fn run_blocking_host_encoder(
     receiver_video_capability: Option<ReceiverVideoCapability>,
     active_display_id: Arc<AtomicU32>,
     cursor: HostCursor,
+    #[cfg(target_os = "macos")] initial_vd_bounds_guard: Option<
+        plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard,
+    >,
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut enc_flight_prod = telemetry.create_producer();
@@ -509,21 +553,54 @@ pub(crate) fn run_blocking_host_encoder(
             }
         };
 
-        let _virtual_display = if source == HostSourceMode::Virtual {
+        let (vd_bounds_guard, virtual_display, mut last_vd_bounds) = if source
+            == HostSourceMode::Virtual
+        {
+            let vd_bounds_guard = initial_vd_bounds_guard.unwrap_or_else(
+                plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard::awaiting,
+            );
+            let (hi_dpi, _, _, _) = resolve_virtual_display_geometry(width, height);
             match MacVirtualDisplay::new(VirtualDisplayConfig {
                 width,
                 height,
                 refresh_hz: f64::from(fps),
-                hi_dpi: false,
+                hi_dpi,
                 name: "Plugged-In Virtual Display".into(),
                 serial_num: 1,
             }) {
                 Ok(vd) => {
+                    vd_bounds_guard.set_display_id(vd.display_id());
                     // Cursor sampling follows the captured virtual display.
                     active_display_id.store(vd.display_id(), Ordering::Release);
-                    Some(vd)
+                    let mut found = None;
+                    for attempt in 0..10 {
+                        if host_stop.load(Ordering::Acquire) || global_stop.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        if let Some(b) = plugged_in_platform::query_captured_display_bounds(Some(
+                            vd.display_id(),
+                        )) && plugged_in_platform::macos::inject::validate_display_bounds(
+                            b.x, b.y, b.width, b.height,
+                        )
+                        .is_some()
+                        {
+                            found = Some(b);
+                            break;
+                        }
+                        if attempt < 9 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    if let Some(bounds) = found
+                        && vd_bounds_guard.publish_returning_gen(bounds).is_none()
+                    {
+                        found = None;
+                    }
+                    (Some(vd_bounds_guard), Some(vd), found)
                 }
                 Err(e) => {
+                    drop(vd_bounds_guard);
                     host.on_host_state(
                         false,
                         Some(target_ctrl),
@@ -534,8 +611,14 @@ pub(crate) fn run_blocking_host_encoder(
                 }
             }
         } else {
-            None
+            drop(initial_vd_bounds_guard);
+            (None, None, None)
         };
+        let mut last_vd_bounds_check_us: u64 = now_monotonic_us();
+        // Local drop order is reverse declaration order: drop the virtual display before
+        // releasing the process-global bounds guard.
+        let _vd_bounds_guard = vd_bounds_guard;
+        let _virtual_display = virtual_display;
 
         let mut capturer = if source != HostSourceMode::Synthetic {
             let cap_cfg = MacCaptureConfig {
@@ -662,6 +745,35 @@ pub(crate) fn run_blocking_host_encoder(
                 None
             };
             let now_us = now_monotonic_us();
+            if let (Some(vd), Some(guard)) = (_virtual_display.as_ref(), _vd_bounds_guard.as_ref())
+                && now_us.saturating_sub(last_vd_bounds_check_us)
+                    >= virtual_display_bounds_refresh_interval_us(last_vd_bounds.is_some())
+            {
+                last_vd_bounds_check_us = now_us;
+                match plugged_in_platform::query_captured_display_bounds(Some(vd.display_id()))
+                    .filter(|b| {
+                        plugged_in_platform::macos::inject::validate_display_bounds(
+                            b.x, b.y, b.width, b.height,
+                        )
+                        .is_some()
+                    }) {
+                    Some(bounds) => {
+                        if last_vd_bounds != Some(bounds) {
+                            if guard.publish_returning_gen(bounds).is_some() {
+                                last_vd_bounds = Some(bounds);
+                            } else {
+                                last_vd_bounds = None;
+                            }
+                        }
+                    }
+                    None => {
+                        if last_vd_bounds.is_some() {
+                            let _awaiting_gen = guard.set_awaiting();
+                            last_vd_bounds = None;
+                        }
+                    }
+                }
+            }
             let is_idle = capturer.is_some()
                 && captured_frame.is_none()
                 && is_paced_capture_idle(now_us, last_active_frame_us, fps);
@@ -1408,4 +1520,79 @@ fn pipewire_idr_guard_prevents_startup_and_async_double_idrs_with_timeout_fallba
     guard.note_frame_emitted(true);
     assert!(!guard.request_or_retry_dispatch(false, 1_220_000));
     assert!(guard.request_or_retry_dispatch(true, 1_220_000));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_virtual_display_geometry_selects_hidpi_for_retina_modes() {
+    // Retina-class multiples of 4 run at native 2.0x HiDPI in both landscape and portrait.
+    assert_eq!(
+        resolve_virtual_display_geometry(2160, 1620),
+        (true, 1080, 810, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(1620, 2160),
+        (true, 810, 1080, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2360, 1640),
+        (true, 1180, 820, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2732, 2048),
+        (true, 1366, 1024, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(3024, 1964),
+        (true, 1512, 982, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(3840, 2160),
+        (true, 1920, 1080, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2000, 1200),
+        (true, 1000, 600, 2000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(1200, 2000),
+        (true, 600, 1000, 2000)
+    );
+
+    // 1080p (landscape & portrait), smaller modes, and non-multiples-of-4 stay at 1.0x.
+    assert_eq!(
+        resolve_virtual_display_geometry(1920, 1080),
+        (false, 1920, 1080, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(1080, 1920),
+        (false, 1080, 1920, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(1280, 720),
+        (false, 1280, 720, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2002, 1200),
+        (false, 2002, 1200, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2000, 1202),
+        (false, 2000, 1202, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2161, 1620),
+        (false, 2161, 1620, 1000)
+    );
+    assert_eq!(
+        resolve_virtual_display_geometry(2160, 1621),
+        (false, 2160, 1621, 1000)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn virtual_display_bounds_refresh_interval_uses_50ms_retry_and_500ms_refresh() {
+    assert_eq!(virtual_display_bounds_refresh_interval_us(false), 50_000);
+    assert_eq!(virtual_display_bounds_refresh_interval_us(true), 500_000);
 }

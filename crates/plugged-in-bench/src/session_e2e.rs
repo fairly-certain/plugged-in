@@ -2564,10 +2564,15 @@ fn pinned_host_config(
         high_entropy_synthetic,
         vt_data_rate_limits_mode,
         receiver_video_capability: Some(video_capability),
+        requested_width: None,
+        requested_height: None,
         pixel_format: None,
         diagnostics_stress: false,
         relay_clamp: None,
         iroh_rig: None,
+        portal: None,
+        static_tile_rx: None,
+        gdr_loss_recovery: false,
     }
 }
 

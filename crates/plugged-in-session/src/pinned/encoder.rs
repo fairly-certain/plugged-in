@@ -271,6 +271,11 @@ pub(super) fn prebuild_linux_pipewire(
     );
     let bitrate_kbps = initial_bitrate_kbps.unwrap_or(20_000).clamp(750, 120_000);
     let node_id = session.node_id();
+    let is_virtual = session.mode() == plugged_in_platform::linux::ScreenCastMode::Virtual;
+    if is_virtual && !latest_enabled() {
+        drop(session);
+        return None;
+    }
     let fd = session.take_pipewire_fd()?;
     let enc_cfg = EncoderConfig {
         width: clamped.width,
@@ -280,7 +285,9 @@ pub(super) fn prebuild_linux_pipewire(
         target_bitrate_bps: bitrate_kbps.saturating_mul(1_000),
         ..LINUX_STARTUP
     };
-    let built = if latest_enabled() {
+    let built = if is_virtual {
+        LinuxVaapiHevcEncoder::new_pipewire_virtual_latest(enc_cfg, fd, node_id, true)
+    } else if latest_enabled() {
         LinuxVaapiHevcEncoder::new_pipewire_latest(enc_cfg, fd, node_id, true)
     } else {
         LinuxVaapiHevcEncoder::new_pipewire_held(enc_cfg, fd, node_id)
@@ -821,18 +828,24 @@ where
 ///
 /// - `Display`: prefers the display's real backing pixel dimensions (`native_display_pixels`) when
 ///   valid (`>= 16x16`), falling back to `1920x1080` if headless/unavailable.
-/// - `Virtual` / `Synthetic`: preserves the `1920x1080` baseline unless constrained by `cap`.
+/// - `Virtual`: honours ONLY explicit `requested_dims` (e.g. from `ScreenShareOffer::requested_width`
+///   / `requested_height`), never mistaking `ReceiverVideoCapability` upper-bound ceilings such as
+///   `3840x2160` for requested virtual display dimensions; falls back to `1920x1080` when `None`.
+/// - `Synthetic`: preserves the `1920x1080` baseline unless constrained by `cap`.
 ///
-/// Always clamps through [`clamp_negotiated_video_mode`] so aspect ratio, even alignment, and
-/// receiver HEVC level ceilings (such as `hevc_1080p60()` on older mobile SoCs) stay enforced.
+/// Always clamps through [`plugged_in_media::clamp_negotiated_video_mode`] so aspect ratio, even
+/// alignment, and receiver HEVC level ceilings (such as `hevc_1080p60()` on older mobile SoCs)
+/// stay enforced.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn resolve_macos_capture_mode(
     source: HostSourceMode,
     native_display_pixels: Option<(u32, u32)>,
+    requested_dims: Option<(u32, u32)>,
     cap: ReceiverVideoCapability,
 ) -> plugged_in_media::ClampedVideoMode {
-    let (req_w, req_h) = match (source, native_display_pixels) {
-        (HostSourceMode::Display, Some((w, h))) if w >= 16 && h >= 16 => (w, h),
+    let (req_w, req_h) = match (source, native_display_pixels, requested_dims) {
+        (HostSourceMode::Display, Some((w, h)), _) if w >= 16 && h >= 16 => (w, h),
+        (HostSourceMode::Virtual, _, Some((w, h))) if w >= 320 && h >= 240 => (w, h),
         _ => (1920, 1080),
     };
     clamp_negotiated_video_mode(
@@ -869,6 +882,67 @@ fn refresh_captured_display_geometry(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const VD_BOUNDS_RETRY_INTERVAL_US: u64 = 50_000;
+#[cfg(any(target_os = "macos", test))]
+const VD_BOUNDS_REFRESH_INTERVAL_US: u64 = 500_000;
+#[cfg(any(target_os = "macos", test))]
+const INVALIDATED_DISPLAY_BOUNDS: plugged_in_platform::DisplayBounds =
+    plugged_in_platform::DisplayBounds {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_display_bounds(b: plugged_in_platform::DisplayBounds) -> bool {
+    b.x.is_finite()
+        && b.y.is_finite()
+        && b.width.is_finite()
+        && b.height.is_finite()
+        && b.width > 0.0
+        && b.height > 0.0
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_refresh_virtual_display_bounds(
+    has_bounds: bool,
+    cap_size_changed: bool,
+    elapsed_since_check_us: u64,
+) -> bool {
+    if cap_size_changed {
+        return true;
+    }
+    let interval = if has_bounds {
+        VD_BOUNDS_REFRESH_INTERVAL_US
+    } else {
+        VD_BOUNDS_RETRY_INTERVAL_US
+    };
+    elapsed_since_check_us >= interval
+}
+
+#[cfg(target_os = "macos")]
+fn query_virtual_display_bounds_with_retry(
+    display_id: u32,
+    stop_flag: &AtomicBool,
+) -> Option<plugged_in_platform::DisplayBounds> {
+    for attempt in 0..10 {
+        if stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(b) = plugged_in_platform::query_captured_display_bounds(Some(display_id))
+            && is_valid_display_bounds(b)
+        {
+            return Some(b);
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    None
+}
+
 /// Dedicated-thread capture + encode loop. Sends `(frame, fec_group, enc_start_us)` so the
 /// async sender can attribute every host stage.
 ///
@@ -888,21 +962,37 @@ pub(super) fn run_pinned_blocking_encoder(
     active_display_geometry: Arc<
         std::sync::Mutex<Option<plugged_in_platform::CapturedDisplayGeometry>>,
     >,
+    active_display_bounds: Arc<super::host::ActiveDisplayBounds>,
     cursor: HostCursor,
     bulk_pressure: Option<BulkPressureFeed>,
     initial_bitrate_kbps: u32,
     high_entropy_synthetic: bool,
     vt_data_rate_limits_mode: VtDataRateLimitsMode,
     receiver_video_capability: ReceiverVideoCapability,
+    requested_dims: Option<(u32, u32)>,
     pixel_format: PixelFormat,
     prestarted_capture: Option<super::host::PrestartedMonitorCapture>,
     wan_hooks: EncoderWanHooks,
     renderer: Option<super::host::SyntheticRenderer>,
+    static_tile_hooks: Option<crate::tile_lane::StaticTileEncoderHooks>,
+    #[cfg(target_os = "macos")] initial_vd_bounds_guard: Option<
+        plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard,
+    >,
 ) -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     let _ = renderer;
+    #[cfg(not(target_os = "macos"))]
+    let _ = &active_display_bounds;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = (receiver_video_capability, pixel_format);
+    let _ = (
+        receiver_video_capability,
+        requested_dims,
+        pixel_format,
+        static_tile_hooks,
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut auto_static_tiles =
+        static_tile_hooks.map(crate::tile_lane::AutoStaticTileProducer::new);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let tele = telemetry.as_deref();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -929,8 +1019,12 @@ pub(super) fn run_pinned_blocking_encoder(
         let native_display_pixels = (source == HostSourceMode::Display)
             .then(|| plugged_in_platform::query_captured_display_pixel_size(None))
             .flatten();
-        let clamped =
-            resolve_macos_capture_mode(source, native_display_pixels, receiver_video_capability);
+        let clamped = resolve_macos_capture_mode(
+            source,
+            native_display_pixels,
+            requested_dims,
+            receiver_video_capability,
+        );
         let width = clamped.width;
         let height = clamped.height;
         let fps = clamped.fps;
@@ -979,27 +1073,56 @@ pub(super) fn run_pinned_blocking_encoder(
             data_rate_limit_multiplier: drl_mult,
         };
 
+        let mut _vd_bounds_guard: Option<
+            plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard,
+        > = None;
+        let mut last_vd_bounds: Option<plugged_in_platform::DisplayBounds> = None;
+        let mut last_vd_bounds_check_us: u64 = 0;
         let _virtual_display = if source == HostSourceMode::Virtual {
+            // Reuse the pre-bound guard from `host.rs` (or claim one here) and publish its
+            // stamped `awaiting_gen` so this session's pinned injector binds to its own owner
+            // before WindowServer publishes valid virtual display geometry (R42 #3).
+            let vd_bounds_guard = initial_vd_bounds_guard.unwrap_or_else(
+                plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard::awaiting,
+            );
+            active_display_bounds
+                .update_virtual(INVALIDATED_DISPLAY_BOUNDS, vd_bounds_guard.awaiting_gen());
+            let (hi_dpi, logical_w, logical_h, scale_milli) =
+                crate::capture_loop::resolve_virtual_display_geometry(width, height);
             let vd = MacVirtualDisplay::new(VirtualDisplayConfig {
                 width,
                 height,
                 refresh_hz: f64::from(fps),
-                hi_dpi: false,
+                hi_dpi,
                 name: "Plugged-In Virtual Display".into(),
                 serial_num: 1,
             })
             .map_err(|e| format!("macOS virtual display failed: {e}"))?;
-            // Cursor sampling and VGEO follow the captured virtual display (`hi_dpi: false` => 1.0x).
+            vd_bounds_guard.set_display_id(vd.display_id());
+            // Cursor sampling and VGEO advertise logical HiDPI dimensions while `encoded_w`/`encoded_h`
+            // stay at full physical backing pixels.
             active_display_id.store(vd.display_id(), Ordering::Release);
             *active_display_geometry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(plugged_in_platform::CapturedDisplayGeometry {
                     display_id: vd.display_id(),
-                    logical_w: width,
-                    logical_h: height,
-                    scale_milli: 1000,
+                    logical_w,
+                    logical_h,
+                    scale_milli,
                 });
+            // Pin absolute pointer injection to the virtual display's global logical origin and size
+            // (never defaulting to `(0, 0)` on the primary physical monitor). Keep bounds
+            // invalidated if WindowServer has not published valid geometry yet.
+            last_vd_bounds_check_us = now_monotonic_us();
+            if let Some(bounds) =
+                query_virtual_display_bounds_with_retry(vd.display_id(), &stop_flag)
+                && let Some(pub_gen) = vd_bounds_guard.publish_returning_gen(bounds)
+            {
+                active_display_bounds.update_virtual(bounds, pub_gen);
+                last_vd_bounds = Some(bounds);
+            }
+            _vd_bounds_guard = Some(vd_bounds_guard);
             Some(vd)
         } else {
             if source == HostSourceMode::Display {
@@ -1191,7 +1314,7 @@ pub(super) fn run_pinned_blocking_encoder(
         let mut active_fps: u32 = adaptive.ceiling().min(fps);
         let mut last_active_frame_us: Option<u64> = None;
         let mut last_capture_size: Option<(u32, u32)> =
-            (source == HostSourceMode::Display).then_some((width, height));
+            (source != HostSourceMode::Synthetic).then_some((width, height));
 
         let mut failed_encoder = None;
         while !stop_flag.load(Ordering::Relaxed) {
@@ -1232,6 +1355,46 @@ pub(super) fn run_pinned_blocking_encoder(
                         &active_display_id,
                         &active_display_geometry,
                     );
+                } else if source == HostSourceMode::Virtual
+                    && let Some(ref vd) = _virtual_display
+                {
+                    last_capture_size = None;
+                    last_vd_bounds_check_us = now_monotonic_us();
+                    match query_virtual_display_bounds_with_retry(vd.display_id(), &stop_flag) {
+                        Some(bounds) => {
+                            if last_vd_bounds != Some(bounds) {
+                                if let Some(pub_gen) = _vd_bounds_guard
+                                    .as_ref()
+                                    .and_then(|guard| guard.publish_returning_gen(bounds))
+                                {
+                                    active_display_bounds.update_virtual(bounds, pub_gen);
+                                    last_vd_bounds = Some(bounds);
+                                } else if last_vd_bounds.is_some() {
+                                    if let Some(ref guard) = _vd_bounds_guard {
+                                        active_display_bounds.update_virtual(
+                                            INVALIDATED_DISPLAY_BOUNDS,
+                                            guard.awaiting_gen(),
+                                        );
+                                    } else {
+                                        active_display_bounds.update(INVALIDATED_DISPLAY_BOUNDS);
+                                    }
+                                    last_vd_bounds = None;
+                                }
+                            }
+                        }
+                        None => {
+                            if last_vd_bounds.is_some() {
+                                if let Some(ref guard) = _vd_bounds_guard {
+                                    let awaiting_gen = guard.set_awaiting();
+                                    active_display_bounds
+                                        .update_virtual(INVALIDATED_DISPLAY_BOUNDS, awaiting_gen);
+                                } else {
+                                    active_display_bounds.update(INVALIDATED_DISPLAY_BOUNDS);
+                                }
+                                last_vd_bounds = None;
+                            }
+                        }
+                    }
                 }
             }
             let loop_start = Instant::now();
@@ -1263,6 +1426,63 @@ pub(super) fn run_pinned_blocking_encoder(
                 None
             };
             let now_us = now_monotonic_us();
+            let vd_cap_size_changed = source == HostSourceMode::Virtual
+                && captured_frame.as_ref().is_some_and(|c| {
+                    let cap_size = (c.width, c.height);
+                    if cap_size.0 > 0 && cap_size.1 > 0 && last_capture_size != Some(cap_size) {
+                        last_capture_size = Some(cap_size);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if source == HostSourceMode::Virtual
+                && let Some(ref vd) = _virtual_display
+                && should_refresh_virtual_display_bounds(
+                    last_vd_bounds.is_some(),
+                    vd_cap_size_changed,
+                    now_us.saturating_sub(last_vd_bounds_check_us),
+                )
+            {
+                last_vd_bounds_check_us = now_us;
+                match plugged_in_platform::query_captured_display_bounds(Some(vd.display_id()))
+                    .filter(|&b| is_valid_display_bounds(b))
+                {
+                    Some(bounds) => {
+                        if last_vd_bounds != Some(bounds) {
+                            if let Some(pub_gen) = _vd_bounds_guard
+                                .as_ref()
+                                .and_then(|guard| guard.publish_returning_gen(bounds))
+                            {
+                                active_display_bounds.update_virtual(bounds, pub_gen);
+                                last_vd_bounds = Some(bounds);
+                            } else if last_vd_bounds.is_some() {
+                                if let Some(ref guard) = _vd_bounds_guard {
+                                    active_display_bounds.update_virtual(
+                                        INVALIDATED_DISPLAY_BOUNDS,
+                                        guard.awaiting_gen(),
+                                    );
+                                } else {
+                                    active_display_bounds.update(INVALIDATED_DISPLAY_BOUNDS);
+                                }
+                                last_vd_bounds = None;
+                            }
+                        }
+                    }
+                    None => {
+                        if last_vd_bounds.is_some() {
+                            if let Some(ref guard) = _vd_bounds_guard {
+                                let awaiting_gen = guard.set_awaiting();
+                                active_display_bounds
+                                    .update_virtual(INVALIDATED_DISPLAY_BOUNDS, awaiting_gen);
+                            } else {
+                                active_display_bounds.update(INVALIDATED_DISPLAY_BOUNDS);
+                            }
+                            last_vd_bounds = None;
+                        }
+                    }
+                }
+            }
             let is_idle = capturer.is_some()
                 && captured_frame.is_none()
                 && is_paced_capture_idle(now_us, last_active_frame_us, active_fps);
@@ -1434,6 +1654,27 @@ pub(super) fn run_pinned_blocking_encoder(
                             ),
                         ))
                     } else {
+                        if let Some(ref mut producer) = auto_static_tiles
+                            && let Some(ref cap) = capturer
+                            && let Some(last_pb) = cap.last_complete_frame()
+                        {
+                            let tile_blocked = wan_hooks.clamp.is_relayed()
+                                || wan_hooks.clamp.video_paused()
+                                || abr.lock().is_ok_and(|g| g.abr().is_stressed(now_us));
+                            producer.poll_and_emit(now_us, tile_blocked, |out| {
+                                last_pb
+                                    .with_nv12_read(
+                                        pixel_format,
+                                        ColorMatrix::Bt709Full,
+                                        |planes| {
+                                            crate::tile_lane::nv12_planes_to_rgba(planes, out)
+                                                .then_some((planes.width, planes.height))
+                                        },
+                                    )
+                                    .ok()
+                                    .flatten()
+                            });
+                        }
                         None
                     }
                 } else if !wan_hooks.admit(now_us, force_kf) {
@@ -1481,6 +1722,15 @@ pub(super) fn run_pinned_blocking_encoder(
                         false
                     };
                     if !emit_now {
+                        if let Some(ref mut producer) = auto_static_tiles {
+                            let tile_blocked = wan_hooks.clamp.is_relayed()
+                                || wan_hooks.clamp.video_paused()
+                                || abr.lock().is_ok_and(|g| g.abr().is_stressed(now_us));
+                            producer.poll_and_emit(now_us, tile_blocked, |out| {
+                                crate::tile_lane::nv12_planes_to_rgba(planes, out)
+                                    .then_some((planes.width, planes.height))
+                            });
+                        }
                         None
                     } else {
                         // Only frames that reach the encoder consume a capture sequence so idle
@@ -1531,11 +1781,16 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else {
                             fec_group
                         };
+                        let sent_frame_id = ef.frame_id;
+                        let sent_stream_gen = abr.lock().map_or(1, |g| g.wire_stream_gen());
                         if frame_tx
                             .blocking_send((ef, fec_group, enc_start_us))
                             .is_err()
                         {
                             break;
+                        }
+                        if let Some(ref mut producer) = auto_static_tiles {
+                            producer.on_frame_sent(encoded_at, sent_frame_id, sent_stream_gen);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -1599,19 +1854,22 @@ pub(super) fn run_pinned_blocking_encoder(
                 ScreenCastMode::Monitor
             };
 
-            let linux_prestart_err = if mode == ScreenCastMode::Monitor {
-                prestarted_capture
-                    .as_mut()
-                    .and_then(super::host::PrestartedMonitorCapture::take_linux_prestart_error)
-            } else {
-                None
-            };
-            let prebuilt_match = if mode == ScreenCastMode::Monitor
-                && let Some(prebuilt) = prestarted_capture
-                    .as_mut()
-                    .and_then(super::host::PrestartedMonitorCapture::take_linux_prebuilt)
+            let linux_prestart_err = prestarted_capture
+                .as_mut()
+                .and_then(super::host::PrestartedMonitorCapture::take_linux_prestart_error);
+            let prebuilt_match = if let Some(prebuilt) = prestarted_capture
+                .as_mut()
+                .and_then(super::host::PrestartedMonitorCapture::take_linux_prebuilt)
             {
-                let (sw, sh) = prebuilt.session.size();
+                let (sw, sh) = if prebuilt.session.mode() == ScreenCastMode::Virtual {
+                    resolve_linux_virtual_stream_dims(
+                        prebuilt.session.reported_size(),
+                        prebuilt.session.size(),
+                        requested_dims,
+                    )
+                } else {
+                    prebuilt.session.size()
+                };
                 let expected = clamp_negotiated_video_mode(
                     VideoModeRequest {
                         width: sw,
@@ -1624,9 +1882,11 @@ pub(super) fn run_pinned_blocking_encoder(
                 // 20 Mbps prebuilt IDR onto a relayed or severely lower-bitrate link.
                 let bitrate_compatible =
                     !wan_hooks.clamp.is_relayed() && startup_kbps >= prebuilt.bitrate_kbps / 2;
+                let mode_compatible = prebuilt.session.mode() == mode;
                 // Prebuild can run before the carrier is known. Discard a speculative
                 // raw queue on non-Quinn legs and rebuild via the ordinary path.
-                if bitrate_compatible
+                if mode_compatible
+                    && bitrate_compatible
                     && prebuilt.encoder.has_raw_queue() == wan_hooks.media_queue.is_some()
                 {
                     // Mismatch drops BOTH `encoder` and `session` cleanly before fallback.
@@ -1643,10 +1903,22 @@ pub(super) fn run_pinned_blocking_encoder(
             } else {
                 None
             };
+            let prestarted_session = if prebuilt_match.is_none() {
+                prestarted_capture
+                    .as_mut()
+                    .and_then(super::host::PrestartedMonitorCapture::take_linux_session)
+                    .filter(|s| s.mode() == mode)
+            } else {
+                None
+            };
             drop(prestarted_capture);
 
             if let Some((mut enc, sc, prebuilt_kbps)) = prebuilt_match {
-                let (sw, sh) = sc.size();
+                let (sw, sh) = if sc.mode() == ScreenCastMode::Virtual {
+                    resolve_linux_virtual_stream_dims(sc.reported_size(), sc.size(), requested_dims)
+                } else {
+                    sc.size()
+                };
                 let clamped = clamp_negotiated_video_mode(
                     VideoModeRequest {
                         width: sw,
@@ -1665,17 +1937,24 @@ pub(super) fn run_pinned_blocking_encoder(
                 // Propagate explicit portal failure/denial from prestart without prompting twice.
                 return Err(format!("Linux ScreenCast failed: {err}"));
             } else {
-                // Single cursor owner: `EMBEDDED` when embedded in video, `HIDDEN`/`METADATA`
-                // only when the `PICR` overlay owns the cursor.
-                let mut sc = LinuxScreenCastSession::start_for_stream(
-                    mode,
-                    cursor.requested,
-                    cursor.external,
-                    Some(stop_flag.as_ref()),
-                )
-                .map_err(|e| format!("Linux ScreenCast failed: {e}"))?;
+                // Reuse any prestarted portal session (e.g. non-raw Virtual mode) so we never
+                // open a duplicate portal prompt or rotate a restore token twice.
+                let mut sc = match prestarted_session {
+                    Some(sc) => sc,
+                    None => LinuxScreenCastSession::start_for_stream(
+                        mode,
+                        cursor.requested,
+                        cursor.external,
+                        Some(stop_flag.as_ref()),
+                    )
+                    .map_err(|e| format!("Linux ScreenCast failed: {e}"))?,
+                };
                 stats.store_cursor_decision(cursor.finish_linux(&sc));
-                let (sw, sh) = sc.size();
+                let (sw, sh) = if mode == ScreenCastMode::Virtual {
+                    resolve_linux_virtual_stream_dims(sc.reported_size(), sc.size(), requested_dims)
+                } else {
+                    sc.size()
+                };
                 let node_id = sc.node_id();
                 let fd = sc
                     .take_pipewire_fd()
@@ -2138,6 +2417,15 @@ pub(super) fn run_pinned_blocking_encoder(
                     }
                 };
                 if !emit_now {
+                    if let Some(ref mut producer) = auto_static_tiles {
+                        let tile_blocked = wan_hooks.clamp.is_relayed()
+                            || wan_hooks.clamp.video_paused()
+                            || abr.lock().is_ok_and(|g| g.abr().is_stressed(enc_start_us));
+                        producer.poll_and_emit(enc_start_us, tile_blocked, |out| {
+                            crate::tile_lane::nv12_planes_to_rgba(planes, out)
+                                .then_some((planes.width, planes.height))
+                        });
+                    }
                     None
                 } else {
                     synth_capture_seq = synth_capture_seq.wrapping_add(1);
@@ -2286,6 +2574,14 @@ pub(super) fn run_pinned_blocking_encoder(
                     {
                         pw_refine_triggered_us = Some(now_us);
                     }
+                    if let Some(ref mut producer) = auto_static_tiles {
+                        let tile_blocked = wan_hooks.clamp.is_relayed()
+                            || wan_hooks.clamp.video_paused()
+                            || abr.lock().is_ok_and(|g| g.abr().is_stressed(now_us));
+                        producer.poll_and_emit(now_us, tile_blocked, |out| {
+                            encoder.capture_settled_rgba(out)
+                        });
+                    }
                 }
             } else if recovery
                 && !matches!(&encode_attempt, Some(Ok(out)) if out.frame.is_keyframe)
@@ -2343,6 +2639,8 @@ pub(super) fn run_pinned_blocking_encoder(
                         } else {
                             fec_group
                         };
+                        let sent_frame_id = ef.frame_id;
+                        let sent_stream_gen = abr.lock().map_or(1, |g| g.wire_stream_gen());
                         let message = (ef, fec_group, frame_enc_start);
                         let sent = if let Some(media) = &wan_hooks.media_queue {
                             send_with_pressure(&frame_tx, message, &stop_flag, || {
@@ -2355,6 +2653,9 @@ pub(super) fn run_pinned_blocking_encoder(
                         };
                         if !sent {
                             break;
+                        }
+                        if let Some(ref mut producer) = auto_static_tiles {
+                            producer.on_frame_sent(now_us, sent_frame_id, sent_stream_gen);
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                     }
@@ -2463,6 +2764,32 @@ pub(super) fn run_pinned_blocking_encoder(
     }
 }
 
+/// Resolve Linux virtual ScreenCast dimensions: prefer an explicit size reported by the portal,
+/// otherwise honour the viewer's requested virtual display dimensions (rounded down to even
+/// encoder-safe dimensions) before falling back to the portal's default size (R47 L9).
+#[cfg(any(target_os = "linux", test))]
+const fn resolve_linux_virtual_stream_dims(
+    reported_size: Option<(u32, u32)>,
+    fallback_size: (u32, u32),
+    requested_dims: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if let Some((w, h)) = reported_size
+        && w > 0
+        && h > 0
+    {
+        return (w, h);
+    }
+    if let Some((rw, rh)) = requested_dims
+        && rw > 0
+        && rh > 0
+    {
+        let w = if rw < 2 { 2 } else { rw & !1 };
+        let h = if rh < 2 { 2 } else { rh & !1 };
+        return (w, h);
+    }
+    fallback_size
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -2470,9 +2797,33 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        init_encoder_with_p010_fallback, should_reconfigure_vaapi_vbr_bitrate,
-        wait_frame_period_or_input_wake,
+        init_encoder_with_p010_fallback, resolve_linux_virtual_stream_dims,
+        should_reconfigure_vaapi_vbr_bitrate, wait_frame_period_or_input_wake,
     };
+
+    #[test]
+    fn r47_l9_linux_virtual_stream_honours_requested_dims_when_portal_omits_size() {
+        assert_eq!(
+            resolve_linux_virtual_stream_dims(None, (1920, 1080), Some((2160, 1620))),
+            (2160, 1620)
+        );
+        assert_eq!(
+            resolve_linux_virtual_stream_dims(Some((0, 0)), (1920, 1080), Some((2160, 1620))),
+            (2160, 1620)
+        );
+        assert_eq!(
+            resolve_linux_virtual_stream_dims(None, (1920, 1080), Some((2161, 1621))),
+            (2160, 1620)
+        );
+        assert_eq!(
+            resolve_linux_virtual_stream_dims(Some((2560, 1440)), (1920, 1080), Some((2160, 1620))),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_linux_virtual_stream_dims(None, (1920, 1080), None),
+            (1920, 1080)
+        );
+    }
 
     #[test]
     fn p010_encoder_init_failure_falls_back_gracefully_to_nv12() {
@@ -3513,6 +3864,7 @@ mod tests {
         let uw = super::resolve_macos_capture_mode(
             super::HostSourceMode::Display,
             Some((3440, 1440)),
+            None,
             ReceiverVideoCapability::hevc_4k120(),
         );
         assert_eq!((uw.width, uw.height, uw.fps), (3440, 1440, 120));
@@ -3521,6 +3873,7 @@ mod tests {
         let xdr = super::resolve_macos_capture_mode(
             super::HostSourceMode::Display,
             Some((3024, 1964)),
+            None,
             ReceiverVideoCapability::hevc_4k120(),
         );
         assert_eq!((xdr.width, xdr.height), (3024, 1964));
@@ -3529,6 +3882,7 @@ mod tests {
         let five_k = super::resolve_macos_capture_mode(
             super::HostSourceMode::Display,
             Some((5120, 2880)),
+            None,
             ReceiverVideoCapability::hevc_4k120(),
         );
         assert_eq!((five_k.width, five_k.height), (3840, 2160));
@@ -3537,20 +3891,147 @@ mod tests {
         let phone = super::resolve_macos_capture_mode(
             super::HostSourceMode::Display,
             Some((3440, 1440)),
+            None,
             ReceiverVideoCapability::hevc_1080p60(),
         );
         assert_eq!((phone.width, phone.height, phone.fps), (1920, 802, 60));
 
-        // Synthetic, Virtual, and headless Display fallback keep 1920x1080.
-        for (src, px) in [
-            (super::HostSourceMode::Display, None),
-            (super::HostSourceMode::Display, Some((0, 0))),
-            (super::HostSourceMode::Synthetic, Some((3440, 1440))),
-            (super::HostSourceMode::Virtual, Some((3440, 1440))),
+        // Virtual display NEVER mistakes ReceiverVideoCapability ceilings (3840x2160@60 or @120)
+        // for requested display dimensions when `requested_dims` is `None`.
+        let virt_cap60 = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            Some((3440, 1440)),
+            None,
+            ReceiverVideoCapability::hevc_4k60(),
+        );
+        assert_eq!(
+            (virt_cap60.width, virt_cap60.height, virt_cap60.fps),
+            (1920, 1080, 60)
+        );
+        let virt_cap120 = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            Some((3440, 1440)),
+            None,
+            ReceiverVideoCapability::hevc_4k120(),
+        );
+        assert_eq!(
+            (virt_cap120.width, virt_cap120.height, virt_cap120.fps),
+            (1920, 1080, 120)
+        );
+
+        // Explicit 4K request with 4K120 cap yields 3840x2160@120.
+        let virt_4k120 = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            Some((3440, 1440)),
+            Some((3840, 2160)),
+            ReceiverVideoCapability::hevc_4k120(),
+        );
+        assert_eq!(
+            (virt_4k120.width, virt_4k120.height, virt_4k120.fps),
+            (3840, 2160, 120)
+        );
+
+        // Explicit iPad landscape `2160x1620` and portrait `1620x2160` requests stay 1:1 HiDPI.
+        let ipad_virt = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            Some((3440, 1440)),
+            Some((2160, 1620)),
+            ReceiverVideoCapability::hevc_4k60(),
+        );
+        assert_eq!(
+            (ipad_virt.width, ipad_virt.height, ipad_virt.fps),
+            (2160, 1620, 60)
+        );
+        assert_eq!(
+            crate::capture_loop::resolve_virtual_display_geometry(
+                ipad_virt.width,
+                ipad_virt.height
+            ),
+            (true, 1080, 810, 2000)
+        );
+
+        let ipad_portrait = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            Some((3440, 1440)),
+            Some((1620, 2160)),
+            ReceiverVideoCapability::hevc_4k60(),
+        );
+        assert_eq!(
+            (ipad_portrait.width, ipad_portrait.height, ipad_portrait.fps),
+            (1620, 2160, 60)
+        );
+        assert_eq!(
+            crate::capture_loop::resolve_virtual_display_geometry(
+                ipad_portrait.width,
+                ipad_portrait.height
+            ),
+            (true, 810, 1080, 2000)
+        );
+
+        // Explicit 4K request still clamps strictly against a 1080p60 receiver decoder ceiling.
+        let clamped_virt = super::resolve_macos_capture_mode(
+            super::HostSourceMode::Virtual,
+            None,
+            Some((3840, 2160)),
+            ReceiverVideoCapability::hevc_1080p60(),
+        );
+        assert_eq!(
+            (clamped_virt.width, clamped_virt.height, clamped_virt.fps),
+            (1920, 1080, 60)
+        );
+
+        // Synthetic, unspecified Virtual, and headless Display fallback keep 1920x1080.
+        for (src, px, req) in [
+            (super::HostSourceMode::Display, None, None),
+            (super::HostSourceMode::Display, Some((0, 0)), None),
+            (
+                super::HostSourceMode::Synthetic,
+                Some((3440, 1440)),
+                Some((2160, 1620)),
+            ),
+            (super::HostSourceMode::Virtual, Some((3440, 1440)), None),
         ] {
-            let m =
-                super::resolve_macos_capture_mode(src, px, ReceiverVideoCapability::hevc_4k120());
-            assert_eq!((m.width, m.height), (1920, 1080), "src={src:?} px={px:?}");
+            let m = super::resolve_macos_capture_mode(
+                src,
+                px,
+                req,
+                ReceiverVideoCapability::hevc_4k120(),
+            );
+            assert_eq!(
+                (m.width, m.height),
+                (1920, 1080),
+                "src={src:?} px={px:?} req={req:?}"
+            );
         }
+    }
+
+    #[test]
+    fn virtual_display_bounds_refresh_policy_retries_fast_when_missing() {
+        assert!(!super::is_valid_display_bounds(
+            super::INVALIDATED_DISPLAY_BOUNDS
+        ));
+        assert!(super::is_valid_display_bounds(
+            plugged_in_platform::DisplayBounds {
+                x: 3440.0,
+                y: 0.0,
+                width: 1080.0,
+                height: 810.0,
+            }
+        ));
+        // Missing bounds retry at 50 ms cadence.
+        assert!(!super::should_refresh_virtual_display_bounds(
+            false, false, 49_999
+        ));
+        assert!(super::should_refresh_virtual_display_bounds(
+            false, false, 50_000
+        ));
+        // Ready bounds refresh on dimension change or every 500 ms.
+        assert!(super::should_refresh_virtual_display_bounds(true, true, 0));
+        assert!(!super::should_refresh_virtual_display_bounds(
+            true, false, 499_999
+        ));
+        assert!(super::should_refresh_virtual_display_bounds(
+            true, false, 500_000
+        ));
     }
 }

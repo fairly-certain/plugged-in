@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use plugged_in_media::{
-    EncodedFrame, SliceConfig, VIDEO_SLICE_HDR_LEN, VideoSliceHeader,
-    slice_encoded_frame_cb_with_ext, uses_deferred_parity,
+    EncodedFrame, SliceConfig, VIDEO_SLICE_HDR_LEN, VideoSliceHeader, uses_deferred_parity,
 };
 use plugged_in_transport::{PathKind, TransportError, TransportSession};
 
@@ -1069,6 +1068,36 @@ pub(crate) async fn send_scheduled_with_retx<S: TransportSession>(
     audio: Option<&crate::audio::AudioGrant>,
     retx: Option<(&std::sync::Mutex<SliceRetxCache>, u32)>,
 ) -> Result<SlicedSendReport, FrameSendError> {
+    send_scheduled_with_retx_and_flags(
+        session,
+        frame,
+        max_dgram,
+        fec_group_size,
+        include_ext_meta,
+        strided_fec,
+        target_bitrate_kbps,
+        audio,
+        retx,
+        0,
+    )
+    .await
+}
+
+/// [`send_scheduled_with_retx`] with caller-supplied wire slice flags (e.g.
+/// `FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_scheduled_with_retx_and_flags<S: TransportSession>(
+    session: &S,
+    frame: &EncodedFrame,
+    max_dgram: usize,
+    fec_group_size: usize,
+    include_ext_meta: bool,
+    strided_fec: bool,
+    target_bitrate_kbps: Option<u32>,
+    audio: Option<&crate::audio::AudioGrant>,
+    retx: Option<(&std::sync::Mutex<SliceRetxCache>, u32)>,
+    slice_flags: u16,
+) -> Result<SlicedSendReport, FrameSendError> {
     let frame_deadline = Instant::now() + frame_send_budget(frame, target_bitrate_kbps);
     let clamped_dgram = max_dgram.saturating_sub(16).max(VIDEO_SLICE_HDR_LEN + 64);
     let max_payload = clamped_dgram - VIDEO_SLICE_HDR_LEN;
@@ -1103,75 +1132,83 @@ pub(crate) async fn send_scheduled_with_retx<S: TransportSession>(
     let mut retx_data_count: u16 = 0;
     let mut retx_bytes: usize = 0;
     let mut retx_slices: Vec<(u16, Bytes)> = Vec::new();
-    slice_encoded_frame_cb_with_ext(frame, max_dgram, slice_cfg, include_ext_meta, |slice| {
-        if aborted.is_some() {
-            return;
-        }
-        if Instant::now() >= frame_deadline {
-            aborted = Some(FrameSendError::Backpressure);
-            return;
-        }
-        let decoded_hdr = if !checked_pacing || retx_collect || fec_group_size > 0 {
-            VideoSliceHeader::decode(&slice)
-        } else {
-            None
-        };
-        if !checked_pacing {
-            checked_pacing = true;
-            if let Some(hdr) = decoded_hdr {
-                let fec_slices = usize::from(hdr.fec_slices);
-                let total_slices = usize::from(hdr.data_slices) + fec_slices;
-                pacing_plan = compute_tx_pacing_plan(
-                    max_dgram,
-                    total_slices,
-                    fec_slices,
-                    target_bitrate_kbps,
-                );
+    plugged_in_media::slice_encoded_frame_cb_with_flags(
+        frame,
+        max_dgram,
+        slice_cfg,
+        include_ext_meta,
+        slice_flags,
+        |slice| {
+            if aborted.is_some() {
+                return;
             }
-        }
-        slice_count = slice_count.saturating_add(1);
-        wire_with_fec_bytes =
-            wire_with_fec_bytes.saturating_add(slice.len().min(u32::MAX as usize) as u32);
-        if retx_collect
-            && let Some(hdr) = decoded_hdr
-            && !hdr.is_parity()
-        {
-            retx_data_count = hdr.data_slices;
-            retx_bytes = retx_bytes.saturating_add(slice.len());
-            if retx_bytes > SLICE_RETX_MAX_BYTES {
-                retx_collect = false;
-                retx_slices.clear();
+            if Instant::now() >= frame_deadline {
+                aborted = Some(FrameSendError::Backpressure);
+                return;
+            }
+            let decoded_hdr = if !checked_pacing || retx_collect || fec_group_size > 0 {
+                VideoSliceHeader::decode(&slice)
             } else {
-                retx_slices.push((hdr.slice_idx, slice.clone()));
+                None
+            };
+            if !checked_pacing {
+                checked_pacing = true;
+                if let Some(hdr) = decoded_hdr {
+                    let fec_slices = usize::from(hdr.fec_slices);
+                    let total_slices = usize::from(hdr.data_slices) + fec_slices;
+                    pacing_plan = compute_tx_pacing_plan(
+                        max_dgram,
+                        total_slices,
+                        fec_slices,
+                        target_bitrate_kbps,
+                    );
+                }
             }
-        }
-        if fec_group_size > 0
-            && let Some(hdr) = decoded_hdr
-            && uses_deferred_parity(frame.is_keyframe, hdr.data_slices, hdr.fec_slices)
-            && hdr.is_parity()
-        {
-            deferred_parity.push(slice);
-            return;
-        }
-        if let Some(grant) = audio {
-            grant.drain(session);
-        }
-        // When sub-millisecond WAN TX pacing is active, transmit at most the initial burst
-        // inline and pace the remaining bursts in the async loop below.
-        let allow_inline = pacing_plan.is_none_or(|(burst_slices, _)| sent_in_cb < burst_slices);
-        if allow_inline
-            && pending.is_empty()
-            && session.datagram_send_buffer_space() >= slice.len() + SEND_BUFFER_HEADROOM
-        {
-            if let Err(e) = session.send_raw_datagram(slice) {
-                aborted = Some(classify_send_error(session, &e));
+            slice_count = slice_count.saturating_add(1);
+            wire_with_fec_bytes =
+                wire_with_fec_bytes.saturating_add(slice.len().min(u32::MAX as usize) as u32);
+            if retx_collect
+                && let Some(hdr) = decoded_hdr
+                && !hdr.is_parity()
+            {
+                retx_data_count = hdr.data_slices;
+                retx_bytes = retx_bytes.saturating_add(slice.len());
+                if retx_bytes > SLICE_RETX_MAX_BYTES {
+                    retx_collect = false;
+                    retx_slices.clear();
+                } else {
+                    retx_slices.push((hdr.slice_idx, slice.clone()));
+                }
+            }
+            if fec_group_size > 0
+                && let Some(hdr) = decoded_hdr
+                && uses_deferred_parity(frame.is_keyframe, hdr.data_slices, hdr.fec_slices)
+                && hdr.is_parity()
+            {
+                deferred_parity.push(slice);
+                return;
+            }
+            if let Some(grant) = audio {
+                grant.drain(session);
+            }
+            // When sub-millisecond WAN TX pacing is active, transmit at most the initial burst
+            // inline and pace the remaining bursts in the async loop below.
+            let allow_inline =
+                pacing_plan.is_none_or(|(burst_slices, _)| sent_in_cb < burst_slices);
+            if allow_inline
+                && pending.is_empty()
+                && session.datagram_send_buffer_space() >= slice.len() + SEND_BUFFER_HEADROOM
+            {
+                if let Err(e) = session.send_raw_datagram(slice) {
+                    aborted = Some(classify_send_error(session, &e));
+                } else {
+                    sent_in_cb += 1;
+                }
             } else {
-                sent_in_cb += 1;
+                pending.push(slice);
             }
-        } else {
-            pending.push(slice);
-        }
-    });
+        },
+    );
     if let Some(err) = aborted {
         return Err(err);
     }

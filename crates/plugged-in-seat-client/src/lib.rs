@@ -80,6 +80,12 @@ pub struct PrepareScreenViewerParams {
     pub media_candidates: Vec<CandidateAddr>,
     /// Optional receiver display/decoder frame-rate ceiling (e.g. `Some(120)` on ProMotion/desktop).
     pub max_fps: Option<u32>,
+    /// Optional explicit virtual display width requested by the viewer.
+    pub requested_width: Option<u32>,
+    /// Optional explicit virtual display height requested by the viewer.
+    pub requested_height: Option<u32>,
+    /// Optional delegated viewer HEVC chroma/bit-depth capabilities.
+    pub video_chroma: Option<plugged_in_protocol::VideoChromaCapabilities>,
 }
 
 fn version_skew(message: String) -> SeatClientError {
@@ -272,6 +278,9 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
+            video_chroma: None,
         })
     }
 
@@ -297,6 +306,9 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             control_candidates,
             media_candidates,
             max_fps,
+            requested_width,
+            requested_height,
+            video_chroma,
         } = params;
         let expected_node = viewer_node_id.clone();
         let expected_media = viewer_media_node_id.clone();
@@ -314,6 +326,9 @@ pub trait SeatClient: Send + Sync + std::fmt::Debug {
             control_candidates,
             media_candidates,
             max_fps,
+            requested_width,
+            requested_height,
+            video_chroma,
         };
         let offer = match self.request(&req)? {
             SeatResponse::ScreenOffer { offer } => offer,
@@ -749,6 +764,9 @@ impl SeatClient for FakeSeatClient {
                 control_candidates,
                 media_candidates,
                 max_fps,
+                requested_width,
+                requested_height,
+                video_chroma,
                 ..
             } => {
                 if max_fps.is_some_and(|fps| fps == 0 || fps > 240) {
@@ -756,6 +774,16 @@ impl SeatClient for FakeSeatClient {
                         code: "invalid_request".into(),
                         message: "screen max_fps must be between 1 and 240 when specified".into(),
                     });
+                }
+                match (requested_width, requested_height) {
+                    (Some(w), Some(h)) if (320..=7680).contains(w) && (240..=4320).contains(h) => {}
+                    (None, None) => {}
+                    _ => {
+                        return Ok(SeatResponse::Error {
+                            code: "invalid_request".into(),
+                            message: "screen requested_width/requested_height must both be set within 320..=7680 x 240..=4320".into(),
+                        });
+                    }
                 }
                 let permissions = permissions.unwrap_or(if *allow_input {
                     ScreenPermission::Interactive
@@ -790,8 +818,10 @@ impl SeatClient for FakeSeatClient {
                     iroh: None,
                     relay: None,
                     max_fps: *max_fps,
+                    requested_width: *requested_width,
+                    requested_height: *requested_height,
                     pifs_capabilities: None,
-                    video_chroma: None,
+                    video_chroma: *video_chroma,
                     allow_mic: None,
                     allow_camera: None,
                 };
@@ -955,6 +985,8 @@ mod tests {
             iroh: None,
             relay: None,
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
             pifs_capabilities: None,
             video_chroma: None,
             allow_mic: None,
@@ -977,6 +1009,9 @@ mod tests {
             control_candidates: Vec::new(),
             media_candidates: Vec::new(),
             max_fps: None,
+            requested_width: None,
+            requested_height: None,
+            video_chroma: None,
         }
     }
 

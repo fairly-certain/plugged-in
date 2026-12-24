@@ -33,6 +33,7 @@ pub use viewer::{
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(test)]
 use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::{
     INPUT_EVENT_WIRE_LEN, InputEvent, InputKind, ScrollPhase, unpack_gesture_code,
@@ -221,11 +222,6 @@ pub(crate) fn send_pinned_input_datagram<S: TransportSession>(session: &S, ev: &
     for _ in 0..copies {
         let _ = session.send_raw_datagram(pkt.clone());
     }
-}
-
-pub(crate) fn send_pinned_release_all<S: TransportSession>(session: &S) {
-    let ev = InputEvent::new(0, now_monotonic_us(), InputKind::ReleaseAll, 0, 0, 0);
-    send_pinned_input_datagram(session, &ev);
 }
 
 /// Teardown join budget for the viewer's `plugged-in-pinned-decoder` thread (F-13).
@@ -1155,10 +1151,15 @@ mod tests {
             high_entropy_synthetic: false,
             vt_data_rate_limits_mode: VtDataRateLimitsMode::Default,
             receiver_video_capability: None,
+            requested_width: None,
+            requested_height: None,
             pixel_format: None,
             diagnostics_stress: false,
             relay_clamp: None,
             iroh_rig: None,
+            portal: None,
+            static_tile_rx: None,
+            gdr_loss_recovery: false,
         }
     }
 

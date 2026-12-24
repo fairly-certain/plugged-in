@@ -198,10 +198,15 @@ fn host_cfg(
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        requested_width: None,
+        requested_height: None,
         pixel_format: None,
         relay_clamp: None,
         iroh_rig: None,
         diagnostics_stress: true,
+        portal: None,
+        static_tile_rx: None,
+        gdr_loss_recovery: false,
     }
 }
 

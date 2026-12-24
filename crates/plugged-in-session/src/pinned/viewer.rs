@@ -34,7 +34,7 @@ use super::{
     AbandonedWorker, BoundedJoin, PINNED_BULK_WORKLOAD_OFFER_ID, PINNED_VIEWER_DIAL_DEADLINE,
     VIEWER_DECODER_JOIN_BUDGET, VIEWER_THREAD_JOIN_BUDGET, accept_pinned_leg,
     dial_pinned_leg_with_scope_ids, expected_bulk_workload_sha256_hex, hex_lower,
-    join_bounded_async, join_bounded_blocking, send_pinned_input_datagram, send_pinned_release_all,
+    join_bounded_async, join_bounded_blocking, send_pinned_input_datagram,
 };
 use crate::binding::{
     BindLegRole, EarlyViewerData, SingleUseBindSlot, absorb_post_bind_datagram, with_viewer_ready,
@@ -451,6 +451,18 @@ pub struct PinnedViewerConfig {
     pub expires_at_unix_s: u64,
     /// Optional negotiated video pixel format (`None` defaults to `PixelFormat::Nv12`).
     pub pixel_format: Option<PixelFormat>,
+    /// Optional zero-reencode [`crate::portal::PortalFrameTap`] receiving reassembled 1st-gen
+    /// [`EncodedFrame`]s before decode submission.
+    pub portal_tap: Option<Arc<crate::portal::PortalFrameTap>>,
+    /// Optional [`crate::portal::PortalReceiverSink`] opting into `MAGIC_PRTL`, decoding
+    /// `MAGIC_PRCT` layout updates, and reassembling `MAGIC_PVID` 1st-generation portal frames.
+    pub portal_receiver: Option<Arc<dyn crate::portal::PortalReceiverSink>>,
+    /// Optional [`crate::tile_lane::StaticTileReceiverSink`] opting into `MAGIC_RTIL` and
+    /// receiving decoded lossless RGBA dirty-tile patches over the `VI` bulk lane.
+    pub static_tile_receiver: Option<Arc<dyn crate::tile_lane::StaticTileReceiverSink>>,
+    /// Opt-in flag for bilateral `MAGIC_GDR1` Gradual Decoder Refresh loss recovery negotiation.
+    /// Defaults to `false` (fail closed to IDR).
+    pub gdr_loss_recovery: bool,
 }
 
 impl fmt::Debug for PinnedViewerConfig {
@@ -471,6 +483,13 @@ impl fmt::Debug for PinnedViewerConfig {
             .field("has_network", &self.network.is_some())
             .field("bulk_expected_bytes", &self.bulk_expected_bytes)
             .field("has_bulk_stats", &self.bulk_stats.is_some())
+            .field("has_portal_tap", &self.portal_tap.is_some())
+            .field("has_portal_receiver", &self.portal_receiver.is_some())
+            .field(
+                "has_static_tile_receiver",
+                &self.static_tile_receiver.is_some(),
+            )
+            .field("gdr_loss_recovery", &self.gdr_loss_recovery)
             .finish_non_exhaustive()
     }
 }
@@ -604,6 +623,10 @@ impl PinnedViewerConfig {
             iroh,
             expires_at_unix_s: grant.expires_at_unix_s,
             pixel_format: grant.negotiated_chroma.map(PixelFormat::from),
+            portal_tap: None,
+            portal_receiver: None,
+            static_tile_receiver: None,
+            gdr_loss_recovery: false,
         })
     }
 
@@ -611,6 +634,59 @@ impl PinnedViewerConfig {
     #[must_use]
     pub fn with_pixel_format(mut self, pixel_format: PixelFormat) -> Self {
         self.pixel_format = Some(pixel_format);
+        self
+    }
+
+    /// Opt-in runtime composition hook attaching a zero-reencode
+    /// [`crate::portal::PortalFrameTap`] receiving reassembled 1st-gen frames before decode
+    /// submission and wiring upstream keyframe requests into `VACK`.
+    ///
+    /// Wired by the multi-hop coordinator / FFI layer (`PluggedInViewerSession` / Apple FFI);
+    /// defaults to `None` (fail-closed off) for ordinary single-hop sessions.
+    #[must_use]
+    pub fn with_portal_tap(mut self, tap: Arc<crate::portal::PortalFrameTap>) -> Self {
+        self.portal_tap = Some(tap);
+        self
+    }
+
+    /// Opt-in runtime composition hook attaching a [`crate::portal::PortalReceiverSink`] to
+    /// negotiate `MAGIC_PRTL`, receive `MAGIC_PRCT` portal layout updates (echoing `MAGIC_PRCA`),
+    /// and reassemble `MAGIC_PVID` 1st-generation portal frames.
+    ///
+    /// Wired by the multi-hop coordinator / FFI layer (`PluggedInViewerSession` / Apple FFI);
+    /// defaults to `None` (fail-closed off) for ordinary single-hop sessions.
+    #[must_use]
+    pub fn with_portal_receiver(
+        mut self,
+        receiver: Arc<dyn crate::portal::PortalReceiverSink>,
+    ) -> Self {
+        self.portal_receiver = Some(receiver);
+        self
+    }
+
+    /// Opt-in runtime composition hook attaching a [`crate::tile_lane::StaticTileReceiverSink`]
+    /// to negotiate `MAGIC_RTIL` and receive decoded lossless RGBA dirty-tile patches over the
+    /// `VI` bulk lane.
+    ///
+    /// Wired by the multi-hop coordinator / FFI layer (`PluggedInViewerSession` / Apple FFI);
+    /// defaults to `None` (fail-closed off) for ordinary single-hop sessions.
+    #[must_use]
+    pub fn with_static_tile_receiver(
+        mut self,
+        receiver: Arc<dyn crate::tile_lane::StaticTileReceiverSink>,
+    ) -> Self {
+        self.static_tile_receiver = Some(receiver);
+        self
+    }
+
+    /// Opt-in hook enabling bilateral `MAGIC_GDR1` Gradual Decoder Refresh loss recovery
+    /// negotiation (fail-closed `false` by default for ordinary single-hop sessions).
+    ///
+    /// The viewer only advertises `MAGIC_GDR1` when `enabled` is `true`, and activates
+    /// `FrameReassembler::set_gdr_enabled(true)` only after the host echoes `MAGIC_GDR1`.
+    #[must_use]
+    pub fn with_gdr_loss_recovery(mut self, enabled: bool) -> Self {
+        self.gdr_loss_recovery = enabled;
         self
     }
 
@@ -685,6 +761,14 @@ enum PinnedViewerCommand {
     /// Send a `PTXF` text-commit fence datagram before queued disruptive HID input.
     SendTextFence(u64),
     ForceKeyframe,
+    /// Mark a portal stream needing a keyframe and transmit `MAGIC_PKFR` on `VO`.
+    RequestPortalKeyframe {
+        stream_id: u8,
+        stream_gen: u32,
+    },
+    /// Signal that the attached [`crate::portal::PortalReceiverSink`] became ready so the viewer
+    /// loop advertises `MAGIC_PRTL` immediately.
+    PortalReady,
     /// Update the host's live quality preset (`Auto` / `CrispText` / `LowLatencyMotion`).
     SetQualityPreset(plugged_in_protocol::QualityPreset),
     /// Compositor/vsync confirmation `(frame_id, present_ts_us)`.
@@ -767,6 +851,7 @@ struct PinnedViewerShutdownGuard {
     tx: tokio::sync::mpsc::UnboundedSender<PinnedViewerCommand>,
     allow_input: bool,
     direct_input: Arc<DirectInputState>,
+    text_state: Arc<Mutex<TextCommitChannelState>>,
     mic_revoke: Option<crate::audio::uplink::MicDrainer>,
     camera_revoke: Option<crate::camera::uplink::CameraDrainer>,
     active_presentation: Arc<AtomicBool>,
@@ -782,6 +867,13 @@ const VIEWER_GUARD_KEY_LOCK_BUDGET: Duration = Duration::from_millis(50);
 
 impl Drop for PinnedViewerShutdownGuard {
     fn drop(&mut self) {
+        // Close text-commit admission synchronously before revoking media uplinks or issuing
+        // final `ReleaseAll` so a racing `PTXA`-driven `PITX` can never transmit after release
+        // when the last viewer handle is dropped without calling `shutdown()`.
+        self.text_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_shutdown();
         // Synchronously revoke any uplink mic grant before waiting on input release or
         // the viewer event loop so `mic_tx_task` stops transmitting immediately.
         if let Some(m) = &self.mic_revoke {
@@ -908,24 +1000,31 @@ const fn viewer_seq_is_strictly_newer(candidate: u64, baseline: u64) -> bool {
 
 #[inline]
 const fn is_discrete_input_kind(kind: InputKind) -> bool {
-    matches!(
-        kind,
-        InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton | InputKind::ReleaseAll
-    )
+    crate::is_discrete_input_kind(kind)
 }
 
-fn encode_pinned_key_state_snapshot(snapshot: &KeyStateSnapshot) -> Bytes {
-    let mut wire = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
-    snapshot.encode_datagram(&mut wire);
-    Bytes::copy_from_slice(&wire)
+fn encode_pinned_key_state_snapshot_with_epoch(
+    snapshot: &KeyStateSnapshot,
+    order_epoch: u32,
+) -> Bytes {
+    if order_epoch != 0 {
+        let mut wire = [0u8; plugged_in_protocol::KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN];
+        snapshot.encode_datagram_with_epoch(order_epoch, &mut wire);
+        Bytes::copy_from_slice(&wire)
+    } else {
+        let mut wire = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+        snapshot.encode_datagram(&mut wire);
+        Bytes::copy_from_slice(&wire)
+    }
 }
 
-fn send_pinned_key_state_snapshot<S: TransportSession>(
+fn send_pinned_key_state_snapshot_with_epoch<S: TransportSession>(
     session: &S,
     snapshot: &KeyStateSnapshot,
+    order_epoch: u32,
     copies: usize,
 ) {
-    let pkt = encode_pinned_key_state_snapshot(snapshot);
+    let pkt = encode_pinned_key_state_snapshot_with_epoch(snapshot, order_epoch);
     for _ in 0..copies {
         let _ = session.send_raw_datagram(pkt.clone());
     }
@@ -958,6 +1057,9 @@ struct ViewerKeyTracker {
     /// Bounded empty-state heartbeat tail (6 x 200 ms = 1.2 s) emitted after releasing to 0 held
     /// inputs so losing the initial release + 2x empty `PIKS` burst heals on the next heartbeat.
     empty_tail_ticks_remaining: u8,
+    /// Monotonic non-zero discrete transition order epoch stamped onto viewer-emitted discrete
+    /// `InputEvent`s so delayed unsequenced (`seq == 0`) releases cannot overwrite newer presses.
+    order_epoch: u32,
 }
 
 impl Default for ViewerKeyTracker {
@@ -970,17 +1072,70 @@ impl Default for ViewerKeyTracker {
             last_button_seq: [0; 16],
             last_release_all_seq: 0,
             empty_tail_ticks_remaining: 0,
+            order_epoch: 0,
         }
     }
 }
 
 impl ViewerKeyTracker {
+    #[inline]
+    fn current_order_epoch(&self) -> u32 {
+        self.order_epoch
+    }
+
+    #[inline]
+    fn next_order_epoch(&mut self) -> u32 {
+        let next = self.order_epoch.wrapping_add(1);
+        self.order_epoch = if next == 0 { 1 } else { next };
+        self.order_epoch
+    }
+
+    /// Stamp a viewer-monotonic discrete order epoch onto a discrete `InputEvent` (including
+    /// events carrying a caller focus `epoch`, which pinned screen-share input does not use).
+    /// If the caller explicitly set `INPUT_FLAG_DISCRETE_ORDER_EPOCH` with a strictly newer
+    /// non-zero epoch, the tracker synchronises up to it so subsequent events stay strictly
+    /// monotonic; otherwise a fresh monotonic epoch is allocated.
+    fn stamp_discrete_wire_event(&mut self, ev: &InputEvent) -> InputEvent {
+        let mut wire_ev = *ev;
+        if matches!(
+            wire_ev.kind,
+            InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton | InputKind::ReleaseAll
+        ) {
+            let already_stamped =
+                (wire_ev.flags & plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH) != 0
+                    && wire_ev.epoch != 0;
+            if already_stamped
+                && (self.order_epoch == 0
+                    || (wire_ev.epoch.wrapping_sub(self.order_epoch) as i32) > 0)
+            {
+                self.order_epoch = wire_ev.epoch;
+            } else {
+                let epoch = self.next_order_epoch();
+                wire_ev.flags |= plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH;
+                wire_ev.epoch = epoch;
+            }
+        }
+        wire_ev
+    }
     fn current_snapshot(&self) -> Option<KeyStateSnapshot> {
-        (self.last_seq != 0).then_some(KeyStateSnapshot::new(
-            self.last_seq,
-            self.held_keys,
-            self.held_buttons,
-        ))
+        self.current_snapshot_with_epoch(false)
+    }
+
+    fn current_snapshot_with_epoch(
+        &self,
+        allow_unsequenced_epoch: bool,
+    ) -> Option<KeyStateSnapshot> {
+        if self.last_seq != 0 {
+            Some(KeyStateSnapshot::new(
+                self.last_seq,
+                self.held_keys,
+                self.held_buttons,
+            ))
+        } else if allow_unsequenced_epoch && self.order_epoch != 0 {
+            Some(KeyStateSnapshot::new(0, self.held_keys, self.held_buttons))
+        } else {
+            None
+        }
     }
 
     fn note_global_seq(&mut self, seq: u64) {
@@ -1102,13 +1257,22 @@ impl ViewerKeyTracker {
 
     /// Return a periodic heartbeat snapshot while at least one key/button is held, OR for the
     /// bounded empty-state tail window immediately after transitioning to zero held inputs.
+    #[cfg(test)]
     fn periodic_snapshot(&mut self) -> Option<KeyStateSnapshot> {
+        self.periodic_snapshot_with_epoch(false)
+    }
+
+    fn periodic_snapshot_with_epoch(
+        &mut self,
+        allow_unsequenced_epoch: bool,
+    ) -> Option<KeyStateSnapshot> {
         if !self.held_keys.is_empty() || self.held_buttons != 0 {
-            return self.current_snapshot();
+            return self.current_snapshot_with_epoch(allow_unsequenced_epoch);
         }
         if self.empty_tail_ticks_remaining > 0 {
+            let snap = self.current_snapshot_with_epoch(allow_unsequenced_epoch)?;
             self.empty_tail_ticks_remaining -= 1;
-            return self.current_snapshot();
+            return Some(snap);
         }
         None
     }
@@ -1165,6 +1329,25 @@ struct DirectInputState {
     /// trace writer is attached.
     telemetry_has_writer: bool,
     key_tracker: Mutex<ViewerKeyTracker>,
+    portal_enabled: bool,
+    portal_relay_clamp: Option<Arc<crate::relay_clamp::RelayClampGovernor>>,
+    /// Packed `(seq << 1) | (suspended as u64)` desired viewer-side portal relay state (`0` = no
+    /// transition sent yet / direct).
+    portal_prsp_desired: AtomicU64,
+    /// Packed `(seq << 1) | (suspended as u64)` last transition acknowledged by host `MAGIC_PRSA`.
+    portal_prsp_acked: AtomicU64,
+    /// `true` once the current host connection has sent `MAGIC_PRTL` or a valid `MAGIC_PRCT`,
+    /// proving it understands `MAGIC_PRSP`/`MAGIC_PRSA`. Reset on disconnect / replacement so
+    /// legacy non-portal hosts never stall input during relay.
+    portal_host_negotiated: AtomicBool,
+    /// `true` once the current host connection has sent `MAGIC_PIKE`, proving it understands
+    /// 50-byte epoch-tagged `MAGIC_PIKS` snapshots (including `seq == 0`). When `false`, the
+    /// viewer emits legacy 46-byte `PIKS` frames for full backward compatibility.
+    piks_epoch_negotiated: Arc<AtomicBool>,
+    /// Lock-free mirror of `ViewerKeyTracker::order_epoch` stamped onto `MouseAbs` moves so
+    /// host focus transitions fence in-flight delayed unsequenced keypresses without acquiring
+    /// `key_tracker` or allocating on the pointer hot path.
+    current_order_epoch: AtomicU32,
 }
 
 impl DirectInputState {
@@ -1178,7 +1361,181 @@ impl DirectInputState {
             telemetry: Arc::downgrade(telemetry),
             telemetry_has_writer: telemetry.has_writer(),
             key_tracker: Mutex::new(ViewerKeyTracker::default()),
+            portal_enabled: false,
+            portal_relay_clamp: None,
+            portal_prsp_desired: AtomicU64::new(0),
+            portal_prsp_acked: AtomicU64::new(0),
+            portal_host_negotiated: AtomicBool::new(false),
+            piks_epoch_negotiated: Arc::new(AtomicBool::new(false)),
+            current_order_epoch: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    fn set_piks_epoch_negotiated(&self, negotiated: bool) {
+        self.piks_epoch_negotiated
+            .store(negotiated, Ordering::Release);
+    }
+
+    #[inline]
+    fn piks_epoch_negotiated(&self) -> bool {
+        self.piks_epoch_negotiated.load(Ordering::Acquire)
+    }
+
+    /// Transition `piks_epoch_negotiated` to `true` upon receiving `MAGIC_PIKE` and immediately
+    /// emit a reconciliation 50-byte `PIKS` burst if discrete unsequenced/sequenced input
+    /// already occurred before negotiation finished (H3).
+    fn on_piks_epoch_negotiated<S: TransportSession>(&self, control: &S) {
+        let was = self.piks_epoch_negotiated.swap(true, Ordering::AcqRel);
+        if was {
+            return;
+        }
+        let mut tracker = self
+            .key_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let snap_epoch = tracker.current_order_epoch();
+        if snap_epoch == 0 {
+            return;
+        }
+        if tracker.held_keys.is_empty() && tracker.held_buttons == 0 {
+            tracker.empty_tail_ticks_remaining = PINNED_EMPTY_SNAPSHOT_TAIL_TICKS;
+        }
+        if let Some(snapshot) = tracker.current_snapshot_with_epoch(true) {
+            send_pinned_key_state_snapshot_with_epoch(control, &snapshot, snap_epoch, 2);
+        }
+    }
+
+    #[inline]
+    fn set_portal_host_negotiated(&self, negotiated: bool) {
+        if !self.portal_enabled {
+            return;
+        }
+        self.portal_host_negotiated
+            .store(negotiated, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_portal_host_negotiated(&self) -> bool {
+        self.portal_enabled && self.portal_host_negotiated.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn transition_portal_relay(&self, suspended: bool) -> (bool, u64) {
+        if !self.portal_enabled {
+            return (false, 0);
+        }
+        let target_bit = u64::from(suspended);
+        let mut cur = self.portal_prsp_desired.load(Ordering::Acquire);
+        loop {
+            let cur_seq = cur >> 1;
+            let cur_suspended = (cur & 1) != 0;
+            if cur_seq > 0 && cur_suspended == suspended {
+                return (false, cur_seq);
+            }
+            let new_seq = cur_seq.min(crate::portal::PRSP_MAX_SEQ - 1) + 1;
+            let next = (new_seq << 1) | target_bit;
+            match self.portal_prsp_desired.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return (true, new_seq),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn portal_prsp_state(&self) -> (bool, u64) {
+        let desired = self.portal_prsp_desired.load(Ordering::Acquire);
+        ((desired & 1) != 0, desired >> 1)
+    }
+
+    #[inline]
+    fn is_portal_prsp_acked(&self) -> bool {
+        let desired = self.portal_prsp_desired.load(Ordering::Acquire);
+        desired == 0 || self.portal_prsp_acked.load(Ordering::Acquire) == desired
+    }
+
+    #[inline]
+    fn is_portal_relay_awaiting_ack(&self) -> bool {
+        self.portal_enabled
+            && self.portal_host_negotiated.load(Ordering::Acquire)
+            && !self.is_portal_prsp_acked()
+    }
+
+    #[inline]
+    fn ack_portal_prsp(&self, suspended: bool, seq: u64) -> bool {
+        if !self.portal_enabled || seq == 0 || seq > crate::portal::PRSP_MAX_SEQ {
+            return false;
+        }
+        let ack_packed = (seq << 1) | u64::from(suspended);
+        let desired = self.portal_prsp_desired.load(Ordering::Acquire);
+        if desired != 0 && ack_packed == desired {
+            self.portal_prsp_acked.store(ack_packed, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn reset_portal_prsp_on_reconnect(&self, initially_relayed: bool) {
+        if !self.portal_enabled {
+            return;
+        }
+        self.portal_host_negotiated.store(false, Ordering::Release);
+        self.portal_prsp_acked.store(0, Ordering::Release);
+        let desired = if initially_relayed {
+            (1u64 << 1) | 1
+        } else {
+            0
+        };
+        self.portal_prsp_desired.store(desired, Ordering::Release);
+    }
+
+    /// Zero-allocation relay guard executed immediately before transmitting viewer input or text
+    /// on `VO` when a portal receiver is attached. Ensures sequenced `MAGIC_PRSP` precedes input
+    /// and gates unsafe input/text on portal-negotiated hosts until host `MAGIC_PRSA` confirms
+    /// the current suspend or resume transition.
+    #[inline]
+    fn portal_relay_permits_input<S: TransportSession>(&self, control: &S) -> bool {
+        // R48 M10: Legacy peers that have not negotiated `MAGIC_PRTL` / `MAGIC_PRCT` never
+        // process `MAGIC_PRSP` or reply with `MAGIC_PRSA`. Skip relay suspension transmissions
+        // entirely for unnegotiated peers so pointer hot paths over DERP incur zero extra
+        // allocations and zero wasted `PRSP` datagrams.
+        if !self.portal_enabled || !self.portal_host_negotiated.load(Ordering::Acquire) {
+            return true;
+        }
+        let relayed = self
+            .portal_relay_clamp
+            .as_ref()
+            .is_some_and(|c| c.is_relayed())
+            || control.is_relayed()
+            || self.leg(true).is_some_and(|m| m.is_relayed());
+        if !relayed {
+            if !self.is_portal_prsp_acked() {
+                let (cur_suspended, cur_seq) = self.portal_prsp_state();
+                if cur_seq > 0 {
+                    let wire = crate::portal::encode_portal_relay_suspend(cur_suspended, cur_seq);
+                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                }
+                return false;
+            }
+            return true;
+        }
+        let (changed, seq) = self.transition_portal_relay(true);
+        if changed || !self.is_portal_prsp_acked() {
+            let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+            return false;
+        }
+        true
     }
 
     fn set_mirror_control(
@@ -1215,6 +1572,7 @@ impl DirectInputState {
         ev: &InputEvent,
         fence_seq: Option<u64>,
         snapshot: Option<&KeyStateSnapshot>,
+        snapshot_order_epoch: u32,
     ) {
         let Some(slot) = &self.mirror_control else {
             return;
@@ -1237,11 +1595,16 @@ impl DirectInputState {
             send_pinned_input_datagram(&mirror.control, ev);
         }
         if let Some(snapshot) = snapshot {
-            send_pinned_key_state_snapshot(&mirror.control, snapshot, 2);
+            send_pinned_key_state_snapshot_with_epoch(
+                &mirror.control,
+                snapshot,
+                snapshot_order_epoch,
+                2,
+            );
         }
     }
 
-    fn mirror_release_all_if_present(&self) {
+    fn mirror_release_all_if_present(&self, release_ev: &InputEvent) {
         let Some(slot) = &self.mirror_control else {
             return;
         };
@@ -1251,7 +1614,7 @@ impl DirectInputState {
         if let Some(mirror) = guard.as_ref()
             && !mirror.control.is_closed()
         {
-            send_pinned_release_all(&mirror.control);
+            send_pinned_input_datagram(&mirror.control, release_ev);
         }
     }
 
@@ -1313,22 +1676,45 @@ impl DirectInputState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if allow_input {
-            send_pinned_release_all(control);
+            let _ = tracker.record_release_all();
+            let use_epoch = self.piks_epoch_negotiated();
+            let mut release_ev = tracker.stamp_discrete_wire_event(&InputEvent::new(
+                0,
+                now_monotonic_us(),
+                InputKind::ReleaseAll,
+                0,
+                0,
+                0,
+            ));
+            if use_epoch {
+                release_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+            }
+            self.current_order_epoch
+                .store(tracker.current_order_epoch(), Ordering::Release);
+            let snap_epoch = if use_epoch {
+                tracker.current_order_epoch()
+            } else {
+                0
+            };
+            let snapshot = tracker.current_snapshot_with_epoch(use_epoch);
+            send_pinned_input_datagram(control, &release_ev);
             if let Some(ref m) = mirror
                 && !m.is_closed()
             {
-                send_pinned_release_all(m);
+                send_pinned_input_datagram(m, &release_ev);
             }
-            if let Some(snapshot) = tracker.record_release_all() {
-                send_pinned_key_state_snapshot(control, &snapshot, 2);
+            if let Some(snapshot) = snapshot {
+                send_pinned_key_state_snapshot_with_epoch(control, &snapshot, snap_epoch, 2);
                 if let Some(ref m) = mirror
                     && !m.is_closed()
                 {
-                    send_pinned_key_state_snapshot(m, &snapshot, 2);
+                    send_pinned_key_state_snapshot_with_epoch(m, &snapshot, snap_epoch, 2);
                 }
             }
         }
+        let saved_epoch = tracker.order_epoch;
         *tracker = ViewerKeyTracker::default();
+        tracker.order_epoch = saved_epoch;
     }
 
     /// Transmit one input event on `control` (either `PIIN` or atomic `PIFN` when `fence_seq` is
@@ -1345,13 +1731,32 @@ impl DirectInputState {
             if !self.active.load(Ordering::Acquire) {
                 return false;
             }
+            if !self.portal_relay_permits_input(control) {
+                return false;
+            }
+            let mut wire_ev = *ev;
+            if wire_ev.kind == InputKind::MouseAbs {
+                let cur_epoch = self.current_order_epoch.load(Ordering::Acquire);
+                if cur_epoch != 0 {
+                    let has_ep =
+                        (wire_ev.flags & plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH) != 0
+                            && wire_ev.epoch != 0;
+                    if !has_ep || (cur_epoch.wrapping_sub(wire_ev.epoch) as i32) > 0 {
+                        wire_ev.flags |= plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH;
+                        wire_ev.epoch = cur_epoch;
+                    }
+                }
+                if self.piks_epoch_negotiated() {
+                    wire_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+                }
+            }
             if let Some(seq) = fence_seq {
-                let pkt = crate::pinned::encode_pifn_datagram(seq, ev);
+                let pkt = crate::pinned::encode_pifn_datagram(seq, &wire_ev);
                 let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
             } else {
-                send_pinned_input_datagram(control, ev);
+                send_pinned_input_datagram(control, &wire_ev);
             }
-            self.mirror_input_if_enabled(ev, fence_seq, None);
+            self.mirror_input_if_enabled(&wire_ev, fence_seq, None, 0);
             return true;
         }
         let mut tracker = self
@@ -1367,22 +1772,66 @@ impl DirectInputState {
         if self.replaceable.is_some() && control.is_closed() {
             return false;
         }
-        match tracker.record_event(ev) {
-            DiscreteRecordOutcome::RejectedStale => false,
-            DiscreteRecordOutcome::Accepted(snapshot) => {
-                if let Some(seq) = fence_seq {
-                    let pkt = crate::pinned::encode_pifn_datagram(seq, ev);
-                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
-                } else {
-                    send_pinned_input_datagram(control, ev);
-                }
-                if let Some(ref snapshot) = snapshot {
-                    send_pinned_key_state_snapshot(control, snapshot, 2);
-                }
-                self.mirror_input_if_enabled(ev, fence_seq, snapshot.as_ref());
-                true
+        let is_release = ev.kind == InputKind::ReleaseAll
+            || ev.kind == InputKind::KeyUp
+            || (ev.kind == InputKind::MouseButton && ev.val_a == 0);
+        let should_emit_snapshot = ev.kind == InputKind::ReleaseAll
+            || ev.kind == InputKind::KeyUp
+            || (ev.kind == InputKind::MouseButton && ev.code < 16 && ev.val_a == 0);
+        if is_release {
+            // Release events (`ReleaseAll`, `KeyUp`, `MouseButton(up)`) are strictly monotonic
+            // toward the safe idle state and bypass the `PRSA` routing barrier (poking any
+            // unacknowledged `PRSP` first) so releases never leave keys stuck and never require
+            // deferred post-`PRSA` reconciliation bursts that could race or reorder behind fresh
+            // presses.
+            if ev.kind != InputKind::ReleaseAll {
+                let _ = self.portal_relay_permits_input(control);
+            }
+            if matches!(
+                tracker.record_event(ev),
+                DiscreteRecordOutcome::RejectedStale
+            ) {
+                return false;
+            }
+        } else {
+            if !self.portal_relay_permits_input(control) {
+                return false;
+            }
+            if matches!(
+                tracker.record_event(ev),
+                DiscreteRecordOutcome::RejectedStale
+            ) {
+                return false;
             }
         }
+        let mut wire_ev = tracker.stamp_discrete_wire_event(ev);
+        let use_epoch = self.piks_epoch_negotiated();
+        if use_epoch {
+            wire_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+        }
+        self.current_order_epoch
+            .store(tracker.current_order_epoch(), Ordering::Release);
+        let snap_epoch = if use_epoch {
+            tracker.current_order_epoch()
+        } else {
+            0
+        };
+        let snapshot = if should_emit_snapshot {
+            tracker.current_snapshot_with_epoch(use_epoch)
+        } else {
+            None
+        };
+        if let Some(seq) = fence_seq {
+            let pkt = crate::pinned::encode_pifn_datagram(seq, &wire_ev);
+            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkt));
+        } else {
+            send_pinned_input_datagram(control, &wire_ev);
+        }
+        if let Some(ref snapshot) = snapshot {
+            send_pinned_key_state_snapshot_with_epoch(control, snapshot, snap_epoch, 2);
+        }
+        self.mirror_input_if_enabled(&wire_ev, fence_seq, snapshot.as_ref(), snap_epoch);
+        true
     }
 
     fn send_input_on<S: TransportSession>(&self, control: &S, ev: &InputEvent) -> bool {
@@ -1405,11 +1854,31 @@ impl DirectInputState {
             .key_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = tracker.record_release_all();
-        send_pinned_release_all(control);
-        self.mirror_release_all_if_present();
+        let _ = tracker.record_release_all();
+        let mut release_ev = tracker.stamp_discrete_wire_event(&InputEvent::new(
+            0,
+            now_monotonic_us(),
+            InputKind::ReleaseAll,
+            0,
+            0,
+            0,
+        ));
+        let use_epoch = self.piks_epoch_negotiated();
+        if use_epoch {
+            release_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+        }
+        self.current_order_epoch
+            .store(tracker.current_order_epoch(), Ordering::Release);
+        let snap_epoch = if use_epoch {
+            tracker.current_order_epoch()
+        } else {
+            0
+        };
+        let snapshot = tracker.current_snapshot_with_epoch(use_epoch);
+        send_pinned_input_datagram(control, &release_ev);
+        self.mirror_release_all_if_present(&release_ev);
         if let Some(snapshot) = snapshot {
-            send_pinned_key_state_snapshot(control, &snapshot, 2);
+            send_pinned_key_state_snapshot_with_epoch(control, &snapshot, snap_epoch, 2);
         }
     }
 
@@ -1423,19 +1892,39 @@ impl DirectInputState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.active.store(false, Ordering::Release);
-        let snapshot = tracker.record_release_all();
-        send_pinned_release_all(control);
+        let _ = tracker.record_release_all();
+        let mut release_ev = tracker.stamp_discrete_wire_event(&InputEvent::new(
+            0,
+            now_monotonic_us(),
+            InputKind::ReleaseAll,
+            0,
+            0,
+            0,
+        ));
+        let use_epoch = self.piks_epoch_negotiated();
+        if use_epoch {
+            release_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+        }
+        self.current_order_epoch
+            .store(tracker.current_order_epoch(), Ordering::Release);
+        let snap_epoch = if use_epoch {
+            tracker.current_order_epoch()
+        } else {
+            0
+        };
+        let snapshot = tracker.current_snapshot_with_epoch(use_epoch);
+        send_pinned_input_datagram(control, &release_ev);
         if let Some(ref m) = mirror
             && !m.is_closed()
         {
-            send_pinned_release_all(m);
+            send_pinned_input_datagram(m, &release_ev);
         }
         if let Some(snapshot) = snapshot {
-            send_pinned_key_state_snapshot(control, &snapshot, 2);
+            send_pinned_key_state_snapshot_with_epoch(control, &snapshot, snap_epoch, 2);
             if let Some(ref m) = mirror
                 && !m.is_closed()
             {
-                send_pinned_key_state_snapshot(m, &snapshot, 2);
+                send_pinned_key_state_snapshot_with_epoch(m, &snapshot, snap_epoch, 2);
             }
         }
     }
@@ -1453,8 +1942,17 @@ impl DirectInputState {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        let snapshot = tracker.periodic_snapshot()?;
-        send_pinned_key_state_snapshot(control, &snapshot, 1);
+        if !self.portal_relay_permits_input(control) {
+            return None;
+        }
+        let use_epoch = self.piks_epoch_negotiated();
+        let snapshot = tracker.periodic_snapshot_with_epoch(use_epoch)?;
+        let snap_epoch = if use_epoch {
+            tracker.current_order_epoch()
+        } else {
+            0
+        };
+        send_pinned_key_state_snapshot_with_epoch(control, &snapshot, snap_epoch, 1);
         Some(snapshot)
     }
 
@@ -1627,10 +2125,30 @@ impl DirectInputState {
             }
         };
         let tx_us = now_monotonic_us();
-        let snapshot = tracker.record_release_all();
-        send_pinned_release_all(control.as_ref());
+        let _ = tracker.record_release_all();
+        let mut release_ev = tracker.stamp_discrete_wire_event(&InputEvent::new(
+            0,
+            tx_us,
+            InputKind::ReleaseAll,
+            0,
+            0,
+            0,
+        ));
+        let use_epoch = self.piks_epoch_negotiated();
+        if use_epoch {
+            release_ev.flags |= plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE;
+        }
+        self.current_order_epoch
+            .store(tracker.current_order_epoch(), Ordering::Release);
+        let snap_epoch = if use_epoch {
+            tracker.current_order_epoch()
+        } else {
+            0
+        };
+        let snapshot = tracker.current_snapshot_with_epoch(use_epoch);
+        send_pinned_input_datagram(control.as_ref(), &release_ev);
         if let Some(snapshot) = snapshot {
-            send_pinned_key_state_snapshot(control.as_ref(), &snapshot, 2);
+            send_pinned_key_state_snapshot_with_epoch(control.as_ref(), &snapshot, snap_epoch, 2);
         }
         drop(tracker);
         if let Some(tele) = self.telemetry.upgrade() {
@@ -1757,6 +2275,9 @@ pub struct PinnedViewerHandle {
     sound: Option<crate::audio::SoundIndicator>,
     audio_telemetry: Option<crate::audio::AudioTelemetryHandle>,
     quality_preset: Arc<AtomicU8>,
+    active_stream_gen: Arc<AtomicU32>,
+    decoded_frame_stream_gen: Arc<AtomicU64>,
+    bulk_cancelled_count: Arc<AtomicU64>,
     text_state: Arc<Mutex<TextCommitChannelState>>,
     text_wake: Arc<tokio::sync::Notify>,
     relay_clamp: Arc<crate::relay_clamp::RelayClampGovernor>,
@@ -1842,6 +2363,65 @@ impl PinnedViewerHandle {
     /// Request an immediate recovery IDR keyframe from the host.
     pub fn force_keyframe(&self) {
         let _ = self.tx.send(PinnedViewerCommand::ForceKeyframe);
+    }
+
+    /// Request an immediate recovery IDR keyframe for a portal stream (`MAGIC_PKFR` on `VO`).
+    ///
+    /// Returns `false` if `stream_id` is outside `1..=15` or the viewer loop has stopped.
+    #[must_use]
+    pub fn request_portal_keyframe(&self, stream_id: u8, stream_gen: u32) -> bool {
+        if !(plugged_in_protocol::PORTAL_STREAM_ID_MIN..=plugged_in_protocol::PORTAL_STREAM_ID_MAX)
+            .contains(&stream_id)
+        {
+            return false;
+        }
+        self.tx
+            .send(PinnedViewerCommand::RequestPortalKeyframe {
+                stream_id,
+                stream_gen,
+            })
+            .is_ok()
+    }
+
+    /// Notify the viewer loop that the attached [`crate::portal::PortalReceiverSink`] is now
+    /// ready to advertise `MAGIC_PRTL` and accept `MAGIC_PRCT` updates.
+    pub fn notify_portal_ready(&self) {
+        let _ = self.tx.send(PinnedViewerCommand::PortalReady);
+    }
+
+    /// Live `MAGIC_PIKE` negotiation flag for this viewer connection (shareable with
+    /// [`crate::portal::PooledSessionPortalSink::with_piks_epoch_flag`] when chaining a portal
+    /// onto an upstream host).
+    #[must_use]
+    pub fn piks_epoch_supported_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.direct_input.piks_epoch_negotiated)
+    }
+
+    /// Current active primary `stream_gen` advertised by the host (`0` while recovering).
+    #[must_use]
+    pub fn active_stream_gen(&self) -> u32 {
+        self.active_stream_gen.load(Ordering::Acquire)
+    }
+
+    /// Shared atomic mirroring the viewer's active primary `stream_gen`.
+    #[must_use]
+    pub fn active_stream_gen_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_stream_gen)
+    }
+
+    /// Shared atomic packing `(frame_id << 32) | stream_gen` for the decoded primary frame
+    /// currently being delivered to [`ScreenShareHost::on_video_frame`] (immutable `stream_gen`
+    /// captured at frame reception, M2).
+    #[must_use]
+    pub fn decoded_frame_stream_gen_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.decoded_frame_stream_gen)
+    }
+
+    /// Count of bulk transfers observed failing with `BulkCancelled` on the `VI` static-tile
+    /// lane.
+    #[must_use]
+    pub fn bulk_cancelled_count(&self) -> u64 {
+        self.bulk_cancelled_count.load(Ordering::Acquire)
     }
 
     /// Ask the host to switch uplink camera facing (`CAMF`). Returns `false` when no
@@ -2349,6 +2929,12 @@ fn spawn_viewer(
     let quality_preset = Arc::new(AtomicU8::new(
         plugged_in_protocol::QualityPreset::Auto as u8,
     ));
+    let active_stream_gen_shared = Arc::new(AtomicU32::new(1));
+    let active_stream_gen_bg = Arc::clone(&active_stream_gen_shared);
+    let decoded_frame_stream_gen_shared = Arc::new(AtomicU64::new(0));
+    let decoded_frame_stream_gen_bg = Arc::clone(&decoded_frame_stream_gen_shared);
+    let bulk_cancelled_count_shared = Arc::new(AtomicU64::new(0));
+    let bulk_cancelled_count_bg = Arc::clone(&bulk_cancelled_count_shared);
     let text_state = Arc::new(Mutex::new(TextCommitChannelState::new()));
     let text_wake = Arc::new(tokio::sync::Notify::new());
     let text_state_bg = Arc::clone(&text_state);
@@ -2368,6 +2954,10 @@ fn spawn_viewer(
         .unwrap_or_else(|| Arc::new(crate::relay_clamp::RelayClampGovernor::default()));
     let relay_clamp_bg = Arc::clone(&relay_clamp);
     let mut direct_input = DirectInputState::new(&shared_telemetry);
+    if cfg.portal_receiver.is_some() {
+        direct_input.portal_enabled = true;
+        direct_input.portal_relay_clamp = Some(Arc::clone(&relay_clamp));
+    }
     if cfg.recovery.as_ref().is_some_and(|c| c.enabled) {
         direct_input.replaceable = Some(std::sync::RwLock::new(None));
         direct_input.mirror_control = Some(std::sync::RwLock::new(None));
@@ -2436,6 +3026,9 @@ fn spawn_viewer(
                 inflight_transfers_bg,
                 text_state_bg,
                 text_wake_bg,
+                active_stream_gen_bg,
+                decoded_frame_stream_gen_bg,
+                bulk_cancelled_count_bg,
             )));
         }) {
         Ok(handle) => Some(handle),
@@ -2445,6 +3038,7 @@ fn spawn_viewer(
         }
     };
 
+    let guard_text_state = Arc::clone(&text_state);
     PinnedViewerHandle {
         tx: cmd_tx,
         allow_input,
@@ -2454,6 +3048,9 @@ fn spawn_viewer(
         sound,
         audio_telemetry,
         quality_preset,
+        active_stream_gen: active_stream_gen_shared,
+        decoded_frame_stream_gen: decoded_frame_stream_gen_shared,
+        bulk_cancelled_count: bulk_cancelled_count_shared,
         text_state,
         text_wake,
         relay_clamp,
@@ -2466,6 +3063,7 @@ fn spawn_viewer(
             tx: guard_tx,
             allow_input,
             direct_input: guard_direct_input,
+            text_state: guard_text_state,
             mic_revoke: guard_mic_revoke,
             camera_revoke: guard_camera_revoke,
             active_presentation: guard_active_presentation,
@@ -2893,6 +3491,8 @@ fn vack_interval_us(was_waiting: bool, waiting: bool, scheduled: Option<u64>) ->
 struct DecodeFrameJob {
     encoded: EncodedFrame,
     reasm_us: u64,
+    /// Immutable primary `stream_gen` captured at frame reception (M2).
+    stream_gen: u32,
 }
 
 enum DecodeControlMsg {
@@ -3010,7 +3610,468 @@ impl DecodeQueue {
     }
 }
 
+#[inline]
+const fn pack_tile_fence(stream_gen: u32, frame_id: u32) -> u64 {
+    ((stream_gen as u64) << 32) | (frame_id as u64)
+}
+
+/// Monotonically advance `active_tile_fence` (`(stream_gen << 32) | frame_id`), rejecting any
+/// regressive generation or earlier frame within the same generation (M2). Full session teardown
+/// and pair resets still clear the fence to `0` directly.
+#[inline]
+fn advance_tile_fence_monotonic(fence: &AtomicU64, stream_gen: u32, frame_id: u32) -> bool {
+    if stream_gen == 0 {
+        return false;
+    }
+    let candidate = pack_tile_fence(stream_gen, frame_id);
+    let mut cur = fence.load(Ordering::Acquire);
+    loop {
+        let cur_gen = (cur >> 32) as u32;
+        let cur_frame = cur as u32;
+        if stream_gen < cur_gen || (stream_gen == cur_gen && frame_id <= cur_frame) {
+            return false;
+        }
+        match fence.compare_exchange_weak(cur, candidate, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn tile_passes_fence(wire: &[u8], fence_packed: u64) -> bool {
+    if wire.len() < plugged_in_protocol::STATIC_TILE_HEADER_LEN
+        || wire[0..4] != plugged_in_protocol::MAGIC_RTIL
+    {
+        return false;
+    }
+    let fence_gen = (fence_packed >> 32) as u32;
+    let fence_frame = fence_packed as u32;
+    if fence_gen == 0 {
+        return false;
+    }
+    let tile_frame_id = u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]);
+    let tile_stream_gen = u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]);
+    tile_stream_gen == fence_gen && tile_frame_id >= fence_frame
+}
+
+struct PortalStreamState {
+    reasm: FrameReassembler,
+    stream_gen: u32,
+    last_pkfr_at: Option<Instant>,
+    incomplete_since: Option<Instant>,
+    max_seen_frame_id: Option<u32>,
+    visible: bool,
+}
+
+impl PortalStreamState {
+    fn new(visible: bool) -> Self {
+        let mut reasm = crate::viewer::new_viewer_reassembler();
+        // Always require an initial IDR before dispatching frames for a fresh portal stream.
+        reasm.mark_decode_error();
+        Self {
+            reasm,
+            stream_gen: 0,
+            last_pkfr_at: None,
+            incomplete_since: None,
+            max_seen_frame_id: None,
+            visible,
+        }
+    }
+
+    fn note_seen_frame_id(&mut self, frame_id: u32) {
+        if self
+            .max_seen_frame_id
+            .is_none_or(|prev| seq_lt_u32(prev, frame_id))
+        {
+            self.max_seen_frame_id = Some(frame_id);
+        }
+    }
+}
+
+fn advance_portal_watermarks_from_streams(
+    portal_streams: &HashMap<u8, PortalStreamState>,
+    portal_last_delivered_frame: &mut HashMap<u8, u32>,
+) {
+    for (&sid, state) in portal_streams {
+        if let Some(max_fid) = state.max_seen_frame_id {
+            update_portal_last_delivered_frame(portal_last_delivered_frame, sid, max_fid);
+        }
+    }
+}
+
+fn send_portal_prsp_if_due(
+    control: &LegSession,
+    direct_input: &DirectInputState,
+    last_sent_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    let (changed, seq) = direct_input.transition_portal_relay(true);
+    if changed
+        || (!direct_input.is_portal_prsp_acked()
+            && last_sent_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50)))
+    {
+        *last_sent_at = Some(now);
+        let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+    }
+}
+
+/// Atomically serialise text-commit admission, relayed portal `PRSP`/`PRSA` gating, dequeue, and
+/// `VO` datagram transmission under `text_state` so `shutdown()` can never emit `ReleaseAll`
+/// before a racing `PITX` hits the wire.
+fn try_transmit_queued_text<S: TransportSession>(
+    text_state: &Mutex<TextCommitChannelState>,
+    text_conn_epoch: u64,
+    direct_input: &DirectInputState,
+    control: &S,
+    ack: Option<plugged_in_protocol::TextCommitAckData>,
+) -> bool {
+    let mut state = text_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ack) = ack
+        && (state.text_epoch != text_conn_epoch || !state.queue.on_ack(ack))
+    {
+        return false;
+    }
+    if state.shutdown
+        || !state.supports_utf8_text
+        || !state.ready
+        || state.text_epoch != text_conn_epoch
+        || direct_input.deactivated.load(Ordering::Acquire)
+        || !direct_input.active.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let now_us = now_monotonic_us();
+    let Some(deadline_us) = state.queue.next_deadline_us() else {
+        return false;
+    };
+    if deadline_us != 0 && now_us < deadline_us {
+        return false;
+    }
+    if !direct_input.portal_relay_permits_input(control) {
+        return false;
+    }
+    if state.shutdown
+        || direct_input.deactivated.load(Ordering::Acquire)
+        || !direct_input.active.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let Some(pkt) = state
+        .queue
+        .poll_transmit(now_us)
+        .and_then(|chunk| crate::encode_pitx_datagram(&chunk))
+    else {
+        return false;
+    };
+    let _ = control.send_raw_datagram(pkt);
+    true
+}
+
+fn send_portal_pkfr(
+    stream_id: u8,
+    state: &mut PortalStreamState,
+    control: &LegSession,
+    now: Instant,
+) {
+    state.last_pkfr_at = Some(now);
+    let pkfr = plugged_in_protocol::encode_portal_keyframe_request(stream_id, state.stream_gen);
+    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkfr));
+}
+
+#[inline]
+const fn seq_le_u32(candidate: u32, baseline: u32) -> bool {
+    candidate == baseline || (baseline.wrapping_sub(candidate) as i32) > 0
+}
+
+#[inline]
+const fn seq_lt_u32(candidate: u32, baseline: u32) -> bool {
+    (baseline.wrapping_sub(candidate) as i32) > 0
+}
+
+fn update_portal_last_delivered_frame(
+    watermarks: &mut HashMap<u8, u32>,
+    stream_id: u8,
+    frame_id: u32,
+) {
+    match watermarks.get_mut(&stream_id) {
+        Some(prev) => {
+            if seq_lt_u32(*prev, frame_id) {
+                *prev = frame_id;
+            }
+        }
+        None => {
+            watermarks.insert(stream_id, frame_id);
+        }
+    }
+}
+
+fn drain_portal_stream_ready(
+    stream_id: u8,
+    state: &mut PortalStreamState,
+    was_portal_waiting: bool,
+    sink: &dyn crate::portal::PortalReceiverSink,
+    control: &LegSession,
+    portal_last_delivered_frame: &mut HashMap<u8, u32>,
+) {
+    let mut drained_any = false;
+    while let Ok(Some(next_ef)) = state.reasm.poll_ready() {
+        drained_any = true;
+        update_portal_last_delivered_frame(
+            portal_last_delivered_frame,
+            stream_id,
+            next_ef.frame_id,
+        );
+        sink.on_portal_encoded_frame(stream_id, next_ef);
+    }
+    if drained_any {
+        state.incomplete_since = state.reasm.has_incomplete_frames().then(Instant::now);
+    }
+    // Always drain drop events so the portal reassembler never leaks drop records.
+    let _ = state.reasm.drain_drops();
+    if state.visible && state.reasm.needs_keyframe() {
+        let now = Instant::now();
+        let rising_edge = !was_portal_waiting;
+        if rising_edge
+            || state
+                .last_pkfr_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(150))
+        {
+            send_portal_pkfr(stream_id, state, control, now);
+        }
+    }
+}
+
+#[inline]
+const fn pixel_format_to_negotiated_chroma(
+    fmt: PixelFormat,
+) -> plugged_in_protocol::NegotiatedChroma {
+    match fmt {
+        PixelFormat::P444_8 => plugged_in_protocol::NegotiatedChroma::P444_8,
+        PixelFormat::P010 => plugged_in_protocol::NegotiatedChroma::P010,
+        _ => plugged_in_protocol::NegotiatedChroma::Nv12,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortalRevokeReason {
+    /// Global sink readiness regressed (`!sink.is_ready()`): recoverable once `is_ready()` returns.
+    NotReady,
+    /// Per-stream `portal_input_ready(sid, gen)` regressed while `is_ready()` remained `true`:
+    /// recoverable once `portal_input_ready(sid, prev_gen)` returns or a newer generation arrives.
+    InputNotReady,
+    /// Sink rejected `on_portal_rect` while `is_ready()` remained `true`: recoverable if a newer
+    /// generation arrives and is accepted.
+    RectRejected,
+    /// Terminal hardware decode failure (`sink.portal_stream_failed(sid)`): stays revoked while
+    /// `portal_stream_failed(sid)` remains `true`.
+    StreamFailed,
+}
+
 #[allow(clippy::too_many_arguments)]
+fn revoke_portal_stream(
+    stream_id: u8,
+    reason: PortalRevokeReason,
+    portal_receiver: Option<&Arc<dyn crate::portal::PortalReceiverSink>>,
+    portal_streams: &mut HashMap<u8, PortalStreamState>,
+    portal_visible_mask: &mut u16,
+    portal_hidden_mask: &mut u16,
+    portal_acked_mask: &mut u16,
+    portal_pending_prca: &mut HashMap<u8, u32>,
+    portal_prca_retries: &mut HashMap<u8, (u32, u8, Instant)>,
+    portal_revoked_mask: &mut u16,
+    portal_revoked_input_ready_mask: &mut u16,
+    portal_revoked_input_ready_gen: &mut [u32; 16],
+    portal_revoked_rect_reject_mask: &mut u16,
+    portal_terminal_failed_mask: &mut u16,
+    portal_max_seen_gen: &HashMap<u8, (u32, plugged_in_protocol::PortalRect)>,
+    portal_last_delivered_frame: &mut HashMap<u8, u32>,
+    control: &LegSession,
+    direct_input: &DirectInputState,
+    last_prsp_sent_at: &mut Option<Instant>,
+) {
+    let bit = 1u16 << stream_id;
+    let prev_gen = portal_max_seen_gen.get(&stream_id).map_or(0, |(g, _)| *g);
+    *portal_revoked_mask |= bit;
+    match reason {
+        PortalRevokeReason::InputNotReady => {
+            *portal_revoked_input_ready_mask |= bit;
+            *portal_revoked_rect_reject_mask &= !bit;
+            if let Some(slot) = portal_revoked_input_ready_gen.get_mut(usize::from(stream_id)) {
+                *slot = prev_gen;
+            }
+        }
+        PortalRevokeReason::RectRejected => {
+            *portal_revoked_rect_reject_mask |= bit;
+            *portal_revoked_input_ready_mask &= !bit;
+            if let Some(slot) = portal_revoked_input_ready_gen.get_mut(usize::from(stream_id)) {
+                *slot = 0;
+            }
+        }
+        PortalRevokeReason::StreamFailed => {
+            *portal_terminal_failed_mask |= bit;
+            *portal_revoked_input_ready_mask &= !bit;
+            *portal_revoked_rect_reject_mask &= !bit;
+            if let Some(slot) = portal_revoked_input_ready_gen.get_mut(usize::from(stream_id)) {
+                *slot = 0;
+            }
+        }
+        PortalRevokeReason::NotReady => {
+            *portal_revoked_input_ready_mask &= !bit;
+            *portal_revoked_rect_reject_mask &= !bit;
+            if let Some(slot) = portal_revoked_input_ready_gen.get_mut(usize::from(stream_id)) {
+                *slot = 0;
+            }
+        }
+    }
+    send_portal_prsp_if_due(control, direct_input, last_prsp_sent_at, Instant::now());
+    // R45 H3: Dispatch local hide immediately BEFORE clearing `portal_visible_mask` so stale
+    // portal imagery never lingers over active primary input even if the host's hidden `PRCT` is
+    // withheld or dropped in transit.
+    if (*portal_visible_mask & bit) != 0
+        && let Some(sink) = portal_receiver
+    {
+        let hidden = plugged_in_protocol::PortalRect {
+            stream_id,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            norm_w: 0.0,
+            norm_h: 0.0,
+            z_order: 0,
+            visible: false,
+            generation: prev_gen,
+        };
+        let _ = sink.on_portal_rect(hidden, prev_gen);
+    }
+    if let Some(removed) = portal_streams.remove(&stream_id)
+        && let Some(max_fid) = removed.max_seen_frame_id
+    {
+        update_portal_last_delivered_frame(portal_last_delivered_frame, stream_id, max_fid);
+    }
+    *portal_visible_mask &= !bit;
+    *portal_hidden_mask |= bit;
+    *portal_acked_mask &= !bit;
+    portal_pending_prca.remove(&stream_id);
+    portal_prca_retries.remove(&stream_id);
+}
+
+/// R45 M5 / R46 M6-M8: Clear transient portal revocations once sink readiness recovers (never
+/// un-revoking terminally failed streams latched in `portal_terminal_failed_mask` or streams whose
+/// `portal_input_ready` is still `false` for both the revoked visible generation and the latest
+/// seen generation), optionally probing `RectRejected` revocations on explicit readiness wakeups,
+/// and immediately transmit `MAGIC_PRSP(false)` once all revocations clear on direct transport.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_recovered_portal_revocations(
+    sink: &dyn crate::portal::PortalReceiverSink,
+    any_relayed: bool,
+    allow_rect_reject_probe: bool,
+    portal_revoked_mask: &mut u16,
+    portal_revoked_input_ready_mask: &mut u16,
+    portal_revoked_input_ready_gen: &mut [u32; 16],
+    portal_revoked_rect_reject_mask: &mut u16,
+    portal_terminal_failed_mask: &mut u16,
+    portal_hidden_mask: &mut u16,
+    portal_max_seen_gen: &HashMap<u8, (u32, plugged_in_protocol::PortalRect)>,
+    portal_suspended_for_relay: &mut bool,
+    viewer_portal_relay_abort: &mut crate::relay_clamp::ClipboardAbortSignal,
+    portal_streams: &mut HashMap<u8, PortalStreamState>,
+    control: &LegSession,
+    direct_input: &DirectInputState,
+    prsp_resume_retries: &mut u8,
+    last_prsp_sent_at: &mut Option<Instant>,
+) {
+    if *portal_revoked_mask != 0 && sink.is_ready() {
+        for sid in
+            plugged_in_protocol::PORTAL_STREAM_ID_MIN..=plugged_in_protocol::PORTAL_STREAM_ID_MAX
+        {
+            let bit = 1u16 << sid;
+            if (*portal_revoked_mask & bit) == 0 {
+                continue;
+            }
+            if sink.portal_stream_failed(sid) {
+                *portal_terminal_failed_mask |= bit;
+                *portal_revoked_input_ready_mask &= !bit;
+                *portal_revoked_rect_reject_mask &= !bit;
+                portal_revoked_input_ready_gen[usize::from(sid)] = 0;
+                continue;
+            }
+            if (*portal_terminal_failed_mask & bit) != 0 {
+                continue;
+            }
+            if (*portal_revoked_rect_reject_mask & bit) != 0 && !allow_rect_reject_probe {
+                continue;
+            }
+            if (*portal_revoked_input_ready_mask & bit) != 0 {
+                let revoked_gen = portal_revoked_input_ready_gen[usize::from(sid)];
+                let latest_gen = portal_max_seen_gen.get(&sid).map_or(0, |(g, _)| *g);
+                if !sink.portal_input_ready(sid, revoked_gen)
+                    && !(latest_gen != revoked_gen && sink.portal_input_ready(sid, latest_gen))
+                {
+                    continue;
+                }
+            }
+            *portal_revoked_mask &= !bit;
+            *portal_revoked_input_ready_mask &= !bit;
+            *portal_revoked_rect_reject_mask &= !bit;
+            portal_revoked_input_ready_gen[usize::from(sid)] = 0;
+            *portal_hidden_mask &= !bit;
+        }
+    }
+    if *portal_revoked_mask == 0 && !any_relayed {
+        let (cur_suspended, cur_seq) = direct_input.portal_prsp_state();
+        if *portal_suspended_for_relay || (cur_suspended && cur_seq > 0) {
+            *portal_suspended_for_relay = false;
+            let _ = viewer_portal_relay_abort.rearm();
+            for state in portal_streams.values_mut() {
+                state.reasm = crate::viewer::new_viewer_reassembler();
+                state.reasm.mark_decode_error();
+                state.last_pkfr_at = None;
+                state.incomplete_since = None;
+            }
+            let (_changed, seq) = direct_input.transition_portal_relay(false);
+            *prsp_resume_retries = 0;
+            *last_prsp_sent_at = Some(Instant::now());
+            let wire = crate::portal::encode_portal_relay_suspend(false, seq);
+            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+        }
+    }
+}
+
+fn clear_portal_streams_with_hidden_rects(
+    portal_receiver: Option<&Arc<dyn crate::portal::PortalReceiverSink>>,
+    portal_streams: &mut HashMap<u8, PortalStreamState>,
+    portal_visible_mask: &mut u16,
+    portal_hidden_mask: &mut u16,
+    portal_max_seen_gen: &HashMap<u8, (u32, plugged_in_protocol::PortalRect)>,
+) {
+    if let Some(sink) = portal_receiver {
+        for sid in
+            plugged_in_protocol::PORTAL_STREAM_ID_MIN..=plugged_in_protocol::PORTAL_STREAM_ID_MAX
+        {
+            if (*portal_visible_mask & (1u16 << sid)) != 0 {
+                let prev_gen = portal_max_seen_gen.get(&sid).map_or(0, |(g, _)| *g);
+                let hidden = plugged_in_protocol::PortalRect {
+                    stream_id: sid,
+                    norm_x: 0.0,
+                    norm_y: 0.0,
+                    norm_w: 0.0,
+                    norm_h: 0.0,
+                    z_order: 0,
+                    visible: false,
+                    generation: prev_gen,
+                };
+                let _ = sink.on_portal_rect(hidden, prev_gen);
+            }
+        }
+    }
+    portal_streams.clear();
+    *portal_visible_mask = 0;
+    *portal_hidden_mask = 0;
+}
+
 fn drain_reassembler_drops(
     reassembler: &mut FrameReassembler,
     decode_queue: &DecodeQueue,
@@ -3056,6 +4117,8 @@ fn submit_ready_frames_to_decode_queue(
     flight_prod: &mut telemetry::FlightRecorderProducer,
     last_probe_ts_us: &mut u64,
     last_probe_rx_us: &mut u64,
+    portal_tap: Option<&crate::portal::PortalFrameTap>,
+    stream_gen: u32,
 ) {
     let mut batch_decode_failed = BatchDecodeGuard::default();
     let mut unresolved_overflow = false;
@@ -3081,6 +4144,9 @@ fn submit_ready_frames_to_decode_queue(
             continue;
         }
         let reasm_us = now_monotonic_us();
+        if let Some(tap) = portal_tap {
+            tap.tap_frame(&encoded);
+        }
         *last_probe_ts_us = if encoded.send_ts_us > 0 {
             encoded.send_ts_us
         } else {
@@ -3094,7 +4160,11 @@ fn submit_ready_frames_to_decode_queue(
             encoded.last_injected_input_seq,
         );
         let is_keyframe = encoded.is_keyframe;
-        let admission = decode_queue.push_frame(DecodeFrameJob { encoded, reasm_us });
+        let admission = decode_queue.push_frame(DecodeFrameJob {
+            encoded,
+            reasm_us,
+            stream_gen,
+        });
         // D-009: a queue overflow is bounded recovery (chain discarded, IDR
         // requested), not a decoder failure. Use the existing recovery stage:
         // `viewer_decode_err` makes desktop hosts raise a "Video decode error"
@@ -3160,6 +4230,8 @@ struct SharedDecodeStats {
     visible_generation: AtomicU64,
     last_decoded_frame: AtomicU32,
     last_presented_frame: AtomicU32,
+    active_stream_gen: AtomicU32,
+    active_tile_fence: AtomicU64,
     frames_rendered: AtomicU64,
     overwritten_frames: AtomicU64,
     win_frames: AtomicU64,
@@ -3312,6 +4384,8 @@ fn handle_frame_presented_local(
 struct FencedScreenShareHost {
     inner: Arc<dyn ScreenShareHost>,
     active: Arc<AtomicBool>,
+    frame_stream_gens: Arc<Mutex<HashMap<u32, u32>>>,
+    decoded_frame_stream_gen: Arc<AtomicU64>,
 }
 
 impl ScreenShareHost for FencedScreenShareHost {
@@ -3322,6 +4396,17 @@ impl ScreenShareHost for FencedScreenShareHost {
     ) -> crate::FramePresentation {
         if !self.active.load(Ordering::Acquire) {
             return crate::FramePresentation::default();
+        }
+        if !is_warmup {
+            let stream_gen = self
+                .frame_stream_gens
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&frame.frame_id).copied())
+                .unwrap_or(0);
+            let packed = (u64::from(frame.frame_id) << 32) | u64::from(stream_gen);
+            self.decoded_frame_stream_gen
+                .store(packed, Ordering::Release);
         }
         self.inner.on_video_frame(frame, is_warmup)
     }
@@ -3384,10 +4469,17 @@ fn spawn_pinned_decoder_thread(
     telemetry: Arc<TelemetryHub>,
     bound_control: std::sync::mpsc::Receiver<LegSession>,
     active_presentation: Arc<AtomicBool>,
+    decoded_frame_stream_gen: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<HashMap<u32, PendingViewerFrameMeta>> {
+    let frame_stream_gens = Arc::new(Mutex::new(HashMap::<u32, u32>::new()));
+    let frame_stream_gens_for_host = Arc::clone(&frame_stream_gens);
+    let frame_stream_gens_for_sync = Arc::clone(&frame_stream_gens);
+    let decoded_frame_gen_for_sync = Arc::clone(&decoded_frame_stream_gen);
     let fenced_host: Arc<dyn ScreenShareHost> = Arc::new(FencedScreenShareHost {
         inner: host,
         active: Arc::clone(&active_presentation),
+        frame_stream_gens: frame_stream_gens_for_host,
+        decoded_frame_stream_gen,
     });
     std::thread::Builder::new()
         .name("plugged-in-pinned-decoder".into())
@@ -3454,6 +4546,18 @@ fn spawn_pinned_decoder_thread(
                 shared
                     .last_decoded_frame
                     .store(last_decoded_frame, Ordering::Release);
+                let fence_gen = frame_stream_gens_for_sync
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&last_decoded_frame).copied())
+                    .unwrap_or(0);
+                if fence_gen != 0 && last_decoded_frame != 0 {
+                    advance_tile_fence_monotonic(
+                        &shared.active_tile_fence,
+                        fence_gen,
+                        last_decoded_frame,
+                    );
+                }
                 shared
                     .last_presented_frame
                     .store(last_presented_frame, Ordering::Release);
@@ -3552,6 +4656,10 @@ fn spawn_pinned_decoder_thread(
                             drop(decoder.take());
                             decoder_dims = None;
                             pending_meta.clear();
+                            if let Ok(mut gens) = frame_stream_gens.lock() {
+                                gens.clear();
+                            }
+                            decoded_frame_gen_for_sync.store(0, Ordering::Release);
                             control = *leg;
                             last_decoded_frame = 0;
                             last_presented_frame = 0;
@@ -3561,6 +4669,7 @@ fn spawn_pinned_decoder_thread(
                             generation_baseline = frames_rendered;
                             shared.last_decoded_frame.store(0, Ordering::Release);
                             shared.last_presented_frame.store(0, Ordering::Release);
+                            shared.active_tile_fence.store(0, Ordering::Release);
                             shared.decoder_generation.store(next, Ordering::Release);
                         }
                         DecodeControlMsg::DropPendingMeta(fid) => {
@@ -3622,10 +4731,22 @@ fn spawn_pinned_decoder_thread(
                     }
                 }
 
-                if let Some(DecodeFrameJob { encoded, reasm_us }) = job {
+                if let Some(DecodeFrameJob {
+                    encoded,
+                    reasm_us,
+                    stream_gen: job_stream_gen,
+                }) = job
+                {
                     if !active_presentation.load(Ordering::Acquire) {
                         drop(decoder.take());
                         break;
+                    }
+                    if let Ok(mut gens) = frame_stream_gens.lock() {
+                        if gens.len() >= 128 {
+                            let min_keep = encoded.frame_id.saturating_sub(64);
+                            gens.retain(|&fid, _| fid >= min_keep);
+                        }
+                        gens.insert(encoded.frame_id, job_stream_gen);
                     }
                     let dims = (encoded.width.max(16), encoded.height.max(16));
                     let need_recreate = match decoder.as_ref() {
@@ -4050,6 +5171,9 @@ async fn run_pinned_viewer(
     >,
     text_state: Arc<Mutex<TextCommitChannelState>>,
     text_wake: Arc<tokio::sync::Notify>,
+    active_stream_gen_shared: Arc<AtomicU32>,
+    decoded_frame_stream_gen_shared: Arc<AtomicU64>,
+    bulk_cancelled_count_shared: Arc<AtomicU64>,
 ) {
     struct TextReadyDropGuard {
         text_state: Arc<Mutex<TextCommitChannelState>>,
@@ -4101,6 +5225,36 @@ async fn run_pinned_viewer(
     let decode_queue = Arc::new(DecodeQueue::new());
     let decode_stats = Arc::new(SharedDecodeStats::default());
     let vack_notify = Arc::new(tokio::sync::Notify::new());
+    let portal_tap = cfg.portal_tap.clone();
+    if let Some(ref tap) = portal_tap {
+        tap.set_viewer_keyframe_wakeup(Arc::clone(&vack_notify));
+        tap.set_source_chroma(pixel_format_to_negotiated_chroma(pixel_format));
+    }
+    let portal_receiver = cfg.portal_receiver.clone();
+    let portal_state_notify = Arc::new(tokio::sync::Notify::new());
+    if let Some(ref sink) = portal_receiver {
+        sink.set_portal_state_wakeup(Arc::clone(&portal_state_notify));
+    }
+    let static_tile_receiver = cfg.static_tile_receiver.clone();
+    let gdr_loss_recovery = cfg.gdr_loss_recovery;
+    let static_tile_dims = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut portal_streams: HashMap<u8, PortalStreamState> = HashMap::new();
+    let mut portal_visible_mask: u16 = 0;
+    let mut portal_hidden_mask: u16 = 0;
+    let mut portal_acked_mask: u16 = 0;
+    let mut portal_pending_prca: HashMap<u8, u32> = HashMap::new();
+    let mut portal_prca_retries: HashMap<u8, (u32, u8, Instant)> = HashMap::new();
+    let mut portal_revoked_mask: u16 = 0;
+    let mut portal_revoked_input_ready_mask: u16 = 0;
+    let mut portal_revoked_input_ready_gen = [0u32; 16];
+    let mut portal_revoked_rect_reject_mask: u16 = 0;
+    let mut portal_terminal_failed_mask: u16 = 0;
+    // Generation history persists across hide/removal and pair replacements (H4, H6).
+    let mut portal_max_seen_gen: HashMap<u8, (u32, plugged_in_protocol::PortalRect)> =
+        HashMap::new();
+    // Delivered frame watermark persists across hide/show (cleared only on full connection pair
+    // reset) so delayed duplicate IDRs and stale P-frames cannot replay after reopen.
+    let mut portal_last_delivered_frame: HashMap<u8, u32> = HashMap::new();
     let (control_tx, control_rx) = std::sync::mpsc::channel();
     let decode_spawned_at = Instant::now();
     let decode_thread = spawn_pinned_decoder_thread(
@@ -4113,6 +5267,7 @@ async fn run_pinned_viewer(
         Arc::clone(&telemetry),
         control_rx,
         Arc::clone(&active_presentation),
+        Arc::clone(&decoded_frame_stream_gen_shared),
     );
 
     let mut preset_tracker = QualityPresetTracker::new();
@@ -4173,6 +5328,9 @@ async fn run_pinned_viewer(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             host.on_notice(format!("Pinned screen viewer setup failed: {e}"));
+            if let Some(ref tap) = portal_tap {
+                tap.close();
+            }
             cfg.transport.close();
             decode_queue.close();
             drop(control_tx);
@@ -4196,6 +5354,9 @@ async fn run_pinned_viewer(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            if let Some(ref tap) = portal_tap {
+                tap.close();
+            }
             cfg.transport.close();
             decode_queue.close();
             drop(control_tx);
@@ -4245,6 +5406,16 @@ async fn run_pinned_viewer(
         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_UCAM));
     }
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+    let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PIKE));
+    if gdr_loss_recovery {
+        let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_media::MAGIC_GDR1));
+    }
+    if portal_receiver.as_ref().is_some_and(|r| r.is_ready()) {
+        let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PRTL));
+    }
+    if static_tile_receiver.is_some() {
+        let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_RTIL));
+    }
     if let Some((seq, preset)) = preset_tracker.pending_send() {
         let _ = control.send_raw_datagram(crate::encode_quality_preset_datagram(seq, preset));
     }
@@ -4281,6 +5452,19 @@ async fn run_pinned_viewer(
         control.carrier_tier(),
         &control.network_path(),
     );
+    let mut viewer_portal_relay_abort = relay_clamp.clipboard_abort_signal();
+    let _ = viewer_portal_relay_abort.rearm();
+    let mut portal_suspended_for_relay =
+        relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+    let mut last_prsp_sent_at: Option<Instant> = None;
+    let mut prsp_resume_retries: u8 = 0;
+    direct_input.reset_portal_prsp_on_reconnect(portal_suspended_for_relay);
+    if portal_suspended_for_relay && portal_receiver.is_some() {
+        let (_changed, seq) = direct_input.transition_portal_relay(true);
+        last_prsp_sent_at = Some(Instant::now());
+        let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+    }
     // Publish the live `VO` control session before `on_peer_connected` so `forward_input`
     // immediately uses the direct datagram fast-path.
     direct_input.publish_legs(control.clone(), media.clone());
@@ -4318,6 +5502,127 @@ async fn run_pinned_viewer(
     };
 
     let mut bulk_task = start_bulk(&control);
+    let spawn_media_tile_task =
+        |control: &LegSession,
+         media: &LegSession,
+         relay_clamp: &Arc<crate::relay_clamp::RelayClampGovernor>,
+         sink: &Option<Arc<dyn crate::tile_lane::StaticTileReceiverSink>>,
+         dims: &Arc<std::sync::atomic::AtomicU32>,
+         tile_fence: &Arc<SharedDecodeStats>| {
+            sink.as_ref().map(|sink| {
+                let control = control.clone();
+                let media = media.clone();
+                let relay_clamp = Arc::clone(relay_clamp);
+                let sink = Arc::clone(sink);
+                let dims = Arc::clone(dims);
+                let tile_fence = Arc::clone(tile_fence);
+                let bulk_cancelled_count = Arc::clone(&bulk_cancelled_count_shared);
+                tokio::spawn(async move {
+                    let mut abort = relay_clamp.clipboard_abort_signal();
+                    loop {
+                        let relayed = relay_clamp.is_relayed()
+                            || media.network_path().is_relayed()
+                            || control.network_path().is_relayed();
+                        if relayed || !abort.rearm() {
+                            if media.is_closed() || control.is_closed() {
+                                break;
+                            }
+                            let drain_res = tokio::select! {
+                                biased;
+                                () = async {
+                                    if relay_clamp.is_relayed() {
+                                        abort.resumed().await;
+                                    } else {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                } => {
+                                    continue;
+                                }
+                                res = media.recv_clipboard_bulk_chunks(|_| {
+                                    Err(plugged_in_transport::TransportError::BulkCancelled)
+                                }) => res,
+                            };
+                            match drain_res {
+                                Ok(_) => {
+                                    bulk_cancelled_count.fetch_add(1, Ordering::Release);
+                                }
+                                Err(err) if err.is_bulk_policy_cancelled() => {
+                                    bulk_cancelled_count.fetch_add(1, Ordering::Release);
+                                }
+                                Err(plugged_in_transport::TransportError::Connection(_)) => break,
+                                Err(_) if media.is_closed() => break,
+                                Err(_) => {}
+                            }
+                            continue;
+                        }
+                        let item = tokio::select! {
+                            biased;
+                            () = abort.aborted() => {
+                                continue;
+                            }
+                            res = media.recv_clipboard_bulk() => res,
+                        };
+                        let (_offer_id, mime, data) = match item {
+                            Ok(item) => item,
+                            Err(err) if err.is_bulk_policy_cancelled() => {
+                                bulk_cancelled_count.fetch_add(1, Ordering::Release);
+                                continue;
+                            }
+                            Err(plugged_in_transport::TransportError::Connection(_)) => break,
+                            Err(_) => {
+                                if media.is_closed() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if mime != crate::tile_lane::STATIC_TILE_BULK_MIME {
+                            continue;
+                        }
+                        if relay_clamp.is_relayed()
+                            || media.network_path().is_relayed()
+                            || control.network_path().is_relayed()
+                            || abort.is_aborted()
+                        {
+                            bulk_cancelled_count.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                        if !tile_passes_fence(
+                            &data,
+                            tile_fence.active_tile_fence.load(Ordering::Acquire),
+                        ) {
+                            continue;
+                        }
+                        let packed = dims.load(Ordering::Acquire);
+                        let (max_w, max_h) = if packed != 0 {
+                            let w = (packed >> 16) as u16;
+                            let h = (packed & 0xFFFF) as u16;
+                            if w > 0 && h > 0 { (w, h) } else { (7680, 4320) }
+                        } else {
+                            (7680, 4320)
+                        };
+                        if let Some(tile) =
+                            crate::tile_lane::StaticTileSessionReceiver::decode_wire_frame(
+                                &data, max_w, max_h,
+                            )
+                            && !relay_clamp.is_relayed()
+                            && !media.network_path().is_relayed()
+                            && !control.network_path().is_relayed()
+                        {
+                            sink.on_static_tile(tile);
+                        }
+                    }
+                })
+            })
+        };
+    let mut media_tile_task = spawn_media_tile_task(
+        &control,
+        &media,
+        &relay_clamp,
+        &static_tile_receiver,
+        &static_tile_dims,
+        &decode_stats,
+    );
     let pifs_sem = Arc::new(tokio::sync::Semaphore::new(
         crate::pifs_service::PIFS_MAX_CONCURRENT_TRANSFERS,
     ));
@@ -4361,6 +5666,13 @@ async fn run_pinned_viewer(
     let mut ack_seq: u32 = 0;
     let mut last_vack_sent_us: u64 = 0;
     let mut active_stream_gen: u32 = 1;
+    active_stream_gen_shared.store(active_stream_gen, Ordering::Release);
+    decode_stats
+        .active_stream_gen
+        .store(active_stream_gen, Ordering::Release);
+    decode_stats
+        .active_tile_fence
+        .store(pack_tile_fence(active_stream_gen, 0), Ordering::Release);
     let mut last_probe_ts_us: u64 = 0;
     let mut last_probe_rx_us: u64 = 0;
     let mut last_dims = (0u32, 0u32);
@@ -4395,6 +5707,10 @@ async fn run_pinned_viewer(
     let mut host_supports_mic_vo = false;
     let mut host_supports_cam_vo = false;
     let mut host_supports_nack = false;
+    let mut host_supports_piks_epoch = false;
+    let mut host_supports_gdr = false;
+    let mut host_supports_portal = false;
+    let mut host_supports_static_tiles = false;
     let mut auvo_audio_on_vo = false;
     let mut mic_drainer = mic.as_ref().map(crate::audio::MicGrant::drainer);
     let mut cam_drainer = camera.as_ref().map(crate::camera::CameraGrant::drainer);
@@ -4555,11 +5871,27 @@ async fn run_pinned_viewer(
         Duration::from_millis(50),
     );
     nack_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cap_retry_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(250),
+        Duration::from_millis(250),
+    );
+    cap_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut auvo_retries: u8 = 0;
     let mut ared_retries: u8 = 0;
     let mut umic_retries: u8 = 0;
     let mut ucam_retries: u8 = 0;
     let mut nack_retries: u8 = 0;
+    let mut pike_retries: u8 = 0;
+    let mut gdr_retries: u8 = 0;
+    let mut prtl_retries: u8 = 0;
+    let mut rtil_retries: u8 = 0;
+    let mut portal_pkfr_retry_tick = tokio::time::interval(Duration::from_millis(50));
+    portal_pkfr_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut portal_prsp_retry_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    portal_prsp_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_rtt_us: u64 = u64::MAX;
     let mut renew = crate::audio::AudioPlayback::timer();
 
@@ -4640,6 +5972,8 @@ async fn run_pinned_viewer(
                 break;
             }
             direct_input.pause(&control, allow_input);
+            direct_input.set_portal_host_negotiated(false);
+            direct_input.set_piks_epoch_negotiated(false);
             let _ = text_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4668,9 +6002,28 @@ async fn run_pinned_viewer(
             if let Some(task) = bulk_task.take() {
                 task.abort();
             }
+            if let Some(task) = media_tile_task.take() {
+                task.abort();
+            }
             shutdown_viewer_pifs_acceptor(&mut viewer_pifs_acceptor).await;
             early = EarlyViewerData::default();
             reassembler = crate::viewer::new_viewer_reassembler();
+            clear_portal_streams_with_hidden_rects(
+                portal_receiver.as_ref(),
+                &mut portal_streams,
+                &mut portal_visible_mask,
+                &mut portal_hidden_mask,
+                &portal_max_seen_gen,
+            );
+            portal_acked_mask = 0;
+            portal_pending_prca.clear();
+            portal_prca_retries.clear();
+            portal_revoked_mask = 0;
+            portal_revoked_input_ready_mask = 0;
+            portal_revoked_input_ready_gen = [0u32; 16];
+            portal_revoked_rect_reject_mask = 0;
+            portal_terminal_failed_mask = 0;
+            portal_last_delivered_frame.clear();
             cursor_filter = CursorDatagramFilter::default();
             let ledger = blackout.get_or_insert_with(|| {
                 SessionRecoverySupervisor::new(
@@ -4804,6 +6157,10 @@ async fn run_pinned_viewer(
             host_supports_mic_vo = false;
             host_supports_cam_vo = false;
             host_supports_nack = false;
+            host_supports_piks_epoch = false;
+            host_supports_gdr = false;
+            host_supports_portal = false;
+            host_supports_static_tiles = false;
             text_conn_epoch = text_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4814,8 +6171,13 @@ async fn run_pinned_viewer(
             umic_retries = 0;
             ucam_retries = 0;
             nack_retries = 0;
+            pike_retries = 0;
+            gdr_retries = 0;
+            prtl_retries = 0;
+            rtil_retries = 0;
             last_rtt_us = u64::MAX;
             reassembler.fence_nack_state();
+            reassembler.set_gdr_enabled(false);
             if replacement_peers.is_none() {
                 cfg.transport.close();
             }
@@ -4826,9 +6188,29 @@ async fn run_pinned_viewer(
                 control.carrier_tier(),
                 &control.network_path(),
             );
+            portal_suspended_for_relay =
+                relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+            let _ = viewer_portal_relay_abort.rearm();
+            direct_input.reset_portal_prsp_on_reconnect(portal_suspended_for_relay);
+            last_prsp_sent_at = None;
+            prsp_resume_retries = 0;
+            if portal_suspended_for_relay && portal_receiver.is_some() {
+                let (_changed, seq) = direct_input.transition_portal_relay(true);
+                last_prsp_sent_at = Some(Instant::now());
+                let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+                let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+            }
             let (kind, label) = describe(pair.carrier, pair.path, pair.label_addr);
             host.on_transport_discovered(kind, label);
             bulk_task = start_bulk(&control);
+            media_tile_task = spawn_media_tile_task(
+                &control,
+                &media,
+                &relay_clamp,
+                &static_tile_receiver,
+                &static_tile_dims,
+                &decode_stats,
+            );
             replace_viewer_pifs_acceptor(
                 &mut viewer_pifs_acceptor,
                 &control,
@@ -4840,6 +6222,9 @@ async fn run_pinned_viewer(
             .await;
             decode_queue.replace(pair_generation, control.clone());
             active_stream_gen = 0;
+            active_stream_gen_shared.store(0, Ordering::Release);
+            decode_stats.active_stream_gen.store(0, Ordering::Release);
+            decode_stats.active_tile_fence.store(0, Ordering::Release);
             ack_seq = 0;
             last_vack_sent_us = 0;
             last_probe_ts_us = 0;
@@ -4853,6 +6238,19 @@ async fn run_pinned_viewer(
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+            let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PIKE));
+            if gdr_loss_recovery {
+                let _ =
+                    control.send_raw_datagram(Bytes::from_static(&plugged_in_media::MAGIC_GDR1));
+            }
+            if portal_receiver.as_ref().is_some_and(|r| r.is_ready()) {
+                let _ =
+                    control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PRTL));
+            }
+            if static_tile_receiver.is_some() {
+                let _ =
+                    control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_RTIL));
+            }
             preset_tracker.on_reconnect();
             if let Some((seq, preset)) = preset_tracker.pending_send() {
                 let _ =
@@ -4902,6 +6300,71 @@ async fn run_pinned_viewer(
             }
         }
         let mut was_waiting = reassembler.needs_keyframe();
+        let portal_relayed = relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+        let portal_suspend_needed = portal_relayed || portal_revoked_mask != 0;
+        if portal_suspend_needed {
+            if !portal_suspended_for_relay {
+                portal_suspended_for_relay = true;
+                prsp_resume_retries = 0;
+                // Publish pending suspension BEFORE invoking the synchronous hide callback so
+                // an immediate return to direct connectivity during the callback cannot bypass
+                // the `PRSA` routing barrier (even without intervening input).
+                if portal_receiver.is_some() {
+                    let (changed, seq) = direct_input.transition_portal_relay(true);
+                    if changed || !direct_input.is_portal_prsp_acked() {
+                        last_prsp_sent_at = Some(Instant::now());
+                        let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+                        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                    }
+                }
+                advance_portal_watermarks_from_streams(
+                    &portal_streams,
+                    &mut portal_last_delivered_frame,
+                );
+                clear_portal_streams_with_hidden_rects(
+                    portal_receiver.as_ref(),
+                    &mut portal_streams,
+                    &mut portal_visible_mask,
+                    &mut portal_hidden_mask,
+                    &portal_max_seen_gen,
+                );
+                portal_acked_mask = 0;
+                portal_pending_prca.clear();
+                portal_prca_retries.clear();
+            }
+        } else {
+            let (cur_suspended, cur_seq) = direct_input.portal_prsp_state();
+            if portal_suspended_for_relay || (cur_suspended && cur_seq > 0) {
+                portal_suspended_for_relay = false;
+                let _ = viewer_portal_relay_abort.rearm();
+                for state in portal_streams.values_mut() {
+                    state.reasm = crate::viewer::new_viewer_reassembler();
+                    state.reasm.mark_decode_error();
+                    state.last_pkfr_at = None;
+                    state.incomplete_since = None;
+                }
+                if portal_receiver.is_some() {
+                    let (_changed, seq) = direct_input.transition_portal_relay(false);
+                    prsp_resume_retries = 0;
+                    last_prsp_sent_at = Some(Instant::now());
+                    let wire = crate::portal::encode_portal_relay_suspend(false, seq);
+                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                }
+            }
+            if let Some(ref sink) = portal_receiver {
+                for (&stream_id, state) in &mut portal_streams {
+                    let was_portal_waiting = state.reasm.needs_keyframe();
+                    drain_portal_stream_ready(
+                        stream_id,
+                        state,
+                        was_portal_waiting,
+                        sink.as_ref(),
+                        &control,
+                        &mut portal_last_delivered_frame,
+                    );
+                }
+            }
+        }
         let mut scheduled_vack = None;
         let mut ready_frames = Vec::new();
         let now_loop_us = now_monotonic_us();
@@ -4933,6 +6396,8 @@ async fn run_pinned_viewer(
                     &mut flight_prod,
                     &mut last_probe_ts_us,
                     &mut last_probe_rx_us,
+                    portal_tap.as_deref(),
+                    active_stream_gen,
                 );
             }
             if !was_waiting
@@ -4965,7 +6430,9 @@ async fn run_pinned_viewer(
         let nack_wait = reassembler
             .next_nack_check_us(now_loop_us, last_rtt_us, active_stream_gen, nack_enabled)
             .map(|deadline_us| Duration::from_micros(deadline_us.saturating_sub(now_loop_us)));
-        let text_wait = {
+        let text_wait = if direct_input.is_portal_relay_awaiting_ack() {
+            None
+        } else {
             let state = text_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4982,6 +6449,141 @@ async fn run_pinned_viewer(
         };
         tokio::select! {
             () = &mut revocation => { close_code = APP_CLOSE_REVOKED; break; }
+            () = async {
+                if !portal_suspended_for_relay {
+                    viewer_portal_relay_abort.aborted().await;
+                } else if relay_clamp.is_relayed() {
+                    viewer_portal_relay_abort.resumed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if portal_receiver.is_some() => {
+                if !portal_suspended_for_relay {
+                    let _ = viewer_portal_relay_abort.rearm();
+                }
+                continue;
+            }
+            () = portal_state_notify.notified(), if blackout.is_none() && portal_receiver.is_some() => {
+                if let Some(ref sink) = portal_receiver {
+                    let any_relayed =
+                        relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+                    let relayed_now = any_relayed
+                        || portal_suspended_for_relay
+                        || portal_revoked_mask != 0;
+                    let sink_ready = sink.is_ready();
+                    let mut failed_sids = [(0u8, PortalRevokeReason::NotReady); 16];
+                    let mut failed_len = 0usize;
+                    let mut ready_acks = [(0u8, 0u32); 16];
+                    let mut ready_len = 0usize;
+                    for (&sid, &(rect_gen, rect)) in &portal_max_seen_gen {
+                        let bit = 1u16 << sid;
+                        let visible_or_pending = (portal_visible_mask & bit) != 0
+                            || portal_pending_prca.contains_key(&sid);
+                        let stream_failed = (portal_terminal_failed_mask & bit) != 0
+                            || sink.portal_stream_failed(sid);
+                        let input_regressed = (portal_acked_mask & bit) != 0
+                            && !sink.portal_input_ready(sid, rect_gen);
+                        let lost_readiness = rect.visible
+                            && visible_or_pending
+                            && (stream_failed || !sink_ready || input_regressed);
+                        if lost_readiness {
+                            if failed_len < failed_sids.len() {
+                                let reason = if stream_failed {
+                                    PortalRevokeReason::StreamFailed
+                                } else if !sink_ready {
+                                    PortalRevokeReason::NotReady
+                                } else {
+                                    PortalRevokeReason::InputNotReady
+                                };
+                                failed_sids[failed_len] = (sid, reason);
+                                failed_len += 1;
+                            }
+                        } else if !relayed_now
+                            && portal_pending_prca.get(&sid) == Some(&rect_gen)
+                            && sink_ready
+                            && !stream_failed
+                            && (portal_revoked_mask & bit) == 0
+                            && sink.portal_input_ready(sid, rect_gen)
+                            && ready_len < ready_acks.len()
+                        {
+                            ready_acks[ready_len] = (sid, rect_gen);
+                            ready_len += 1;
+                        }
+                    }
+                    if !sink_ready && (portal_visible_mask != 0 || !portal_pending_prca.is_empty()) {
+                        for sid in plugged_in_protocol::PORTAL_STREAM_ID_MIN
+                            ..=plugged_in_protocol::PORTAL_STREAM_ID_MAX
+                        {
+                            let bit = 1u16 << sid;
+                            let active = (portal_visible_mask & bit) != 0
+                                || portal_pending_prca.contains_key(&sid);
+                            if active
+                                && !failed_sids[..failed_len].iter().any(|&(s, _)| s == sid)
+                                && failed_len < failed_sids.len()
+                            {
+                                failed_sids[failed_len] = (sid, PortalRevokeReason::NotReady);
+                                failed_len += 1;
+                            }
+                        }
+                    }
+                    for &(sid, reason) in &failed_sids[..failed_len] {
+                        revoke_portal_stream(
+                            sid,
+                            reason,
+                            portal_receiver.as_ref(),
+                            &mut portal_streams,
+                            &mut portal_visible_mask,
+                            &mut portal_hidden_mask,
+                            &mut portal_acked_mask,
+                            &mut portal_pending_prca,
+                            &mut portal_prca_retries,
+                            &mut portal_revoked_mask,
+                            &mut portal_revoked_input_ready_mask,
+                            &mut portal_revoked_input_ready_gen,
+                            &mut portal_revoked_rect_reject_mask,
+                            &mut portal_terminal_failed_mask,
+                            &portal_max_seen_gen,
+                            &mut portal_last_delivered_frame,
+                            &control,
+                            &direct_input,
+                            &mut last_prsp_sent_at,
+                        );
+                    }
+                    reconcile_recovered_portal_revocations(
+                        sink.as_ref(),
+                        any_relayed,
+                        failed_len == 0,
+                        &mut portal_revoked_mask,
+                        &mut portal_revoked_input_ready_mask,
+                        &mut portal_revoked_input_ready_gen,
+                        &mut portal_revoked_rect_reject_mask,
+                        &mut portal_terminal_failed_mask,
+                        &mut portal_hidden_mask,
+                        &portal_max_seen_gen,
+                        &mut portal_suspended_for_relay,
+                        &mut viewer_portal_relay_abort,
+                        &mut portal_streams,
+                        &control,
+                        &direct_input,
+                        &mut prsp_resume_retries,
+                        &mut last_prsp_sent_at,
+                    );
+                    if failed_len == 0 && ready_len > 0 {
+                        let now = Instant::now();
+                        for &(sid, rect_gen) in &ready_acks[..ready_len] {
+                            portal_pending_prca.remove(&sid);
+                            portal_acked_mask |= 1u16 << sid;
+                            let prca =
+                                plugged_in_protocol::encode_portal_rect_ack(sid, rect_gen);
+                            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&prca));
+                            // Schedule 3 spaced follow-up `MAGIC_PRCA` sends (+50 ms, +150 ms,
+                            // +350 ms) so a dropped deferred `PRCA` recovers promptly (R44 M7).
+                            portal_prca_retries
+                                .insert(sid, (rect_gen, 3, now + Duration::from_millis(50)));
+                        }
+                    }
+                }
+            }
             cmd = cmd_rx.recv() => match cmd {
                 Some(PinnedViewerCommand::ForwardInput(ev)) => {
                     if allow_input && pair_generation == 1 {
@@ -5150,6 +6752,83 @@ async fn run_pinned_viewer(
                     reassembler.mark_decode_error();
                     scheduled_vack = Some(0);
                 }
+                Some(PinnedViewerCommand::RequestPortalKeyframe {
+                    stream_id,
+                    stream_gen,
+                }) => {
+                    if blackout.is_none()
+                        && (plugged_in_protocol::PORTAL_STREAM_ID_MIN
+                            ..=plugged_in_protocol::PORTAL_STREAM_ID_MAX)
+                            .contains(&stream_id)
+                    {
+                        let relayed_now = relay_clamp.is_relayed()
+                            || media.is_relayed()
+                            || control.is_relayed()
+                            || portal_suspended_for_relay
+                            || portal_revoked_mask != 0;
+                        if relayed_now {
+                            if let Some(state) = portal_streams.get_mut(&stream_id) {
+                                state.reasm.mark_decode_error();
+                                if stream_gen != 0 {
+                                    state.stream_gen = stream_gen;
+                                }
+                                state.last_pkfr_at = None;
+                            }
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let effective_gen = if let Some(state) = portal_streams.get_mut(&stream_id)
+                        {
+                            state.reasm.mark_decode_error();
+                            if stream_gen != 0 {
+                                state.stream_gen = stream_gen;
+                            }
+                            state.last_pkfr_at = Some(now);
+                            state.stream_gen
+                        } else {
+                            stream_gen
+                        };
+                        let pkfr = plugged_in_protocol::encode_portal_keyframe_request(
+                            stream_id,
+                            effective_gen,
+                        );
+                        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&pkfr));
+                    }
+                }
+                Some(PinnedViewerCommand::PortalReady) => {
+                    if blackout.is_none()
+                        && let Some(ref sink) = portal_receiver
+                        && sink.is_ready()
+                    {
+                        if !host_supports_portal {
+                            prtl_retries = 0;
+                            let _ = control.send_raw_datagram(Bytes::from_static(
+                                &plugged_in_protocol::MAGIC_PRTL,
+                            ));
+                        }
+                        let any_relayed =
+                            relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+                        reconcile_recovered_portal_revocations(
+                            sink.as_ref(),
+                            any_relayed,
+                            true,
+                            &mut portal_revoked_mask,
+                            &mut portal_revoked_input_ready_mask,
+                            &mut portal_revoked_input_ready_gen,
+                            &mut portal_revoked_rect_reject_mask,
+                            &mut portal_terminal_failed_mask,
+                            &mut portal_hidden_mask,
+                            &portal_max_seen_gen,
+                            &mut portal_suspended_for_relay,
+                            &mut viewer_portal_relay_abort,
+                            &mut portal_streams,
+                            &control,
+                            &direct_input,
+                            &mut prsp_resume_retries,
+                            &mut last_prsp_sent_at,
+                        );
+                    }
+                }
                 Some(PinnedViewerCommand::SetQualityPreset(preset)) => {
                     preset_tracker.set_desired(preset);
                     if let Some((seq, preset)) = preset_tracker.pending_send() {
@@ -5251,18 +6930,145 @@ async fn run_pinned_viewer(
                 nack_retries = nack_retries.saturating_add(1);
                 let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
             }
-            _ = text_wake.notified(), if blackout.is_none() => {
-                let mut state = text_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.supports_utf8_text
-                    && state.ready
-                    && state.text_epoch == text_conn_epoch
-                    && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
-                    && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
+            _ = portal_prsp_retry_tick.tick(), if blackout.is_none()
+                && portal_receiver.is_some()
+                && (host_supports_portal || direct_input.is_portal_host_negotiated())
+                && !direct_input.is_portal_prsp_acked() =>
+            {
+                let (desired_suspended, desired_seq) = direct_input.portal_prsp_state();
+                let keep_retrying_resume = host_supports_portal
+                    || direct_input.is_portal_host_negotiated()
+                    || prsp_resume_retries < 20;
+                if desired_seq > 0
+                    && (desired_suspended || keep_retrying_resume)
+                    && last_prsp_sent_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(45))
                 {
-                    let _ = control.send_raw_datagram(pkt);
+                    if !desired_suspended {
+                        prsp_resume_retries = prsp_resume_retries.saturating_add(1);
+                    }
+                    last_prsp_sent_at = Some(Instant::now());
+                    let wire = crate::portal::encode_portal_relay_suspend(
+                        desired_suspended,
+                        desired_seq,
+                    );
+                    let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
                 }
+            }
+            _ = portal_pkfr_retry_tick.tick(), if blackout.is_none()
+                && portal_receiver.is_some()
+                && !portal_suspended_for_relay =>
+            {
+                let relayed_now =
+                    relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+                if relayed_now {
+                    continue;
+                }
+                let now = Instant::now();
+                for (&stream_id, state) in &mut portal_streams {
+                    let _ = state.reasm.drain_drops();
+                    if state.visible {
+                        if state.reasm.has_incomplete_frames()
+                            && state.incomplete_since.is_some_and(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_millis(150)
+                            })
+                        {
+                            state.reasm.mark_decode_error();
+                            state.incomplete_since = Some(now);
+                            send_portal_pkfr(stream_id, state, &control, now);
+                        } else if state.reasm.needs_keyframe()
+                            && state
+                                .last_pkfr_at
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(150))
+                        {
+                            send_portal_pkfr(stream_id, state, &control, now);
+                        }
+                    }
+                }
+                if let Some(ref sink) = portal_receiver
+                    && portal_revoked_mask == 0
+                    && !portal_prca_retries.is_empty()
+                {
+                    let sink_ready = sink.is_ready();
+                    portal_prca_retries.retain(|&sid, (rect_gen, remaining, next_send_at)| {
+                        let bit = 1u16 << sid;
+                        if !sink_ready
+                            || (portal_visible_mask & bit) == 0
+                            || (portal_acked_mask & bit) == 0
+                            || portal_max_seen_gen.get(&sid).map(|&(g, _)| g) != Some(*rect_gen)
+                            || sink.portal_stream_failed(sid)
+                            || !sink.portal_input_ready(sid, *rect_gen)
+                        {
+                            return false;
+                        }
+                        if now < *next_send_at {
+                            return true;
+                        }
+                        let prca = plugged_in_protocol::encode_portal_rect_ack(sid, *rect_gen);
+                        let _ = control.send_raw_datagram(Bytes::copy_from_slice(&prca));
+                        *remaining = remaining.saturating_sub(1);
+                        if *remaining == 0 {
+                            false
+                        } else {
+                            let delay_ms = match *remaining {
+                                2 => 100,
+                                _ => 200,
+                            };
+                            *next_send_at = now + Duration::from_millis(delay_ms);
+                            true
+                        }
+                    });
+                }
+            }
+            _ = cap_retry_tick.tick(), if blackout.is_none()
+                && ((!host_supports_piks_epoch && pike_retries < 10)
+                    || (portal_receiver.as_ref().is_some_and(|r| r.is_ready())
+                        && !host_supports_portal
+                        && prtl_retries < 10)
+                    || (static_tile_receiver.is_some()
+                        && !host_supports_static_tiles
+                        && rtil_retries < 10)
+                    || (gdr_loss_recovery && !host_supports_gdr && gdr_retries < 10)) =>
+            {
+                if !host_supports_piks_epoch && pike_retries < 10 {
+                    pike_retries = pike_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(
+                        &plugged_in_protocol::MAGIC_PIKE,
+                    ));
+                }
+                if portal_receiver.as_ref().is_some_and(|r| r.is_ready())
+                    && !host_supports_portal
+                    && prtl_retries < 10
+                {
+                    prtl_retries = prtl_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(
+                        &plugged_in_protocol::MAGIC_PRTL,
+                    ));
+                }
+                if static_tile_receiver.is_some()
+                    && !host_supports_static_tiles
+                    && rtil_retries < 10
+                {
+                    rtil_retries = rtil_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(
+                        &plugged_in_protocol::MAGIC_RTIL,
+                    ));
+                }
+                if gdr_loss_recovery && !host_supports_gdr && gdr_retries < 10 {
+                    gdr_retries = gdr_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(
+                        &plugged_in_media::MAGIC_GDR1,
+                    ));
+                }
+            }
+            _ = text_wake.notified(), if blackout.is_none() => {
+                let _ = try_transmit_queued_text(
+                    &text_state,
+                    text_conn_epoch,
+                    &direct_input,
+                    &control,
+                    None,
+                );
             }
             () = async {
                 match text_wait {
@@ -5270,17 +7076,13 @@ async fn run_pinned_viewer(
                     None => std::future::pending::<()>().await,
                 }
             }, if text_wait.is_some() && blackout.is_none() => {
-                let mut state = text_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.supports_utf8_text
-                    && state.ready
-                    && state.text_epoch == text_conn_epoch
-                    && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
-                    && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
-                {
-                    let _ = control.send_raw_datagram(pkt);
-                }
+                let _ = try_transmit_queued_text(
+                    &text_state,
+                    text_conn_epoch,
+                    &direct_input,
+                    &control,
+                    None,
+                );
             }
             _ = preset_retry_tick.tick(), if preset_tracker.pending_send().is_some() && blackout.is_none() => {
                 if let Some((seq, preset)) = preset_tracker.pending_send() {
@@ -5289,7 +7091,11 @@ async fn run_pinned_viewer(
             }
             _ = ack_tick.tick() => {
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
-                    reassembler.mark_decode_error();
+                    if reassembler.gdr_enabled() || reassembler.gdr_wave_active() {
+                        reassembler.notify_decoder_gdr_failure();
+                    } else {
+                        reassembler.mark_decode_error();
+                    }
                 }
                 scheduled_vack = Some(45_000);
             }
@@ -5412,7 +7218,7 @@ async fn run_pinned_viewer(
                     control.carrier_tier(),
                     &control.network_path(),
                 );
-                if (media.network_path().is_relayed() || control.network_path().is_relayed())
+                if (media.is_relayed() || control.is_relayed())
                     && let Some(mut unavailable) = audio.take()
                 {
                     unavailable.finish(crate::audio::SoundState::Unavailable);
@@ -5530,6 +7336,11 @@ async fn run_pinned_viewer(
                         host_supports_mic_vo = false;
                         host_supports_cam_vo = false;
                         host_supports_nack = false;
+                        host_supports_piks_epoch = false;
+                        direct_input.set_piks_epoch_negotiated(false);
+                        host_supports_gdr = false;
+                        host_supports_portal = false;
+                        host_supports_static_tiles = false;
                         text_conn_epoch = text_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5540,9 +7351,33 @@ async fn run_pinned_viewer(
                         umic_retries = 0;
                         ucam_retries = 0;
                         nack_retries = 0;
+                        pike_retries = 0;
+                        gdr_retries = 0;
+                        prtl_retries = 0;
+                        rtil_retries = 0;
                         last_rtt_us = u64::MAX;
                         active_stream_gen = 0;
+                        active_stream_gen_shared.store(0, Ordering::Release);
+                        decode_stats.active_stream_gen.store(0, Ordering::Release);
+                        decode_stats.active_tile_fence.store(0, Ordering::Release);
+                        clear_portal_streams_with_hidden_rects(
+                            portal_receiver.as_ref(),
+                            &mut portal_streams,
+                            &mut portal_visible_mask,
+                            &mut portal_hidden_mask,
+                            &portal_max_seen_gen,
+                        );
+                        portal_acked_mask = 0;
+                        portal_pending_prca.clear();
+                        portal_prca_retries.clear();
+                        portal_revoked_mask = 0;
+                        portal_revoked_input_ready_mask = 0;
+                        portal_revoked_input_ready_gen = [0u32; 16];
+                        portal_revoked_rect_reject_mask = 0;
+                        portal_terminal_failed_mask = 0;
+                        portal_last_delivered_frame.clear();
                         reassembler.fence_nack_state();
+                        reassembler.set_gdr_enabled(false);
                         while let Ok(Some(ef)) = reassembler.poll_ready() {
                             ready_frames.push(ef);
                         }
@@ -5553,12 +7388,36 @@ async fn run_pinned_viewer(
                             control.carrier_tier(),
                             &control.network_path(),
                         );
+                        portal_suspended_for_relay = relay_clamp.is_relayed()
+                            || media.is_relayed()
+                            || control.is_relayed();
+                        let _ = viewer_portal_relay_abort.rearm();
+                        direct_input.reset_portal_prsp_on_reconnect(portal_suspended_for_relay);
+                        last_prsp_sent_at = None;
+                        prsp_resume_retries = 0;
+                        if portal_suspended_for_relay && portal_receiver.is_some() {
+                            let (_changed, seq) = direct_input.transition_portal_relay(true);
+                            last_prsp_sent_at = Some(Instant::now());
+                            let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+                            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                        }
                         let (kind, label) = describe(pair.carrier, pair.path, pair.label_addr);
                         host.on_transport_discovered(kind, label);
                         if let Some(task) = bulk_task.take() {
                             task.abort();
                         }
                         bulk_task = start_bulk(&control);
+                        if let Some(task) = media_tile_task.take() {
+                            task.abort();
+                        }
+                        media_tile_task = spawn_media_tile_task(
+                            &control,
+                            &media,
+                            &relay_clamp,
+                            &static_tile_receiver,
+                            &static_tile_dims,
+                            &decode_stats,
+                        );
                         replace_viewer_pifs_acceptor(
                             &mut viewer_pifs_acceptor,
                             &control,
@@ -5579,6 +7438,24 @@ async fn run_pinned_viewer(
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
+                        let _ = control.send_raw_datagram(Bytes::from_static(
+                            &plugged_in_protocol::MAGIC_PIKE,
+                        ));
+                        if gdr_loss_recovery {
+                            let _ = control.send_raw_datagram(Bytes::from_static(
+                                &plugged_in_media::MAGIC_GDR1,
+                            ));
+                        }
+                        if portal_receiver.as_ref().is_some_and(|r| r.is_ready()) {
+                            let _ = control.send_raw_datagram(Bytes::from_static(
+                                &plugged_in_protocol::MAGIC_PRTL,
+                            ));
+                        }
+                        if static_tile_receiver.is_some() {
+                            let _ = control.send_raw_datagram(Bytes::from_static(
+                                &plugged_in_protocol::MAGIC_RTIL,
+                            ));
+                        }
                         send_clkp_probe(&control);
                         status.phase = RecoveryPhase::Recovered;
                         status.pair_generation = pair_generation;
@@ -5605,9 +7482,21 @@ async fn run_pinned_viewer(
                     break;
                 }
                 if decode_stats.decode_error_flag.swap(false, Ordering::AcqRel) {
-                    reassembler.mark_decode_error();
+                    if reassembler.gdr_enabled() || reassembler.gdr_wave_active() {
+                        reassembler.notify_decoder_gdr_failure();
+                    } else {
+                        reassembler.mark_decode_error();
+                    }
                 }
-                scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
+                if portal_tap
+                    .as_ref()
+                    .is_some_and(|tap| tap.take_upstream_keyframe_request())
+                {
+                    manual_keyframe_req = true;
+                    scheduled_vack = Some(0);
+                } else {
+                    scheduled_vack = Some(PROMPT_VACK_MIN_INTERVAL_US);
+                }
             }
             ev = rebind.next_rebind() => {
                 if recovery.is_some() {
@@ -5759,6 +7648,445 @@ async fn run_pinned_viewer(
                     }
                     continue;
                 }
+                if dgram.len() == 4 && dgram[0..4] == plugged_in_protocol::MAGIC_PIKE {
+                    host_supports_piks_epoch = true;
+                    direct_input.on_piks_epoch_negotiated(&control);
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == plugged_in_media::MAGIC_GDR1 {
+                    if dgram.len() == 4 && gdr_loss_recovery {
+                        host_supports_gdr = true;
+                        reassembler.set_gdr_enabled(true);
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == plugged_in_protocol::MAGIC_PRTL {
+                    if dgram.len() == 4 {
+                        host_supports_portal = true;
+                        direct_input.set_portal_host_negotiated(true);
+                        let now_relayed = relay_clamp.is_relayed()
+                            || control.is_relayed()
+                            || media.is_relayed();
+                        if now_relayed {
+                            let (_, seq) = direct_input.transition_portal_relay(true);
+                            if seq > 0 {
+                                let wire = crate::portal::encode_portal_relay_suspend(true, seq);
+                                let _ = control.send_raw_datagram(Bytes::copy_from_slice(&wire));
+                                last_prsp_sent_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == plugged_in_protocol::MAGIC_RTIL {
+                    if dgram.len() == 4 {
+                        host_supports_static_tiles = true;
+                    }
+                    continue;
+                }
+                if dgram.len() == crate::portal::PRSP_DATAGRAM_LEN
+                    && dgram[0..4] == crate::portal::MAGIC_PRSA
+                {
+                    if let Some((suspended, seq)) =
+                        crate::portal::decode_portal_relay_suspend_ack(&dgram)
+                        && direct_input.ack_portal_prsp(suspended, seq)
+                    {
+                        text_wake.notify_one();
+                    }
+                    continue;
+                }
+                if dgram.len() > 4 && dgram[0..4] == plugged_in_protocol::MAGIC_PRCT {
+                    if let Some(ref sink) = portal_receiver
+                        && let Some(rect) = crate::portal::decode_portal_rect_datagram(&dgram)
+                    {
+                        direct_input.set_portal_host_negotiated(true);
+                        let bit = 1u16 << rect.stream_id;
+                        if !sink.is_ready() {
+                            // If a previously visible stream regressed readiness, immediately
+                            // revoke host portal routing via sequenced `MAGIC_PRSP(true)` without
+                            // invoking `on_portal_rect` or emitting `MAGIC_PRCA` (H9, R43 H2).
+                            if rect.visible
+                                && ((portal_visible_mask & bit) != 0
+                                    || portal_pending_prca.contains_key(&rect.stream_id))
+                            {
+                                revoke_portal_stream(
+                                    rect.stream_id,
+                                    PortalRevokeReason::NotReady,
+                                    portal_receiver.as_ref(),
+                                    &mut portal_streams,
+                                    &mut portal_visible_mask,
+                                    &mut portal_hidden_mask,
+                                    &mut portal_acked_mask,
+                                    &mut portal_pending_prca,
+                                    &mut portal_prca_retries,
+                                    &mut portal_revoked_mask,
+                                    &mut portal_revoked_input_ready_mask,
+                                    &mut portal_revoked_input_ready_gen,
+                                    &mut portal_revoked_rect_reject_mask,
+                                    &mut portal_terminal_failed_mask,
+                                    &portal_max_seen_gen,
+                                    &mut portal_last_delivered_frame,
+                                    &control,
+                                    &direct_input,
+                                    &mut last_prsp_sent_at,
+                                );
+                            }
+                            continue;
+                        }
+                        let any_relayed =
+                            relay_clamp.is_relayed() || media.is_relayed() || control.is_relayed();
+                        let fresh_gen = portal_max_seen_gen
+                            .get(&rect.stream_id)
+                            .is_none_or(|&(max_seen, _)| rect.generation > max_seen);
+                        // R45 M5 / R46 M6-M7: A fresh visible generation arriving while
+                        // `sink.is_ready()` and stream is NOT terminally failed recovers a
+                        // transiently revoked stream (as long as no other stream remains
+                        // permanently/actively revoked and transport is direct).
+                        let recovered_on_fresh_prct = rect.visible
+                            && fresh_gen
+                            && !any_relayed
+                            && portal_revoked_mask != 0
+                            && (portal_terminal_failed_mask & bit) == 0
+                            && !sink.portal_stream_failed(rect.stream_id)
+                            && {
+                                let mut remaining_revoked = portal_revoked_mask & !bit;
+                                for sid in plugged_in_protocol::PORTAL_STREAM_ID_MIN
+                                    ..=plugged_in_protocol::PORTAL_STREAM_ID_MAX
+                                {
+                                    let other_bit = 1u16 << sid;
+                                    if (remaining_revoked & other_bit) == 0
+                                        || (portal_terminal_failed_mask & other_bit) != 0
+                                        || sink.portal_stream_failed(sid)
+                                        || (portal_revoked_rect_reject_mask & other_bit) != 0
+                                    {
+                                        continue;
+                                    }
+                                    if (portal_revoked_input_ready_mask & other_bit) != 0 {
+                                        let revoked_gen =
+                                            portal_revoked_input_ready_gen[usize::from(sid)];
+                                        let latest_gen =
+                                            portal_max_seen_gen.get(&sid).map_or(0, |(g, _)| *g);
+                                        if !sink.portal_input_ready(sid, revoked_gen)
+                                            && !(latest_gen != revoked_gen
+                                                && sink.portal_input_ready(sid, latest_gen))
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    remaining_revoked &= !other_bit;
+                                }
+                                remaining_revoked == 0
+                            };
+                        let relayed_now = any_relayed
+                            || (!recovered_on_fresh_prct
+                                && (portal_suspended_for_relay || portal_revoked_mask != 0));
+                        if rect.visible && relayed_now {
+                            // Never accept or acknowledge visible layouts (including equal-gen
+                            // duplicates) while relayed or revoked; signal the host to suspend
+                            // portal routing via rate-limited sequenced `MAGIC_PRSP` (H11, R43 H2).
+                            send_portal_prsp_if_due(
+                                &control,
+                                &direct_input,
+                                &mut last_prsp_sent_at,
+                                Instant::now(),
+                            );
+                            continue;
+                        }
+                        if let Some(&(max_seen, last_rect)) =
+                            portal_max_seen_gen.get(&rect.stream_id)
+                        {
+                            if rect.generation < max_seen {
+                                // Reject regressive portal layout generation (H4).
+                                continue;
+                            }
+                            if rect.generation == max_seen {
+                                // Only re-ack identical duplicate at equal generation when local
+                                // stream visibility matches (H4/H9/H11). For visible duplicates,
+                                // re-validate sink acceptance and decode failure so a rejecting
+                                // or failed sink immediately revokes host routing instead of
+                                // emitting a second `MAGIC_PRCA` (R43 H1/H2).
+                                let local_matches = if rect.visible {
+                                    (portal_visible_mask & bit) != 0
+                                } else {
+                                    (portal_visible_mask & bit) == 0
+                                };
+                                if rect.visible {
+                                    if (portal_terminal_failed_mask & bit) != 0
+                                        || sink.portal_stream_failed(rect.stream_id)
+                                    {
+                                        if (portal_visible_mask & bit) != 0
+                                            || portal_pending_prca.contains_key(&rect.stream_id)
+                                        {
+                                            revoke_portal_stream(
+                                                rect.stream_id,
+                                                PortalRevokeReason::StreamFailed,
+                                                portal_receiver.as_ref(),
+                                                &mut portal_streams,
+                                                &mut portal_visible_mask,
+                                                &mut portal_hidden_mask,
+                                                &mut portal_acked_mask,
+                                                &mut portal_pending_prca,
+                                                &mut portal_prca_retries,
+                                                &mut portal_revoked_mask,
+                                                &mut portal_revoked_input_ready_mask,
+                                                &mut portal_revoked_input_ready_gen,
+                                                &mut portal_revoked_rect_reject_mask,
+                                                &mut portal_terminal_failed_mask,
+                                                &portal_max_seen_gen,
+                                                &mut portal_last_delivered_frame,
+                                                &control,
+                                                &direct_input,
+                                                &mut last_prsp_sent_at,
+                                            );
+                                        }
+                                    } else if rect == last_rect && local_matches {
+                                        if !sink.is_ready()
+                                            || !sink.on_portal_rect(rect, rect.generation)
+                                        {
+                                            let reason = if !sink.is_ready() {
+                                                PortalRevokeReason::NotReady
+                                            } else {
+                                                PortalRevokeReason::RectRejected
+                                            };
+                                            revoke_portal_stream(
+                                                rect.stream_id,
+                                                reason,
+                                                portal_receiver.as_ref(),
+                                                &mut portal_streams,
+                                                &mut portal_visible_mask,
+                                                &mut portal_hidden_mask,
+                                                &mut portal_acked_mask,
+                                                &mut portal_pending_prca,
+                                                &mut portal_prca_retries,
+                                                &mut portal_revoked_mask,
+                                                &mut portal_revoked_input_ready_mask,
+                                                &mut portal_revoked_input_ready_gen,
+                                                &mut portal_revoked_rect_reject_mask,
+                                                &mut portal_terminal_failed_mask,
+                                                &portal_max_seen_gen,
+                                                &mut portal_last_delivered_frame,
+                                                &control,
+                                                &direct_input,
+                                                &mut last_prsp_sent_at,
+                                            );
+                                        } else if sink
+                                            .portal_input_ready(rect.stream_id, rect.generation)
+                                        {
+                                            portal_pending_prca.remove(&rect.stream_id);
+                                            portal_acked_mask |= bit;
+                                            let prca = plugged_in_protocol::encode_portal_rect_ack(
+                                                rect.stream_id,
+                                                rect.generation,
+                                            );
+                                            let _ = control
+                                                .send_raw_datagram(Bytes::copy_from_slice(&prca));
+                                        } else if (portal_acked_mask & bit) != 0 {
+                                            revoke_portal_stream(
+                                                rect.stream_id,
+                                                PortalRevokeReason::InputNotReady,
+                                                portal_receiver.as_ref(),
+                                                &mut portal_streams,
+                                                &mut portal_visible_mask,
+                                                &mut portal_hidden_mask,
+                                                &mut portal_acked_mask,
+                                                &mut portal_pending_prca,
+                                                &mut portal_prca_retries,
+                                                &mut portal_revoked_mask,
+                                                &mut portal_revoked_input_ready_mask,
+                                                &mut portal_revoked_input_ready_gen,
+                                                &mut portal_revoked_rect_reject_mask,
+                                                &mut portal_terminal_failed_mask,
+                                                &portal_max_seen_gen,
+                                                &mut portal_last_delivered_frame,
+                                                &control,
+                                                &direct_input,
+                                                &mut last_prsp_sent_at,
+                                            );
+                                        }
+                                    }
+                                } else if rect == last_rect && sink.is_ready() && local_matches {
+                                    let prca = plugged_in_protocol::encode_portal_rect_ack(
+                                        rect.stream_id,
+                                        rect.generation,
+                                    );
+                                    let _ =
+                                        control.send_raw_datagram(Bytes::copy_from_slice(&prca));
+                                }
+                                continue;
+                            }
+                        }
+                        if rect.visible
+                            && ((portal_terminal_failed_mask & bit) != 0
+                                || sink.portal_stream_failed(rect.stream_id))
+                        {
+                            if (portal_visible_mask & bit) != 0
+                                || portal_pending_prca.contains_key(&rect.stream_id)
+                            {
+                                revoke_portal_stream(
+                                    rect.stream_id,
+                                    PortalRevokeReason::StreamFailed,
+                                    portal_receiver.as_ref(),
+                                    &mut portal_streams,
+                                    &mut portal_visible_mask,
+                                    &mut portal_hidden_mask,
+                                    &mut portal_acked_mask,
+                                    &mut portal_pending_prca,
+                                    &mut portal_prca_retries,
+                                    &mut portal_revoked_mask,
+                                    &mut portal_revoked_input_ready_mask,
+                                    &mut portal_revoked_input_ready_gen,
+                                    &mut portal_revoked_rect_reject_mask,
+                                    &mut portal_terminal_failed_mask,
+                                    &portal_max_seen_gen,
+                                    &mut portal_last_delivered_frame,
+                                    &control,
+                                    &direct_input,
+                                    &mut last_prsp_sent_at,
+                                );
+                            }
+                            continue;
+                        }
+                        // R47 M6: Reject excess visible streams beyond `MAX_PORTAL_STREAMS`
+                        // BEFORE invoking `sink.on_portal_rect`, marking visibility, or sending
+                        // `MAGIC_PRCA`.
+                        if rect.visible
+                            && !portal_streams.contains_key(&rect.stream_id)
+                            && portal_streams.len() >= plugged_in_protocol::MAX_PORTAL_STREAMS
+                        {
+                            continue;
+                        }
+                        if !sink.on_portal_rect(rect, rect.generation) {
+                            // Do NOT mutate stream state or send `MAGIC_PRCA` until accepted (H9).
+                            // If this stream was already visible or awaiting deferred PRCA, revoke
+                            // host routing via sequenced `MAGIC_PRSP(true)` (R43 H2).
+                            if rect.visible
+                                && ((portal_visible_mask & bit) != 0
+                                    || portal_pending_prca.contains_key(&rect.stream_id)
+                                    || recovered_on_fresh_prct)
+                            {
+                                let reason = if !sink.is_ready() {
+                                    PortalRevokeReason::NotReady
+                                } else {
+                                    PortalRevokeReason::RectRejected
+                                };
+                                revoke_portal_stream(
+                                    rect.stream_id,
+                                    reason,
+                                    portal_receiver.as_ref(),
+                                    &mut portal_streams,
+                                    &mut portal_visible_mask,
+                                    &mut portal_hidden_mask,
+                                    &mut portal_acked_mask,
+                                    &mut portal_pending_prca,
+                                    &mut portal_prca_retries,
+                                    &mut portal_revoked_mask,
+                                    &mut portal_revoked_input_ready_mask,
+                                    &mut portal_revoked_input_ready_gen,
+                                    &mut portal_revoked_rect_reject_mask,
+                                    &mut portal_terminal_failed_mask,
+                                    &portal_max_seen_gen,
+                                    &mut portal_last_delivered_frame,
+                                    &control,
+                                    &direct_input,
+                                    &mut last_prsp_sent_at,
+                                );
+                            }
+                            continue;
+                        }
+                        if recovered_on_fresh_prct {
+                            portal_revoked_mask &= !bit;
+                            portal_revoked_input_ready_mask &= !bit;
+                            portal_revoked_input_ready_gen[usize::from(rect.stream_id)] = 0;
+                            portal_revoked_rect_reject_mask &= !bit;
+                            portal_hidden_mask &= !bit;
+                            reconcile_recovered_portal_revocations(
+                                sink.as_ref(),
+                                any_relayed,
+                                false,
+                                &mut portal_revoked_mask,
+                                &mut portal_revoked_input_ready_mask,
+                                &mut portal_revoked_input_ready_gen,
+                                &mut portal_revoked_rect_reject_mask,
+                                &mut portal_terminal_failed_mask,
+                                &mut portal_hidden_mask,
+                                &portal_max_seen_gen,
+                                &mut portal_suspended_for_relay,
+                                &mut viewer_portal_relay_abort,
+                                &mut portal_streams,
+                                &control,
+                                &direct_input,
+                                &mut prsp_resume_retries,
+                                &mut last_prsp_sent_at,
+                            );
+                        }
+                        portal_max_seen_gen.insert(rect.stream_id, (rect.generation, rect));
+                        portal_prca_retries.remove(&rect.stream_id);
+                        if rect.visible {
+                            let was_visible = (portal_visible_mask & bit) != 0;
+                            portal_visible_mask |= bit;
+                            portal_hidden_mask &= !bit;
+                            if !was_visible {
+                                if portal_streams.contains_key(&rect.stream_id)
+                                    || portal_streams.len()
+                                        < plugged_in_protocol::MAX_PORTAL_STREAMS
+                                {
+                                    let mut state = PortalStreamState::new(true);
+                                    send_portal_pkfr(
+                                        rect.stream_id,
+                                        &mut state,
+                                        &control,
+                                        Instant::now(),
+                                    );
+                                    portal_streams.insert(rect.stream_id, state);
+                                }
+                            } else if let Some(state) = portal_streams.get_mut(&rect.stream_id) {
+                                state.visible = true;
+                                if state.reasm.has_incomplete_frames() {
+                                    state.reasm.mark_decode_error();
+                                    state.incomplete_since = None;
+                                    send_portal_pkfr(
+                                        rect.stream_id,
+                                        state,
+                                        &control,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            if sink.portal_input_ready(rect.stream_id, rect.generation) {
+                                portal_pending_prca.remove(&rect.stream_id);
+                                portal_acked_mask |= bit;
+                                let prca = plugged_in_protocol::encode_portal_rect_ack(
+                                    rect.stream_id,
+                                    rect.generation,
+                                );
+                                let _ = control.send_raw_datagram(Bytes::copy_from_slice(&prca));
+                            } else {
+                                portal_acked_mask &= !bit;
+                                portal_pending_prca.insert(rect.stream_id, rect.generation);
+                            }
+                        } else {
+                            portal_visible_mask &= !bit;
+                            portal_hidden_mask |= bit;
+                            portal_acked_mask &= !bit;
+                            portal_pending_prca.remove(&rect.stream_id);
+                            if let Some(removed) = portal_streams.remove(&rect.stream_id)
+                                && let Some(max_fid) = removed.max_seen_frame_id
+                            {
+                                update_portal_last_delivered_frame(
+                                    &mut portal_last_delivered_frame,
+                                    rect.stream_id,
+                                    max_fid,
+                                );
+                            }
+                            let prca = plugged_in_protocol::encode_portal_rect_ack(
+                                rect.stream_id,
+                                rect.generation,
+                            );
+                            let _ = control.send_raw_datagram(Bytes::copy_from_slice(&prca));
+                        }
+                    }
+                    continue;
+                }
                 if dgram[..] == crate::MAGIC_PCTL {
                     host.on_input_ignored();
                     continue;
@@ -5797,18 +8125,13 @@ async fn run_pinned_viewer(
                     && let Ok(ControlMessage::TextCommitAck(ack)) =
                         ControlMessage::from_bytes(&dgram[4..])
                 {
-                    let mut state = text_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.text_epoch == text_conn_epoch
-                        && state.queue.on_ack(ack)
-                        && state.supports_utf8_text
-                        && state.ready
-                        && let Some(chunk) = state.queue.poll_transmit(now_monotonic_us())
-                        && let Some(pkt) = crate::encode_pitx_datagram(&chunk)
-                    {
-                        let _ = control.send_raw_datagram(pkt);
-                    }
+                    let _ = try_transmit_queued_text(
+                        &text_state,
+                        text_conn_epoch,
+                        &direct_input,
+                        &control,
+                        Some(ack),
+                    );
                     continue;
                 }
                 if let Some(a) = &mut audio {
@@ -5868,8 +8191,21 @@ async fn run_pinned_viewer(
                         ..
                     }) = ControlMessage::from_bytes(&dgram[4..])
                 {
-                    if stream_gen > 0 && stream_gen != active_stream_gen {
+                    if stream_gen == 0 || stream_gen < active_stream_gen {
+                        // Reject regressive or zero `VCFG` `stream_gen` (M2).
+                        continue;
+                    }
+                    if stream_gen > active_stream_gen {
                         active_stream_gen = stream_gen;
+                        active_stream_gen_shared.store(active_stream_gen, Ordering::Release);
+                        decode_stats
+                            .active_stream_gen
+                            .store(active_stream_gen, Ordering::Release);
+                        advance_tile_fence_monotonic(
+                            &decode_stats.active_tile_fence,
+                            active_stream_gen,
+                            0,
+                        );
                         reassembler.fence_nack_state();
                         while let Ok(Some(ef)) = reassembler.poll_ready() {
                             ready_frames.push(ef);
@@ -5877,6 +8213,10 @@ async fn run_pinned_viewer(
                     }
                     if width > 0 && height > 0 {
                         last_dims = (u32::from(width), u32::from(height));
+                        static_tile_dims.store(
+                            (u32::from(width) << 16) | u32::from(height),
+                            Ordering::Release,
+                        );
                     }
                     if !cursor_separated {
                         // Host capture embeds the cursor: suppress any overlay cursor at once.
@@ -5969,6 +8309,173 @@ async fn run_pinned_viewer(
                     if absorb_post_bind_datagram(&media, &dgram, BindLegRole::Media) {
                         continue;
                     }
+                    if dgram.len() > 9 && dgram[0..4] == plugged_in_protocol::MAGIC_PVID {
+                        let portal_relayed = relay_clamp.is_relayed()
+                            || media.is_relayed()
+                            || control.is_relayed()
+                            || portal_suspended_for_relay
+                            || portal_revoked_mask != 0;
+                        if portal_relayed {
+                            if let Some((stream_id, slice_gen, inner_slice)) =
+                                crate::portal::unwrap_portal_video_slice_with_generation(&dgram)
+                                && let Some(hdr) =
+                                    plugged_in_media::VideoSliceHeader::decode(&inner_slice)
+                                && slice_gen.is_none_or(|g| {
+                                    portal_max_seen_gen
+                                        .get(&stream_id)
+                                        .is_none_or(|&(max_g, _)| g <= max_g)
+                                })
+                            {
+                                update_portal_last_delivered_frame(
+                                    &mut portal_last_delivered_frame,
+                                    stream_id,
+                                    hdr.frame_id,
+                                );
+                            }
+                            if !portal_suspended_for_relay {
+                                portal_suspended_for_relay = true;
+                                prsp_resume_retries = 0;
+                                // Publish pending suspension BEFORE invoking the synchronous hide
+                                // callback so direct connectivity returning during the callback
+                                // still hits the `PRSA` routing barrier.
+                                if portal_receiver.is_some() {
+                                    let (changed, seq) = direct_input.transition_portal_relay(true);
+                                    if changed || !direct_input.is_portal_prsp_acked() {
+                                        last_prsp_sent_at = Some(Instant::now());
+                                        let wire =
+                                            crate::portal::encode_portal_relay_suspend(true, seq);
+                                        let _ = control
+                                            .send_raw_datagram(Bytes::copy_from_slice(&wire));
+                                    }
+                                }
+                                advance_portal_watermarks_from_streams(
+                                    &portal_streams,
+                                    &mut portal_last_delivered_frame,
+                                );
+                                clear_portal_streams_with_hidden_rects(
+                                    portal_receiver.as_ref(),
+                                    &mut portal_streams,
+                                    &mut portal_visible_mask,
+                                    &mut portal_hidden_mask,
+                                    &portal_max_seen_gen,
+                                );
+                                portal_acked_mask = 0;
+                                portal_pending_prca.clear();
+                                portal_prca_retries.clear();
+                            } else if portal_receiver.is_some() {
+                                send_portal_prsp_if_due(
+                                    &control,
+                                    &direct_input,
+                                    &mut last_prsp_sent_at,
+                                    Instant::now(),
+                                );
+                            }
+                            continue;
+                        }
+                        if let Some(ref sink) = portal_receiver
+                            && let Some((stream_id, slice_gen, inner_slice)) =
+                                crate::portal::unwrap_portal_video_slice_with_generation(&dgram)
+                        {
+                            let bit = 1u16 << stream_id;
+                            if (portal_hidden_mask & bit) != 0 || (portal_visible_mask & bit) == 0 {
+                                if let Some(hdr) =
+                                    plugged_in_media::VideoSliceHeader::decode(&inner_slice)
+                                    && slice_gen.is_none_or(|g| {
+                                        portal_max_seen_gen
+                                            .get(&stream_id)
+                                            .is_none_or(|&(max_g, _)| g <= max_g)
+                                    })
+                                {
+                                    update_portal_last_delivered_frame(
+                                        &mut portal_last_delivered_frame,
+                                        stream_id,
+                                        hdr.frame_id,
+                                    );
+                                }
+                                // Discard pre-layout / hidden `PVID` slices cleanly until
+                                // `MAGIC_PRCT(visible: true)` is accepted (H5).
+                                continue;
+                            }
+                            if let Some(state) = portal_streams.get_mut(&stream_id)
+                                && state.visible
+                            {
+                                let slice_frame_id =
+                                    plugged_in_media::VideoSliceHeader::decode(&inner_slice)
+                                        .map(|h| h.frame_id);
+                                if let Some(slice_gen) = slice_gen
+                                    && portal_max_seen_gen.get(&stream_id).map(|&(g, _)| g)
+                                        != Some(slice_gen)
+                                {
+                                    // Drop pre-hide or mismatched-generation portal slices
+                                    // immediately before feeding `reasm` or updating watermarks.
+                                    // When an undelivered in-flight frame (e.g. a gen-1 final
+                                    // static P-frame overtaken by visible `PRCT(gen=2)`) is
+                                    // dropped, mark the reassembler awaiting an IDR and request
+                                    // `PKFR` immediately so the portal self-heals (R43 M8).
+                                    let is_stale_delivered = slice_frame_id.is_some_and(|fid| {
+                                        portal_last_delivered_frame
+                                            .get(&stream_id)
+                                            .is_some_and(|&last_id| seq_le_u32(fid, last_id))
+                                    });
+                                    if !is_stale_delivered {
+                                        let was_portal_waiting = state.reasm.needs_keyframe();
+                                        state.reasm.mark_decode_error();
+                                        let now = Instant::now();
+                                        if !was_portal_waiting
+                                            || state.last_pkfr_at.is_none_or(|t| {
+                                                now.duration_since(t)
+                                                    >= Duration::from_millis(150)
+                                            })
+                                        {
+                                            send_portal_pkfr(stream_id, state, &control, now);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(slice_frame_id) = slice_frame_id
+                                    && let Some(&last_id) =
+                                        portal_last_delivered_frame.get(&stream_id)
+                                    && seq_le_u32(slice_frame_id, last_id)
+                                {
+                                    // Drop stale/duplicate portal slices across hide/show/relay so
+                                    // `needs_keyframe` remains latched until a fresh IDR.
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                let was_portal_waiting = state.reasm.needs_keyframe();
+                                if let Ok(maybe_encoded) =
+                                    state.reasm.push_datagram_bytes(inner_slice)
+                                {
+                                    if let Some(slice_frame_id) = slice_frame_id {
+                                        state.note_seen_frame_id(slice_frame_id);
+                                    }
+                                    if let Some(encoded) = maybe_encoded {
+                                        update_portal_last_delivered_frame(
+                                            &mut portal_last_delivered_frame,
+                                            stream_id,
+                                            encoded.frame_id,
+                                        );
+                                        sink.on_portal_encoded_frame(stream_id, encoded);
+                                        state.incomplete_since =
+                                            state.reasm.has_incomplete_frames().then_some(now);
+                                    } else if state.reasm.has_incomplete_frames() {
+                                        state.incomplete_since.get_or_insert(now);
+                                    } else {
+                                        state.incomplete_since = None;
+                                    }
+                                }
+                                drain_portal_stream_ready(
+                                    stream_id,
+                                    state,
+                                    was_portal_waiting,
+                                    sink.as_ref(),
+                                    &control,
+                                    &mut portal_last_delivered_frame,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     win_bytes += dgram.len() as u64;
                     if let Some(a) = &mut audio {
                         if control.network_path().is_relayed() || media.network_path().is_relayed()
@@ -6006,6 +8513,8 @@ async fn run_pinned_viewer(
                             &mut flight_prod,
                             &mut last_probe_ts_us,
                             &mut last_probe_rx_us,
+                            portal_tap.as_deref(),
+                            active_stream_gen,
                         );
                     }
                     if nack_enabled {
@@ -6040,7 +8549,16 @@ async fn run_pinned_viewer(
             &mut flight_prod,
             &mut last_probe_ts_us,
             &mut last_probe_rx_us,
+            portal_tap.as_deref(),
+            active_stream_gen,
         );
+        if portal_tap
+            .as_ref()
+            .is_some_and(|tap| tap.take_upstream_keyframe_request())
+        {
+            manual_keyframe_req = true;
+            scheduled_vack = Some(0);
+        }
         if active_stream_gen != 0
             && (pair_generation == 1
                 || decode_stats.decoder_generation.load(Ordering::Acquire) == pair_generation)
@@ -6065,8 +8583,19 @@ async fn run_pinned_viewer(
         }
     }
 
-    // Close text admission immediately upon exiting the session loop, before any external
-    // callbacks (`report`, `AudioSink::stop`) or resource drops run.
+    // Close text admission and hide any active visible portals immediately upon exiting the
+    // session loop, before any external callbacks (`on_peer_disconnected`, `report`,
+    // `AudioSink::stop`) or resource drops run (R47 M5).
+    clear_portal_streams_with_hidden_rects(
+        portal_receiver.as_ref(),
+        &mut portal_streams,
+        &mut portal_visible_mask,
+        &mut portal_hidden_mask,
+        &portal_max_seen_gen,
+    );
+    if let Some(ref tap) = portal_tap {
+        tap.close();
+    }
     text_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6091,6 +8620,9 @@ async fn run_pinned_viewer(
     drop(mic_renew);
     drop(mic);
     if let Some(task) = cam_tx_task.take() {
+        task.abort();
+    }
+    if let Some(task) = media_tile_task.take() {
         task.abort();
     }
     drop(cam_drainer);
@@ -6461,6 +8993,7 @@ mod tests {
                 hvcc_payload: vec![],
             },
             reasm_us: 0,
+            stream_gen: 1,
         }
     }
 
@@ -6577,6 +9110,8 @@ mod tests {
             &mut flight_prod,
             &mut last_probe_ts_us,
             &mut last_probe_rx_us,
+            None,
+            1,
         );
 
         assert!(
@@ -6608,6 +9143,8 @@ mod tests {
             &mut flight_prod,
             &mut last_probe_ts_us,
             &mut last_probe_rx_us,
+            None,
+            1,
         );
         let state = queue.state.lock().unwrap();
         let queued_ids: Vec<u32> = state.frames.iter().map(|j| j.encoded.frame_id).collect();
@@ -7217,6 +9754,10 @@ mod tests {
             iroh: None,
             expires_at_unix_s: 0,
             pixel_format: None,
+            portal_tap: None,
+            portal_receiver: None,
+            static_tile_receiver: None,
+            gdr_loss_recovery: false,
         };
         struct NullHost;
         impl ScreenShareHost for NullHost {
@@ -7567,6 +10108,10 @@ mod tests {
                 iroh: None,
                 expires_at_unix_s: 0,
                 pixel_format: None,
+                portal_tap: None,
+                portal_receiver: None,
+                static_tile_receiver: None,
+                gdr_loss_recovery: false,
             },
             Arc::new(NullHost(connected_host)),
         );
@@ -7823,6 +10368,10 @@ mod tests {
                 iroh: None,
                 expires_at_unix_s: 0,
                 pixel_format: None,
+                portal_tap: None,
+                portal_receiver: None,
+                static_tile_receiver: None,
+                gdr_loss_recovery: false,
             },
             Arc::new(NullHost(connected_host)),
         );
@@ -8540,6 +11089,7 @@ mod tests {
             tx: cmd_tx,
             allow_input: false,
             direct_input,
+            text_state: Arc::new(Mutex::new(TextCommitChannelState::new())),
             mic_revoke: Some(mic_revoke),
             camera_revoke: None,
             active_presentation: Arc::new(AtomicBool::new(true)),
@@ -8631,6 +11181,9 @@ mod tests {
             sound: None,
             audio_telemetry: None,
             quality_preset: Arc::new(AtomicU8::new(QualityPreset::Auto as u8)),
+            active_stream_gen: Arc::new(AtomicU32::new(1)),
+            decoded_frame_stream_gen: Arc::new(AtomicU64::new(0)),
+            bulk_cancelled_count: Arc::new(AtomicU64::new(0)),
             text_state: Arc::new(Mutex::new(TextCommitChannelState::new())),
             text_wake: Arc::new(tokio::sync::Notify::new()),
             relay_clamp: Arc::new(crate::relay_clamp::RelayClampGovernor::default()),
@@ -8643,6 +11196,7 @@ mod tests {
                 tx: guard_tx,
                 allow_input: false,
                 direct_input,
+                text_state: Arc::new(Mutex::new(TextCommitChannelState::new())),
                 mic_revoke: None,
                 camera_revoke: None,
                 active_presentation,
@@ -8766,7 +11320,7 @@ mod tests {
 
     #[tokio::test]
     async fn fenced_input_tracks_held_modifiers_mouse_drag_and_rejects_after_final_release() {
-        use plugged_in_protocol::{KEY_STATE_SNAPSHOT_DATAGRAM_LEN, KeyStateSnapshot, hid};
+        use plugged_in_protocol::{KeyStateSnapshot, hid};
         let (viewer_sim, host_sim) =
             plugged_in_transport::SimSession::pair(plugged_in_transport::NetProfile::LAN_CLEAN, 77);
         let telemetry = Arc::new(TelemetryHub::in_memory());
@@ -8809,10 +11363,8 @@ mod tests {
                     crate::pinned::decode_pifn_datagram(&dgram).expect("decode PIFN");
                 assert_eq!(fence, 5);
                 pifn_count += 1;
-            } else if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN
-                && dgram[0..4] == crate::MAGIC_PIKS
-            {
-                last_snapshot = KeyStateSnapshot::decode_datagram(&dgram);
+            } else if let Some(snap) = KeyStateSnapshot::decode_datagram(&dgram) {
+                last_snapshot = Some(snap);
             }
         }
         assert_eq!(pifn_count, 3);
@@ -8866,6 +11418,9 @@ mod tests {
             sound: None,
             audio_telemetry: None,
             quality_preset: Arc::new(AtomicU8::new(QualityPreset::Auto as u8)),
+            active_stream_gen: Arc::new(AtomicU32::new(1)),
+            decoded_frame_stream_gen: Arc::new(AtomicU64::new(0)),
+            bulk_cancelled_count: Arc::new(AtomicU64::new(0)),
             text_state: Arc::clone(&text_state),
             text_wake: Arc::new(tokio::sync::Notify::new()),
             relay_clamp: Arc::new(crate::relay_clamp::RelayClampGovernor::default()),
@@ -8878,6 +11433,7 @@ mod tests {
                 tx: guard_tx,
                 allow_input: true,
                 direct_input,
+                text_state: Arc::clone(&text_state),
                 mic_revoke: None,
                 camera_revoke: None,
                 active_presentation: Arc::new(AtomicBool::new(true)),
@@ -8943,5 +11499,35 @@ mod tests {
         assert_eq!(empty.decode_p50_us, 0);
         assert_eq!(empty.present_to_vsync_p50_us, 0);
         assert_eq!(empty.overwritten_frames, 3);
+    }
+
+    #[test]
+    fn r3_m2_active_tile_fence_rejects_stale_gen_callback_after_vcfg_advance() {
+        let fence = AtomicU64::new(pack_tile_fence(4, 10));
+        // Deliver VCFG(5) while gen 4's render callback is blocked.
+        assert!(advance_tile_fence_monotonic(&fence, 5, 0));
+        assert_eq!(fence.load(Ordering::Acquire), pack_tile_fence(5, 0));
+
+        // Release blocked gen 4's callback -> MUST NOT regress active_tile_fence back to gen 4.
+        assert!(!advance_tile_fence_monotonic(&fence, 4, 10));
+        assert!(!advance_tile_fence_monotonic(&fence, 4, 999));
+        assert_eq!(fence.load(Ordering::Acquire), pack_tile_fence(5, 0));
+
+        // Gen 5 frames advance monotonically, while earlier frames in gen 5 are rejected.
+        assert!(advance_tile_fence_monotonic(&fence, 5, 7));
+        assert!(!advance_tile_fence_monotonic(&fence, 5, 3));
+        assert_eq!(fence.load(Ordering::Acquire), pack_tile_fence(5, 7));
+
+        let make_tile = |frame_id: u32, stream_gen: u32| {
+            let mut wire = vec![0u8; plugged_in_protocol::STATIC_TILE_HEADER_LEN];
+            wire[0..4].copy_from_slice(&plugged_in_protocol::MAGIC_RTIL);
+            wire[4..8].copy_from_slice(&frame_id.to_le_bytes());
+            wire[8..12].copy_from_slice(&stream_gen.to_le_bytes());
+            wire
+        };
+        let packed = fence.load(Ordering::Acquire);
+        assert!(!tile_passes_fence(&make_tile(99, 4), packed));
+        assert!(!tile_passes_fence(&make_tile(6, 5), packed));
+        assert!(tile_passes_fence(&make_tile(7, 5), packed));
     }
 }

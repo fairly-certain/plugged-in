@@ -39,7 +39,7 @@ use crate::leg_pair::LegSession;
 use crate::media_send::{
     DeferredFlushReport, DeferredParityQueue, FrameSendError, HostRecoverySuppressor,
     PendingHostFrameTelemetry, SEND_BUFFER_HEADROOM, SLICE_RETX_MAX_RTT_US, SliceRetxCache,
-    commit_pending_frame_telemetry, effective_max_dgram, send_scheduled_with_retx,
+    commit_pending_frame_telemetry, effective_max_dgram, send_scheduled_with_retx_and_flags,
 };
 use crate::recovery::{
     FirstPictureRecoveryConfig, ForcedIdrThrottle, GateAckOutcome, GenerationFencedAbrGate,
@@ -157,9 +157,70 @@ pub struct PinnedHostStats {
     pifs_lazy_mounts_active: AtomicU64,
     /// Most recent 1 Hz redacted viewer runtime telemetry (`RTEL`) with arrival timestamp.
     viewer_rtel: std::sync::Mutex<Option<(Instant, plugged_in_protocol::ViewerRuntimeTelemetry)>>,
+    /// Whether bilateral `MAGIC_GDR1` loss recovery negotiated on the active pair.
+    gdr_negotiated: AtomicBool,
+    /// Headless integration-test override allowing `MAGIC_GDR1` negotiation without hardware
+    /// VA-API GDR support. Never enabled in production.
+    gdr_test_verified_override: AtomicBool,
+    /// Active GDR recovery wave state (`0 = idle`, `1 = wave start pending`, `2 = wave active`).
+    gdr_wave_state: AtomicU8,
 }
 
 impl PinnedHostStats {
+    /// Returns `true` when bilateral `MAGIC_GDR1` loss recovery is active on the current pair.
+    #[must_use]
+    pub fn gdr_loss_recovery_negotiated(&self) -> bool {
+        self.gdr_negotiated.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_gdr_negotiated(&self, active: bool) {
+        self.gdr_negotiated.store(active, Ordering::Release);
+    }
+
+    /// Test-only override permitting `MAGIC_GDR1` negotiation in headless loopback tests when
+    /// the local host GPU lacks verified GDR loss recovery. Never set in production.
+    #[doc(hidden)]
+    pub fn set_gdr_test_verified_override(&self, verified: bool) {
+        self.gdr_test_verified_override
+            .store(verified, Ordering::Release);
+    }
+
+    fn gdr_test_verified_override(&self) -> bool {
+        self.gdr_test_verified_override.load(Ordering::Acquire)
+    }
+
+    /// Test-only hook arming a GDR recovery wave so the production `media_task` sender emits
+    /// `FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START` on the next P-frame and `FLAG_GDR_RECOVERY` on
+    /// subsequent P-frames until a keyframe or [`Self::clear_gdr_wave_for_test`].
+    #[doc(hidden)]
+    pub fn arm_gdr_wave_for_test(&self) {
+        self.gdr_wave_state.store(1, Ordering::Release);
+    }
+
+    /// Test-only hook clearing any armed GDR recovery wave.
+    #[doc(hidden)]
+    pub fn clear_gdr_wave_for_test(&self) {
+        self.gdr_wave_state.store(0, Ordering::Release);
+    }
+
+    fn take_gdr_wave_slice_flags(&self) -> u16 {
+        loop {
+            match self.gdr_wave_state.load(Ordering::Acquire) {
+                1 => {
+                    if self
+                        .gdr_wave_state
+                        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return plugged_in_media::FLAG_GDR_RECOVERY
+                            | plugged_in_media::FLAG_GDR_WAVE_START;
+                    }
+                }
+                2 => return plugged_in_media::FLAG_GDR_RECOVERY,
+                _ => return 0,
+            }
+        }
+    }
     /// Wake only the pair preceding a validated seat rendezvous. A wake that races
     /// transport failure cannot tear down the newly installed pair.
     pub fn request_pair_replacement(&self, generation: u64) {
@@ -675,6 +736,12 @@ pub struct PinnedHostConfig {
     /// Optional receiver hardware decoder ceiling (e.g. `ReceiverVideoCapability::hevc_1080p60()`
     /// for mobile SoCs such as Qualcomm SM6375 with a hard `1920x1088` HEVC ceiling).
     pub receiver_video_capability: Option<ReceiverVideoCapability>,
+    /// Optional explicit virtual display width requested by the viewer (never inferred from
+    /// `receiver_video_capability` upper bounds).
+    pub requested_width: Option<u32>,
+    /// Optional explicit virtual display height requested by the viewer (never inferred from
+    /// `receiver_video_capability` upper bounds).
+    pub requested_height: Option<u32>,
     /// Optional negotiated video pixel format (`None` defaults to `PixelFormat::Nv12`).
     pub pixel_format: Option<plugged_in_media::PixelFormat>,
     /// Locked Decision 3 relay governor (`None` = fresh default `CappedRecovery` governor).
@@ -687,6 +754,15 @@ pub struct PinnedHostConfig {
     /// `LegSession::Iroh`: rebound (`network_change`) alongside the `quinn` endpoints on
     /// every debounced wake / network change. Always `None` without `iroh-wan`.
     pub iroh_rig: Option<crate::IrohRigHandle>,
+    /// Optional Phase 3B/3C/3D zero-reencode HEVC portal attachment.
+    pub portal: Option<crate::portal::PortalHostAttachment>,
+    /// Optional Phase 4A `StaticRefiner` v2 `MAGIC_RTIL` lossless RGB dirty-tile feed sent on the
+    /// `VI` bulk lane strictly when idle and never competing with video frames or input.
+    pub static_tile_rx: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+    /// Opt-in flag for bilateral `MAGIC_GDR1` Gradual Decoder Refresh loss recovery negotiation.
+    /// Defaults to `false` (fail closed to IDR). Even when `true`, Linux hosts only echo
+    /// `MAGIC_GDR1` when `probe_vaapi_gdr_capabilities().is_loss_recovery_ready()` returns `true`.
+    pub gdr_loss_recovery: bool,
 }
 
 impl PinnedHostConfig {
@@ -797,6 +873,62 @@ impl PinnedHostConfig {
         self.receiver_video_capability = Some(capability);
         self
     }
+
+    /// Set explicit requested virtual display dimensions (distinct from decoder upper bounds).
+    #[must_use]
+    pub fn with_requested_display_size(mut self, width: u32, height: u32) -> Self {
+        self.requested_width = Some(width);
+        self.requested_height = Some(height);
+        self
+    }
+
+    /// Opt-in runtime composition hook attaching a zero-reencode HEVC portal source, optional
+    /// direct-input bridge, and optional live [`plugged_in_protocol::PortalRect`] watch stream.
+    ///
+    /// Wired by the multi-hop coordinator / FFI layer (`PluggedInViewerSession` / Apple FFI);
+    /// defaults to `None` (fail-closed off) for ordinary single-hop sessions.
+    #[must_use]
+    pub fn with_portal(mut self, attachment: crate::portal::PortalHostAttachment) -> Self {
+        self.portal = Some(attachment);
+        self
+    }
+
+    /// Configure the outer viewer's advertised [`plugged_in_protocol::VideoChromaCapabilities`]
+    /// on an attached portal so incompatible late chroma publication retires the portal
+    /// dynamically (R44 M5).
+    #[must_use]
+    pub fn with_portal_viewer_chroma(
+        mut self,
+        viewer_video_chroma: Option<plugged_in_protocol::VideoChromaCapabilities>,
+    ) -> Self {
+        if let Some(ref mut portal) = self.portal {
+            portal.viewer_video_chroma = viewer_video_chroma;
+        }
+        self
+    }
+
+    /// Opt-in runtime composition hook attaching a Phase 4A `MAGIC_RTIL` lossless RGB dirty-tile
+    /// receiver drained strictly behind video frames, input activity, relay clamping, and ABR
+    /// stress.
+    ///
+    /// Wired by the multi-hop coordinator / FFI layer (`PluggedInViewerSession` / Apple FFI);
+    /// defaults to `None` (fail-closed off) for ordinary single-hop sessions.
+    #[must_use]
+    pub fn with_static_tile_rx(mut self, rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
+        self.static_tile_rx = Some(rx);
+        self
+    }
+
+    /// Opt-in hook enabling bilateral `MAGIC_GDR1` Gradual Decoder Refresh loss recovery
+    /// negotiation (fail-closed `false` by default for ordinary single-hop sessions).
+    ///
+    /// Even when set to `true`, the host only echoes `MAGIC_GDR1` on Linux when
+    /// `plugged_in_media::probe_vaapi_gdr_capabilities()` reports `is_loss_recovery_ready()`.
+    #[must_use]
+    pub fn with_gdr_loss_recovery(mut self, enabled: bool) -> Self {
+        self.gdr_loss_recovery = enabled;
+        self
+    }
 }
 
 impl fmt::Debug for PinnedHostConfig {
@@ -819,6 +951,11 @@ impl fmt::Debug for PinnedHostConfig {
             .field("has_cursor_sampler", &self.cursor_sampler.is_some())
             .field("has_bulk_pressure_feed", &self.bulk_pressure_feed.is_some())
             .field("bulk_workload", &self.bulk_workload)
+            .field("requested_width", &self.requested_width)
+            .field("requested_height", &self.requested_height)
+            .field("has_portal", &self.portal.is_some())
+            .field("has_static_tile_rx", &self.static_tile_rx.is_some())
+            .field("gdr_loss_recovery", &self.gdr_loss_recovery)
             .finish_non_exhaustive()
     }
 }
@@ -872,6 +1009,7 @@ pub(crate) async fn send_encoded_frame_pinned<S: TransportSession>(
         None,
         None,
         None,
+        0,
     )
     .await
     .0
@@ -953,8 +1091,9 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
     target_bitrate_kbps: Option<u32>,
     audio: Option<&AudioGrant>,
     retx: Option<(&std::sync::Mutex<SliceRetxCache>, u32)>,
+    slice_flags: u16,
 ) -> (PinnedSendOutcome, u16, u32, Vec<Bytes>, bool) {
-    let outcome = match send_scheduled_with_retx(
+    let outcome = match send_scheduled_with_retx_and_flags(
         media_session,
         frame,
         max_dgram,
@@ -964,6 +1103,7 @@ async fn send_encoded_frame_pinned_counted<S: TransportSession>(
         target_bitrate_kbps,
         audio,
         retx,
+        slice_flags,
     )
     .await
     {
@@ -1101,19 +1241,299 @@ fn build_pinned_frame_host(ef: &EncodedFrame, t: HostSendTiming) -> PendingHostF
     )
 }
 
+/// Fast-cadence (`50 ms`) retry attempts for unacked `MAGIC_PRCT` portal layout updates before
+/// switching to a gentle `500 ms` keepalive cadence (`PORTAL_RECT_KEEPALIVE_TICKS * 50 ms`).
+const MAX_PORTAL_RECT_RETRIES: u32 = 50;
+const PORTAL_RECT_KEEPALIVE_TICKS: u32 = 10;
+
+fn host_gdr_loss_recovery_ready(opt_in: bool, test_verified_override: bool) -> bool {
+    if !opt_in {
+        return false;
+    }
+    if test_verified_override {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        plugged_in_media::probe_vaapi_gdr_capabilities()
+            .is_some_and(|caps| caps.is_loss_recovery_ready())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prestarted_source_matches(
+    source: HostSourceMode,
+    prestarted_source: HostSourceMode,
+    prestarted_external: bool,
+    cursor_external: bool,
+    owner_matches: bool,
+) -> bool {
+    (source == HostSourceMode::Synthetic && prestarted_source == HostSourceMode::Synthetic)
+        || (matches!(source, HostSourceMode::Display | HostSourceMode::Virtual)
+            && prestarted_source == source
+            && prestarted_external == cursor_external
+            && owner_matches)
+}
+
 struct ReleasedInjector {
     lease: Option<SeatLease>,
     backend: Box<dyn InputInjector>,
+    /// `true` when `backend` is already wrapped in [`BoundsTrackingInjector`], preventing nested
+    /// re-wrapping across recovery pair replacements.
+    bounds_wrapped: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StampedDisplayBounds {
+    bounds: plugged_in_platform::DisplayBounds,
+    publication_gen: Option<u64>,
+}
+
+/// Generation-stamped logical bounds slot shared between the capture/encoder thread and the
+/// input injector wrapper so secondary virtual display origin/size updates propagate lock-free
+/// on the input hot path.
+#[derive(Default)]
+pub(super) struct ActiveDisplayBounds {
+    generation: AtomicU64,
+    bounds: std::sync::Mutex<Option<StampedDisplayBounds>>,
+}
+
+impl ActiveDisplayBounds {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(super) fn update(&self, bounds: plugged_in_platform::DisplayBounds) {
+        self.set_stamped(bounds, None);
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(super) fn update_virtual(
+        &self,
+        bounds: plugged_in_platform::DisplayBounds,
+        publication_gen: u64,
+    ) {
+        self.set_stamped(bounds, Some(publication_gen));
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn set_stamped(
+        &self,
+        bounds: plugged_in_platform::DisplayBounds,
+        publication_gen: Option<u64>,
+    ) {
+        *self
+            .bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StampedDisplayBounds {
+            bounds,
+            publication_gen,
+        });
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn load_if_changed(&self, seen_gen: &mut u64) -> Option<StampedDisplayBounds> {
+        let cur = self.generation.load(Ordering::Acquire);
+        if cur == *seen_gen {
+            return None;
+        }
+        *seen_gen = cur;
+        *self
+            .bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current_stamped(&self) -> Option<StampedDisplayBounds> {
+        *self
+            .bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current_valid(&self) -> Option<StampedDisplayBounds> {
+        let stamped = self.current_stamped()?;
+        let b = stamped.bounds;
+        (b.x.is_finite()
+            && b.y.is_finite()
+            && b.width.is_finite()
+            && b.height.is_finite()
+            && b.width > 0.0
+            && b.height > 0.0)
+            .then_some(stamped)
+    }
+}
+
+/// Prepare a reused injector across recovery pair replacement, rebinding unchanged valid virtual
+/// display bounds immediately after invalidation so input never remains `Unavailable` (H10-host).
+fn prepare_reused_injector(
+    guard: ReleasedInjector,
+    ctrl_display_bounds: &Arc<ActiveDisplayBounds>,
+    require_explicit_virtual_bounds: bool,
+) -> Box<dyn InputInjector> {
+    let mut injector = if guard.bounds_wrapped {
+        guard.backend
+    } else {
+        Box::new(BoundsTrackingInjector::new(
+            guard.backend,
+            Arc::clone(ctrl_display_bounds),
+        ))
+    };
+    if require_explicit_virtual_bounds {
+        injector.set_require_explicit_display_bounds(true);
+        injector.invalidate_display_bounds();
+        if let Some(stamped) = ctrl_display_bounds
+            .current_valid()
+            .or_else(|| ctrl_display_bounds.current_stamped())
+        {
+            let b = stamped.bounds;
+            injector.set_display_bounds_with_generation(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                stamped.publication_gen,
+            );
+        }
+    }
+    injector
+}
+
+/// Wraps any host [`InputInjector`] and forwards updated [`ActiveDisplayBounds`] before pointer
+/// injection or warping so macOS `MacInputInjector` stays pinned to a secondary virtual display.
+struct BoundsTrackingInjector {
+    inner: Box<dyn InputInjector>,
+    shared: Arc<ActiveDisplayBounds>,
+    seen_gen: u64,
+}
+
+impl BoundsTrackingInjector {
+    fn new(inner: Box<dyn InputInjector>, shared: Arc<ActiveDisplayBounds>) -> Self {
+        let mut wrapper = Self {
+            inner,
+            shared,
+            seen_gen: 0,
+        };
+        wrapper.sync_bounds();
+        wrapper
+    }
+
+    fn sync_bounds(&mut self) {
+        if let Some(stamped) = self.shared.load_if_changed(&mut self.seen_gen) {
+            let b = stamped.bounds;
+            self.inner.set_display_bounds_with_generation(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                stamped.publication_gen,
+            );
+        }
+    }
+}
+
+impl InputInjector for BoundsTrackingInjector {
+    fn inject(
+        &mut self,
+        event: &plugged_in_protocol::InputEvent,
+    ) -> Result<(), plugged_in_platform::PlatformError> {
+        self.sync_bounds();
+        self.inner.inject(event)
+    }
+
+    fn warp_normalized(
+        &mut self,
+        norm_x: f64,
+        norm_y: f64,
+    ) -> Result<(), plugged_in_platform::PlatformError> {
+        self.sync_bounds();
+        self.inner.warp_normalized(norm_x, norm_y)
+    }
+
+    fn reset_mouse_accumulator(&mut self) {
+        self.inner.reset_mouse_accumulator();
+    }
+
+    fn set_display_bounds(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        self.inner.set_display_bounds(x, y, width, height);
+    }
+
+    fn set_display_bounds_with_generation(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        publication_gen: Option<u64>,
+    ) {
+        self.inner
+            .set_display_bounds_with_generation(x, y, width, height, publication_gen);
+    }
+
+    fn set_require_explicit_display_bounds(&mut self, require: bool) {
+        self.inner.set_require_explicit_display_bounds(require);
+    }
+
+    fn invalidate_display_bounds(&mut self) {
+        self.inner.invalidate_display_bounds();
+    }
+
+    fn poll_inactivity(&mut self) {
+        self.inner.poll_inactivity();
+    }
+
+    fn supports_text_commit(&self) -> bool {
+        self.inner.supports_text_commit()
+    }
+
+    fn inject_text(&mut self, text: &str) -> Result<bool, plugged_in_platform::PlatformError> {
+        self.inner.inject_text(text)
+    }
+
+    fn release_all(
+        &mut self,
+        key_state: &mut ReceiverKeyState,
+    ) -> Result<(), plugged_in_platform::PlatformError> {
+        self.inner.release_all(key_state)
+    }
+}
+
+fn alloc_portal_rect_gen(counter: &AtomicU32) -> u32 {
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        let allocated = if cur == 0 { 1 } else { cur };
+        let next = if allocated == u32::MAX {
+            1
+        } else {
+            allocated + 1
+        };
+        if counter
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return allocated;
+        }
+    }
 }
 
 fn build_pinned_input_guard(
     seat_lease: Option<&Arc<SeatLease>>,
     use_noop_injector: bool,
+    display_bounds: Arc<ActiveDisplayBounds>,
+    require_explicit_display_bounds: bool,
 ) -> Option<InputInjectorGuard> {
+    let wrap = |mut injector: Box<dyn InputInjector>| -> Box<dyn InputInjector> {
+        if require_explicit_display_bounds {
+            injector.set_require_explicit_display_bounds(true);
+            injector.invalidate_display_bounds();
+        }
+        Box::new(BoundsTrackingInjector::new(injector, display_bounds))
+    };
     if use_noop_injector {
         return Some(InputInjectorGuard {
             _owned_lease: None,
-            injector: Box::new(NoopInjector),
+            injector: wrap(Box::new(NoopInjector)),
             key_state: ReceiverKeyState::default(),
         });
     }
@@ -1124,7 +1544,7 @@ fn build_pinned_input_guard(
         ) {
             Ok(injector) => Some(InputInjectorGuard {
                 _owned_lease: None,
-                injector,
+                injector: wrap(injector),
                 key_state: ReceiverKeyState::default(),
             }),
             Err(e) => {
@@ -1141,7 +1561,7 @@ fn build_pinned_input_guard(
             {
                 Ok(injector) => Some(InputInjectorGuard {
                     _owned_lease: Some(lease),
-                    injector,
+                    injector: wrap(injector),
                     key_state: ReceiverKeyState::default(),
                 }),
                 Err(e) => {
@@ -1845,6 +2265,9 @@ pub struct PrestartedMonitorCapture {
     #[cfg(target_os = "linux")]
     linux_prebuilt: Arc<std::sync::Mutex<Option<super::encoder::LinuxPrebuiltPipeWire>>>,
     #[cfg(target_os = "linux")]
+    linux_session:
+        Arc<std::sync::Mutex<Option<plugged_in_platform::linux::LinuxScreenCastSession>>>,
+    #[cfg(target_os = "linux")]
     linux_prestart_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -1963,17 +2386,28 @@ impl PrestartedMonitorCapture {
                         owner,
                         external: false,
                         linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+                        linux_session: Arc::new(std::sync::Mutex::new(None)),
                         linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
                     })
                 }
-                HostSourceMode::Display => Self::start_linux_display(
+                HostSourceMode::Display => Self::start_linux_mode(
+                    plugged_in_platform::linux::ScreenCastMode::Monitor,
+                    HostSourceMode::Display,
                     owner,
                     false,
                     capability,
                     resolved_pixel_format,
                     initial_bitrate_kbps,
                 ),
-                _ => None,
+                HostSourceMode::Virtual => Self::start_linux_mode(
+                    plugged_in_platform::linux::ScreenCastMode::Virtual,
+                    HostSourceMode::Virtual,
+                    owner,
+                    false,
+                    capability,
+                    resolved_pixel_format,
+                    initial_bitrate_kbps,
+                ),
             }
         }
         #[cfg(target_os = "macos")]
@@ -1990,7 +2424,7 @@ impl PrestartedMonitorCapture {
                 let cap = resolve_receiver_video_capability(capability);
                 let native_pixels = plugged_in_platform::query_captured_display_pixel_size(None);
                 let clamped =
-                    super::encoder::resolve_macos_capture_mode(source, native_pixels, cap);
+                    super::encoder::resolve_macos_capture_mode(source, native_pixels, None, cap);
                 plugged_in_media::macos::MacCaptureConfig {
                     display_id: None,
                     width: clamped.width,
@@ -2069,21 +2503,33 @@ impl PrestartedMonitorCapture {
     }
 
     #[cfg(target_os = "linux")]
-    fn start_linux_display(
+    fn start_linux_mode(
+        mode: plugged_in_platform::linux::ScreenCastMode,
+        source: HostSourceMode,
         owner: CursorOwner,
         external: bool,
         capability: Option<ReceiverVideoCapability>,
         pixel_format: plugged_in_media::PixelFormat,
         initial_bitrate_kbps: Option<u32>,
     ) -> Option<Self> {
-        let pending =
-            plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, external)?;
+        let pending = match mode {
+            plugged_in_platform::linux::ScreenCastMode::Monitor => {
+                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_stream(owner, external)
+            }
+            plugged_in_platform::linux::ScreenCastMode::Virtual => {
+                plugged_in_platform::linux::PendingLinuxScreenCast::prestart_virtual_stream(
+                    owner, external,
+                )
+            }
+        }?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let prewarmed_encoder = Arc::new(std::sync::Mutex::new(None));
         let linux_prebuilt = Arc::new(std::sync::Mutex::new(None));
+        let linux_session = Arc::new(std::sync::Mutex::new(None));
         let linux_prestart_error = Arc::new(std::sync::Mutex::new(None));
         let slot = Arc::clone(&linux_prebuilt);
+        let session_slot = Arc::clone(&linux_session);
         let err_slot = Arc::clone(&linux_prestart_error);
         let worker = EncoderStartup::start(move || {
             // Overlap GStreamer/VA-API plugin registry warmup with the already-running D-Bus
@@ -2101,6 +2547,21 @@ impl PrestartedMonitorCapture {
                     return;
                 }
             };
+            // Virtual streams without `PLUGGED_IN_RAW_ADMISSION=1` have no held encoder
+            // constructor, so hand the prestarted portal session straight to the encoder thread
+            // instead of dropping it and triggering a second portal round-trip.
+            if mode == plugged_in_platform::linux::ScreenCastMode::Virtual
+                && !super::encoder::latest_enabled()
+            {
+                if cancel_bg.load(Ordering::Acquire) {
+                    drop(session);
+                    return;
+                }
+                *session_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+                return;
+            }
             if let Some(prebuilt) = super::encoder::prebuild_linux_pipewire(
                 session,
                 capability,
@@ -2121,12 +2582,13 @@ impl PrestartedMonitorCapture {
         Some(Self {
             cancel,
             released: false,
-            source: HostSourceMode::Display,
+            source,
             worker: Some(worker),
             prewarmed_encoder,
             owner,
             external,
             linux_prebuilt,
+            linux_session,
             linux_prestart_error,
         })
     }
@@ -2153,6 +2615,8 @@ impl PrestartedMonitorCapture {
             external: false,
             #[cfg(target_os = "linux")]
             linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_session: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -2221,6 +2685,16 @@ impl PrestartedMonitorCapture {
     #[cfg(target_os = "linux")]
     pub(super) fn take_linux_prebuilt(&mut self) -> Option<super::encoder::LinuxPrebuiltPipeWire> {
         self.linux_prebuilt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_linux_session(
+        &mut self,
+    ) -> Option<plugged_in_platform::linux::LinuxScreenCastSession> {
+        self.linux_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -2355,6 +2829,26 @@ pub async fn run_pinned_host_with_camera(
 pub(super) type SyntheticRenderer =
     Box<dyn FnMut(u32, u32, u32) -> plugged_in_media::Nv12Buffer + Send>;
 
+fn cancel_queued_static_tiles(
+    static_tile_rx: &mut Option<crate::tile_lane::StaticTileWireReceiver>,
+    in_flight: &mut Option<tokio::task::JoinHandle<()>>,
+    cancel_epoch: &AtomicU64,
+) {
+    let mut cancelled = false;
+    if let Some(rx) = static_tile_rx.as_mut() {
+        while rx.try_recv().is_ok() {
+            cancelled = true;
+        }
+    }
+    if let Some(task) = in_flight.take() {
+        task.abort();
+        cancelled = true;
+    }
+    if cancelled {
+        cancel_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_streamer(
     mut cfg: PinnedHostConfig,
@@ -2381,6 +2875,26 @@ async fn run_streamer(
     let active_display_geometry: Arc<
         std::sync::Mutex<Option<plugged_in_platform::CapturedDisplayGeometry>>,
     > = Arc::new(std::sync::Mutex::new(None));
+    let active_display_bounds = Arc::new(ActiveDisplayBounds::default());
+    // On macOS virtual-display hosts, claim the originating `VirtualDisplayBoundsGuard` owner
+    // token and publish its `awaiting_gen` into `active_display_bounds` BEFORE spawning
+    // `ctrl_task` or the encoder thread so this session's pinned injector binds to its own owner
+    // immediately and cannot adopt a superseding session before valid geometry arrives (R42 #3).
+    #[cfg(target_os = "macos")]
+    let mut initial_vd_bounds_guard = (cfg.source == HostSourceMode::Virtual).then(|| {
+        let guard = plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard::awaiting();
+        active_display_bounds.update_virtual(
+            plugged_in_platform::DisplayBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            guard.awaiting_gen(),
+        );
+        guard
+    });
+    let requested_dims = cfg.requested_width.zip(cfg.requested_height);
     let recovery = cfg.recovery.take().filter(|c| c.enabled);
     let mut control_session = cfg.control_session;
     let mut media_session = cfg.media_session;
@@ -2408,11 +2922,13 @@ async fn run_streamer(
     let mut prestarted_capture = match prestarted_capture {
         #[cfg(target_os = "linux")]
         Some(p)
-            if (source == HostSourceMode::Synthetic && p.source == HostSourceMode::Synthetic)
-                || (source == HostSourceMode::Display
-                    && p.source == HostSourceMode::Display
-                    && p.external == cursor.external
-                    && p.matches_owner(cursor.requested)) =>
+            if prestarted_source_matches(
+                source,
+                p.source,
+                p.external,
+                cursor.external,
+                p.matches_owner(cursor.requested),
+            ) =>
         {
             Some(p)
         }
@@ -2427,11 +2943,20 @@ async fn run_streamer(
     let pixel_format = cfg
         .pixel_format
         .unwrap_or(plugged_in_media::PixelFormat::Nv12);
-    // Overlap persisted Linux `Monitor` ScreenCast + PipeWire encoder setup with `CLKP` /
-    // `first_viewer_activity` (keep `Virtual` and tokenless `Monitor` gated on activity).
+    // Overlap persisted Linux `Monitor` and `Virtual` ScreenCast setup with `CLKP` /
+    // `first_viewer_activity` (tokenless hosts still return `None` without prompting).
     #[cfg(target_os = "linux")]
-    if prestarted_capture.is_none() && source == HostSourceMode::Display {
-        prestarted_capture = PrestartedMonitorCapture::start_linux_display(
+    if prestarted_capture.is_none()
+        && matches!(source, HostSourceMode::Display | HostSourceMode::Virtual)
+    {
+        let sc_mode = if source == HostSourceMode::Virtual {
+            plugged_in_platform::linux::ScreenCastMode::Virtual
+        } else {
+            plugged_in_platform::linux::ScreenCastMode::Monitor
+        };
+        prestarted_capture = PrestartedMonitorCapture::start_linux_mode(
+            sc_mode,
+            source,
             cursor.requested,
             cursor.external,
             cfg.receiver_video_capability,
@@ -2447,6 +2972,14 @@ async fn run_streamer(
     let mut rebind = RebindCoordinator::default_window(cfg.power.clone(), cfg.network.clone());
     // Host-authoritative: input is permitted strictly for `Interactive` sessions.
     let allow_input = cfg.permissions == ScreenPermission::Interactive;
+    let require_explicit_virtual_bounds = source == HostSourceMode::Virtual;
+    if allow_input
+        && require_explicit_virtual_bounds
+        && let Some(ref mut injector) = cfg.custom_injector
+    {
+        injector.set_require_explicit_display_bounds(true);
+        injector.invalidate_display_bounds();
+    }
     // Defense in depth: never hold virtual mic/camera sinks on view-only sessions.
     if !allow_input {
         if let Some(mut m) = mic.take() {
@@ -2523,6 +3056,91 @@ async fn run_streamer(
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(EncodedFrame, usize, u64)>(2);
     let (err_tx, mut err_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let mut portal_attachment = cfg.portal.take();
+    if let Some(ref portal) = portal_attachment
+        && !(plugged_in_protocol::PORTAL_STREAM_ID_MIN..=plugged_in_protocol::PORTAL_STREAM_ID_MAX)
+            .contains(&portal.stream_id)
+    {
+        return Err(format!(
+            "invalid portal stream_id {} (expected {}..={})",
+            portal.stream_id,
+            plugged_in_protocol::PORTAL_STREAM_ID_MIN,
+            plugged_in_protocol::PORTAL_STREAM_ID_MAX
+        ));
+    }
+    struct PortalTapPauseGuard(Option<Arc<crate::portal::PortalFrameTap>>);
+    impl Drop for PortalTapPauseGuard {
+        fn drop(&mut self) {
+            if let Some(ref tap) = self.0 {
+                tap.set_wire_generation(0);
+            }
+        }
+    }
+
+    let portal_stream_id = portal_attachment.as_ref().map_or(0, |p| p.stream_id);
+    let portal_tap = portal_attachment.as_ref().map(|p| Arc::clone(&p.frame_tap));
+    // R47 M4 / R48 M8: Cancel-safe RAII guard ensures any attached upstream portal tap is paused
+    // (`wire_generation = 0`) whether the host exits normally, returns early, or is aborted.
+    let _portal_tap_pause_guard = PortalTapPauseGuard(portal_tap.clone());
+    let portal_viewer_chroma = portal_attachment
+        .as_ref()
+        .and_then(|p| p.viewer_video_chroma);
+    let portal_chroma_retired =
+        Arc::new(AtomicBool::new(portal_tap.as_ref().is_some_and(|t| {
+            !portal_tap_chroma_compatible(t, portal_viewer_chroma)
+        })));
+    let portal_rect_rx_template = portal_attachment.as_ref().and_then(|p| p.rect_rx.clone());
+    let initial_valid_portal_rect = portal_rect_rx_template
+        .as_ref()
+        .and_then(|rx| *rx.borrow())
+        .filter(|r| r.stream_id == portal_stream_id && r.is_valid());
+    let initial_portal_visible = !portal_chroma_retired.load(Ordering::Acquire)
+        && initial_valid_portal_rect.is_some_and(|r| r.visible);
+    let persisted_portal_rect = Arc::new(std::sync::Mutex::new(initial_valid_portal_rect));
+    let portal_visible = Arc::new(AtomicBool::new(initial_portal_visible));
+    let portal_wire_gen = Arc::new(AtomicU32::new(0));
+    // Single authoritative monotonic generation allocator owned by host.rs (H4).
+    let next_portal_rect_gen = Arc::new(AtomicU32::new(1));
+    let portal_tap_closed = Arc::new(AtomicBool::new(
+        portal_tap.as_ref().is_some_and(|t| t.is_closed()),
+    ));
+    let initial_portal_text_ack_rx = portal_attachment
+        .as_mut()
+        .and_then(|p| p.text_ack_rx.take());
+    let returned_portal_bridge = Arc::new(std::sync::Mutex::new({
+        let mut bridge = portal_attachment
+            .as_mut()
+            .and_then(|p| p.input_bridge.take());
+        if let Some(b) = bridge.as_mut() {
+            b.set_allow_input(allow_input);
+        }
+        if let Some(rx) = initial_portal_text_ack_rx
+            && let Some(b) = bridge.as_mut()
+        {
+            let _ = b.attach_text_ack_rx(portal_stream_id, rx);
+        }
+        bridge
+    }));
+    let gdr_loss_recovery = cfg.gdr_loss_recovery;
+    let peer_supports_static_tiles = Arc::new(AtomicBool::new(false));
+    let static_tile_last_input_us = Arc::new(AtomicU64::new(0));
+    let static_tile_cancel_epoch = Arc::new(AtomicU64::new(0));
+    let (mut static_tile_rx, mut auto_static_tile_hooks) = match cfg.static_tile_rx.take() {
+        Some(rx) => (Some(rx), None),
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+            (
+                Some(rx),
+                Some(crate::tile_lane::StaticTileEncoderHooks {
+                    tx,
+                    peer_supports_static_tiles: Arc::clone(&peer_supports_static_tiles),
+                    last_input_us: Arc::clone(&static_tile_last_input_us),
+                    cancel_epoch: Arc::clone(&static_tile_cancel_epoch),
+                }),
+            )
+        }
+    };
 
     let mut startup = Some((frame_tx, err_tx, renderer, synthetic_frames));
     let mut encoder = None;
@@ -2773,13 +3391,35 @@ async fn run_streamer(
         let ctrl_strided_fec = Arc::clone(&peer_supports_strided_fec);
         let peer_supports_nack = Arc::new(AtomicBool::new(false));
         let ctrl_peer_supports_nack = Arc::clone(&peer_supports_nack);
+        let peer_supports_gdr = Arc::new(AtomicBool::new(false));
+        let ctrl_peer_supports_gdr = Arc::clone(&peer_supports_gdr);
+        stats.set_gdr_negotiated(false);
         let supports_utf8_text = Arc::new(AtomicBool::new(false));
         let ctrl_supports_utf8_text = Arc::clone(&supports_utf8_text);
         let ctrl_display_geometry = Arc::clone(&active_display_geometry);
+        let ctrl_display_bounds = Arc::clone(&active_display_bounds);
         let retx_cache = Arc::new(std::sync::Mutex::new(SliceRetxCache::new()));
         let ctrl_retx_cache = Arc::clone(&retx_cache);
         let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
         let ctrl_has_audio = audio.is_some();
+        let peer_supports_portal = Arc::new(AtomicBool::new(false));
+        let ctrl_peer_supports_portal = Arc::clone(&peer_supports_portal);
+        let ctrl_portal_visible = Arc::clone(&portal_visible);
+        let ctrl_portal_wire_gen = Arc::clone(&portal_wire_gen);
+        peer_supports_static_tiles.store(false, Ordering::Release);
+        let ctrl_peer_supports_static_tiles = Arc::clone(&peer_supports_static_tiles);
+        let ctrl_static_tile_last_input_us = Arc::clone(&static_tile_last_input_us);
+        let static_tile_cancel = Arc::new(tokio::sync::Notify::new());
+        let ctrl_static_tile_cancel = Arc::clone(&static_tile_cancel);
+        let ctrl_portal_tap = portal_tap.clone();
+        let ctrl_portal_tap_closed = Arc::clone(&portal_tap_closed);
+        let ctrl_portal_chroma_retired = Arc::clone(&portal_chroma_retired);
+        let ctrl_relay_clamp = Arc::clone(&relay_clamp);
+        let ctrl_next_portal_rect_gen = Arc::clone(&next_portal_rect_gen);
+        let ctrl_portal_bridge_slot = Arc::clone(&returned_portal_bridge);
+        let ctrl_persisted_portal_rect = Arc::clone(&persisted_portal_rect);
+        let mut ctrl_portal_rect_rx = portal_rect_rx_template.clone();
+        let ctrl_first_rx_portal = Arc::clone(&first_viewer_activity);
         struct UnavailableMicOnDrop(Option<crate::audio::MicSink>);
         impl Drop for UnavailableMicOnDrop {
             fn drop(&mut self) {
@@ -2819,30 +3459,53 @@ async fn run_streamer(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
+                let lease = guard.lease;
+                let injector = prepare_reused_injector(
+                    ReleasedInjector {
+                        lease: None,
+                        backend: guard.backend,
+                        bounds_wrapped: guard.bounds_wrapped,
+                    },
+                    &ctrl_display_bounds,
+                    require_explicit_virtual_bounds,
+                );
                 (
                     Some(InputInjectorGuard {
-                        _owned_lease: guard.lease,
-                        injector: guard.backend,
+                        _owned_lease: lease,
+                        injector,
                         key_state: ReceiverKeyState::default(),
                     }),
                     None,
                 )
-            } else if let Some(injector) = ctrl_custom {
+            } else if let Some(mut injector) = ctrl_custom {
+                if require_explicit_virtual_bounds {
+                    injector.set_require_explicit_display_bounds(true);
+                    injector.invalidate_display_bounds();
+                }
                 (
                     Some(InputInjectorGuard {
                         _owned_lease: None,
-                        injector,
+                        injector: Box::new(BoundsTrackingInjector::new(
+                            injector,
+                            Arc::clone(&ctrl_display_bounds),
+                        )),
                         key_state: ReceiverKeyState::default(),
                     }),
                     None,
                 )
             } else {
                 let (tx, rx) = tokio::sync::oneshot::channel::<Option<InputInjectorGuard>>();
+                let bounds_for_init = Arc::clone(&ctrl_display_bounds);
                 tokio::spawn(async move {
                     let guard = match tokio::time::timeout(
                         PINNED_INJECTOR_INIT_TIMEOUT,
                         tokio::task::spawn_blocking(move || {
-                            build_pinned_input_guard(ctrl_lease.as_ref(), ctrl_noop)
+                            build_pinned_input_guard(
+                                ctrl_lease.as_ref(),
+                                ctrl_noop,
+                                bounds_for_init,
+                                require_explicit_virtual_bounds,
+                            )
                         }),
                     )
                     .await
@@ -2870,10 +3533,111 @@ async fn run_streamer(
                 ctrl_tele,
                 ctrl_flight_prod,
             );
+            if let Some(bridge) = ctrl_portal_bridge_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                input_processor.set_portal_bridge(Some(bridge));
+            }
+            let chroma_incompatible_at_start = ctrl_portal_tap
+                .as_ref()
+                .is_some_and(|t| !portal_tap_chroma_compatible(t, portal_viewer_chroma));
+            if chroma_incompatible_at_start {
+                ctrl_portal_chroma_retired.store(true, Ordering::Release);
+            }
+            let mut portal_retired = ctrl_portal_tap_closed.load(Ordering::Acquire)
+                || ctrl_portal_chroma_retired.load(Ordering::Acquire)
+                || ctrl_portal_tap.as_ref().is_some_and(|t| t.is_closed());
+            let mut last_raw_portal_rect: Option<plugged_in_protocol::PortalRect> =
+                if portal_retired {
+                    None
+                } else {
+                    let mut persisted = ctrl_persisted_portal_rect
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(rx) = ctrl_portal_rect_rx.as_mut() {
+                        match *rx.borrow_and_update() {
+                            Some(rect) if rect.stream_id == portal_stream_id && rect.is_valid() => {
+                                *persisted = Some(rect);
+                            }
+                            None => {
+                                *persisted = None;
+                            }
+                            Some(_) => {
+                                // Ignore mismatched or invalid layout retained in the watch
+                                // channel; keep the last validated layout across pair replacement
+                                // (R39 M1).
+                            }
+                        }
+                    }
+                    *persisted
+                };
+            let mut last_portal_rect: Option<plugged_in_protocol::PortalRect> =
+                last_raw_portal_rect.map(|rect| plugged_in_protocol::PortalRect {
+                    generation: alloc_portal_rect_gen(&ctrl_next_portal_rect_gen),
+                    ..rect
+                });
+            let mut acked_portal_generation: Option<(u8, u32)> = None;
+            let mut pending_portal_rect: Option<(plugged_in_protocol::PortalRect, u32)> =
+                last_portal_rect.map(|wire_rect| (wire_rect, wire_rect.generation));
+            let mut portal_rect_retries: u32 = 0;
+            let initial_wire_gen = if !portal_retired && last_portal_rect.is_some_and(|r| r.visible)
+            {
+                last_portal_rect.map_or(0, |r| r.generation)
+            } else {
+                0
+            };
+            if let Some(ref tap) = ctrl_portal_tap {
+                tap.set_wire_generation(initial_wire_gen);
+            }
+            ctrl_portal_wire_gen.store(initial_wire_gen, Ordering::Release);
+            ctrl_portal_visible.store(initial_wire_gen != 0, Ordering::Release);
+            // Never activate portal routing before `MAGIC_PRTL` negotiation and exact `MAGIC_PRCA`
+            // acknowledgement for `(stream_id, wire_gen)`. ViewOnly sessions MUST clear locally
+            // without emitting any upstream datagrams (H8).
+            let tx_seq = input_processor.last_transition_seq();
+            if let Some(bridge) = input_processor.portal_bridge_mut() {
+                if allow_input {
+                    bridge.clear_all_rects_and_release(tx_seq, now_monotonic_us());
+                } else {
+                    bridge.clear_all_rects_local();
+                }
+                if portal_retired {
+                    bridge.note_transition_seq(tx_seq);
+                    bridge.unregister_stream(portal_stream_id);
+                }
+            }
+            let mut portal_rect_retry_tick = tokio::time::interval(Duration::from_millis(50));
+            portal_rect_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let initial_text_cap = input_processor.supports_text_commit();
             ctrl_supports_utf8_text.store(initial_text_cap, Ordering::Release);
             if let Some(pkt) = encode_ptxc_datagram(initial_text_cap) {
                 let _ = ctrl_session.send_raw_datagram(pkt);
+            }
+            let _ = ctrl_session
+                .send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PIKE));
+            let mut ctrl_relay_abort = ctrl_relay_clamp.clipboard_abort_signal();
+            let _ = ctrl_relay_abort.rearm();
+            let mut portal_suspended_for_relay = ctrl_relay_clamp.is_relayed()
+                || ctrl_session.is_relayed()
+                || feedback_media.is_relayed();
+            let mut viewer_portal_relayed = false;
+            let mut last_viewer_prsp_seq: u64 = 0;
+            if let Some(bridge) = input_processor.portal_bridge_mut() {
+                bridge.set_relay_suspended(portal_suspended_for_relay);
+            }
+            if portal_suspended_for_relay {
+                ctrl_portal_visible.store(false, Ordering::Release);
+                ctrl_portal_wire_gen.store(0, Ordering::Release);
+                if let Some(ref tap) = ctrl_portal_tap {
+                    tap.set_wire_generation(0);
+                }
+                acked_portal_generation = None;
+                if !pending_portal_rect.is_some_and(|(r, _)| !r.visible) {
+                    pending_portal_rect = None;
+                    portal_rect_retries = 0;
+                }
             }
             let mut deadman_tick = tokio::time::interval(Duration::from_millis(100));
             deadman_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2882,12 +3646,69 @@ async fn run_streamer(
             let mut cam_renew_tick = crate::camera::CameraSink::timer();
 
             loop {
+                let _ = retire_portal_if_chroma_incompatible(
+                    &mut portal_retired,
+                    &ctrl_portal_chroma_retired,
+                    portal_viewer_chroma,
+                    portal_stream_id,
+                    ctrl_portal_tap.as_ref(),
+                    &ctrl_portal_visible,
+                    &ctrl_portal_wire_gen,
+                    &ctrl_peer_supports_portal,
+                    &ctrl_next_portal_rect_gen,
+                    &mut last_raw_portal_rect,
+                    &mut last_portal_rect,
+                    &mut acked_portal_generation,
+                    &mut pending_portal_rect,
+                    &mut portal_rect_retries,
+                    &mut input_processor,
+                    &ctrl_session,
+                );
+                let relay_now = ctrl_relay_clamp.is_relayed()
+                    || ctrl_session.is_relayed()
+                    || feedback_media.is_relayed()
+                    || viewer_portal_relayed;
+                reconcile_ctrl_portal_relay(
+                    relay_now,
+                    &mut portal_suspended_for_relay,
+                    &mut ctrl_relay_abort,
+                    portal_retired,
+                    portal_stream_id,
+                    allow_input,
+                    ctrl_portal_tap.as_ref(),
+                    &ctrl_portal_tap_closed,
+                    &ctrl_portal_visible,
+                    &ctrl_portal_wire_gen,
+                    &ctrl_peer_supports_portal,
+                    &ctrl_next_portal_rect_gen,
+                    last_raw_portal_rect,
+                    &mut last_portal_rect,
+                    &mut acked_portal_generation,
+                    &mut pending_portal_rect,
+                    &mut portal_rect_retries,
+                    &mut input_processor,
+                    &ctrl_session,
+                );
                 let dgram = tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut grant_stop), if can_recover => break,
                     changed = ctrl_shutdown_rx.changed() => {
                         if changed.is_err() || *ctrl_shutdown_rx.borrow() {
                             break;
+                        }
+                        continue;
+                    }
+                    () = async {
+                        if !portal_suspended_for_relay {
+                            ctrl_relay_abort.aborted().await;
+                        } else if ctrl_relay_clamp.is_relayed() {
+                            ctrl_relay_abort.resumed().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    } => {
+                        if !portal_suspended_for_relay {
+                            let _ = ctrl_relay_abort.rearm();
                         }
                         continue;
                     }
@@ -2926,6 +3747,321 @@ async fn run_streamer(
                         }
                         continue;
                     }
+                    () = async {
+                        match ctrl_portal_tap.as_ref() {
+                            Some(tap) => {
+                                tokio::select! {
+                                    () = tap.wait_closed() => {}
+                                    () = tap.wait_chroma_incompatible(portal_viewer_chroma) => {}
+                                }
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }, if !portal_retired && ctrl_portal_tap.is_some() =>
+                    {
+                        let tap_closed_now =
+                            ctrl_portal_tap.as_ref().is_some_and(|t| t.is_closed());
+                        let chroma_incompat_now = ctrl_portal_tap
+                            .as_ref()
+                            .is_some_and(|t| !portal_tap_chroma_compatible(t, portal_viewer_chroma));
+                        if !tap_closed_now && !chroma_incompat_now {
+                            continue;
+                        }
+                        if !tap_closed_now {
+                            ctrl_portal_chroma_retired.store(true, Ordering::Release);
+                        }
+                        let emit_hidden =
+                            tap_closed_now || ctrl_peer_supports_portal.load(Ordering::Acquire);
+                        retire_portal_stream(
+                            &mut portal_retired,
+                            portal_stream_id,
+                            ctrl_portal_tap.as_ref(),
+                            &ctrl_portal_visible,
+                            &ctrl_portal_wire_gen,
+                            &ctrl_peer_supports_portal,
+                            &ctrl_next_portal_rect_gen,
+                            &mut last_raw_portal_rect,
+                            &mut last_portal_rect,
+                            &mut acked_portal_generation,
+                            &mut pending_portal_rect,
+                            &mut portal_rect_retries,
+                            &mut input_processor,
+                            &ctrl_session,
+                            emit_hidden,
+                        );
+                        continue;
+                    }
+                    portal_rect_res = async {
+                        match ctrl_portal_rect_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if ctrl_portal_rect_rx.is_some() => {
+                        match portal_rect_res {
+                            Ok(()) => {
+                                let next = ctrl_portal_rect_rx
+                                    .as_mut()
+                                    .and_then(|rx| *rx.borrow_and_update());
+                                if retire_portal_if_chroma_incompatible(
+                                    &mut portal_retired,
+                                    &ctrl_portal_chroma_retired,
+                                    portal_viewer_chroma,
+                                    portal_stream_id,
+                                    ctrl_portal_tap.as_ref(),
+                                    &ctrl_portal_visible,
+                                    &ctrl_portal_wire_gen,
+                                    &ctrl_peer_supports_portal,
+                                    &ctrl_next_portal_rect_gen,
+                                    &mut last_raw_portal_rect,
+                                    &mut last_portal_rect,
+                                    &mut acked_portal_generation,
+                                    &mut pending_portal_rect,
+                                    &mut portal_rect_retries,
+                                    &mut input_processor,
+                                    &ctrl_session,
+                                ) || portal_retired
+                                    || ctrl_portal_tap_closed.load(Ordering::Acquire)
+                                    || ctrl_portal_tap.as_ref().is_some_and(|t| t.is_closed())
+                                {
+                                    continue;
+                                }
+                                // R38 M5: Reject layout updates whose `stream_id` does not match
+                                // this attachment (or whose bounds are invalid) before touching
+                                // video gating or input routing so a mismatched stream update can
+                                // never stop video while leaving stale routing active.
+                                if let Some(rect) = next
+                                    && (rect.stream_id != portal_stream_id || !rect.is_valid())
+                                {
+                                    continue;
+                                }
+                                if next == last_raw_portal_rect {
+                                    continue;
+                                }
+                                last_raw_portal_rect = next;
+                                *ctrl_persisted_portal_rect
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                                if portal_suspended_for_relay {
+                                    // Defer advertising/activating visible portal rects until relay
+                                    // lifts back to direct transport.
+                                    if next.is_none() || next.is_some_and(|r| !r.visible) {
+                                        ctrl_portal_visible.store(false, Ordering::Release);
+                                        ctrl_portal_wire_gen.store(0, Ordering::Release);
+                                        if let Some(ref tap) = ctrl_portal_tap {
+                                            tap.set_wire_generation(0);
+                                        }
+                                        acked_portal_generation = None;
+                                        if !pending_portal_rect.is_some_and(|(r, _)| !r.visible) {
+                                            pending_portal_rect = None;
+                                            portal_rect_retries = 0;
+                                        }
+                                        last_portal_rect = pending_portal_rect
+                                            .filter(|(r, _)| !r.visible)
+                                            .map(|(r, _)| r);
+                                    }
+                                    continue;
+                                }
+                                match next {
+                                    Some(rect) => {
+                                        let wire_gen =
+                                            alloc_portal_rect_gen(&ctrl_next_portal_rect_gen);
+                                        let wire_rect = plugged_in_protocol::PortalRect {
+                                            generation: wire_gen,
+                                            ..rect
+                                        };
+                                        last_portal_rect = Some(wire_rect);
+                                        let prev_visible = if wire_rect.visible {
+                                            if let Some(ref tap) = ctrl_portal_tap {
+                                                tap.set_wire_generation(wire_gen);
+                                            }
+                                            ctrl_portal_wire_gen.store(wire_gen, Ordering::Release);
+                                            ctrl_portal_visible.swap(true, Ordering::AcqRel)
+                                        } else {
+                                            let prev =
+                                                ctrl_portal_visible.swap(false, Ordering::AcqRel);
+                                            ctrl_portal_wire_gen.store(0, Ordering::Release);
+                                            if let Some(ref tap) = ctrl_portal_tap {
+                                                tap.set_wire_generation(0);
+                                            }
+                                            prev
+                                        };
+                                        if wire_rect.visible && !prev_visible
+                                            && let Some(ref tap) = ctrl_portal_tap
+                                        {
+                                            tap.request_upstream_keyframe();
+                                        }
+                                        // Suspend routing on every layout/generation change until
+                                        // the viewer acks this exact `(stream_id, wire_gen)` via
+                                        // `MAGIC_PRCA` (H4). ViewOnly clears locally only (H8).
+                                        let tx_seq = input_processor.last_transition_seq();
+                                        if let Some(bridge) =
+                                            input_processor.portal_bridge_mut()
+                                        {
+                                            if allow_input {
+                                                bridge.remove_rect_with_seq(
+                                                    portal_stream_id,
+                                                    tx_seq,
+                                                );
+                                            } else {
+                                                bridge.remove_rect_local(portal_stream_id);
+                                            }
+                                        }
+                                        acked_portal_generation = None;
+                                        pending_portal_rect = Some((wire_rect, wire_gen));
+                                        portal_rect_retries = 0;
+                                        if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                                            && let Some(pkt) =
+                                                crate::portal::encode_portal_rect_datagram(
+                                                    &wire_rect,
+                                                )
+                                        {
+                                            let _ = ctrl_session.send_raw_datagram(pkt);
+                                        }
+                                    }
+                                    None => {
+                                        ctrl_portal_visible.store(false, Ordering::Release);
+                                        ctrl_portal_wire_gen.store(0, Ordering::Release);
+                                        if let Some(ref tap) = ctrl_portal_tap {
+                                            tap.set_wire_generation(0);
+                                        }
+                                        let tx_seq = input_processor.last_transition_seq();
+                                        if let Some(bridge) = input_processor.portal_bridge_mut() {
+                                            if allow_input {
+                                                bridge.remove_rect_with_seq(portal_stream_id, tx_seq);
+                                            } else {
+                                                bridge.remove_rect_local(portal_stream_id);
+                                            }
+                                        }
+                                        last_portal_rect = None;
+                                        acked_portal_generation = None;
+                                        let hidden_gen =
+                                            alloc_portal_rect_gen(&ctrl_next_portal_rect_gen);
+                                        let hidden = plugged_in_protocol::PortalRect {
+                                            stream_id: portal_stream_id,
+                                            norm_x: 0.0,
+                                            norm_y: 0.0,
+                                            norm_w: 0.0,
+                                            norm_h: 0.0,
+                                            z_order: 0,
+                                            visible: false,
+                                            generation: hidden_gen,
+                                        };
+                                        pending_portal_rect = Some((hidden, hidden_gen));
+                                        portal_rect_retries = 0;
+                                        if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                                            && let Some(pkt) =
+                                                crate::portal::encode_portal_rect_datagram(&hidden)
+                                        {
+                                            let _ = ctrl_session.send_raw_datagram(pkt);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                ctrl_portal_rect_rx = None;
+                                if !portal_retired {
+                                    portal_retired = true;
+                                    ctrl_portal_visible.store(false, Ordering::Release);
+                                    ctrl_portal_wire_gen.store(0, Ordering::Release);
+                                    if let Some(ref tap) = ctrl_portal_tap {
+                                        tap.set_wire_generation(0);
+                                    }
+                                    let tx_seq = input_processor.last_transition_seq();
+                                    if let Some(bridge) = input_processor.portal_bridge_mut() {
+                                        bridge.note_transition_seq(tx_seq);
+                                        bridge.unregister_stream(portal_stream_id);
+                                    }
+                                    last_raw_portal_rect = None;
+                                    last_portal_rect = None;
+                                    acked_portal_generation = None;
+                                    let hidden_gen =
+                                        alloc_portal_rect_gen(&ctrl_next_portal_rect_gen);
+                                    let hidden = plugged_in_protocol::PortalRect {
+                                        stream_id: portal_stream_id,
+                                        norm_x: 0.0,
+                                        norm_y: 0.0,
+                                        norm_w: 0.0,
+                                        norm_h: 0.0,
+                                        z_order: 0,
+                                        visible: false,
+                                        generation: hidden_gen,
+                                    };
+                                    pending_portal_rect = Some((hidden, hidden_gen));
+                                    portal_rect_retries = 0;
+                                    if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                                        && let Some(pkt) =
+                                            crate::portal::encode_portal_rect_datagram(&hidden)
+                                    {
+                                        let _ = ctrl_session.send_raw_datagram(pkt);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ = portal_rect_retry_tick.tick(), if pending_portal_rect.is_some_and(|(r, _)| {
+                        !r.visible
+                            || portal_rect_retries < MAX_PORTAL_RECT_RETRIES
+                            || (!portal_retired && !portal_suspended_for_relay)
+                    }) && ctrl_peer_supports_portal.load(Ordering::Acquire) =>
+                    {
+                        if retire_portal_if_chroma_incompatible(
+                            &mut portal_retired,
+                            &ctrl_portal_chroma_retired,
+                            portal_viewer_chroma,
+                            portal_stream_id,
+                            ctrl_portal_tap.as_ref(),
+                            &ctrl_portal_visible,
+                            &ctrl_portal_wire_gen,
+                            &ctrl_peer_supports_portal,
+                            &ctrl_next_portal_rect_gen,
+                            &mut last_raw_portal_rect,
+                            &mut last_portal_rect,
+                            &mut acked_portal_generation,
+                            &mut pending_portal_rect,
+                            &mut portal_rect_retries,
+                            &mut input_processor,
+                            &ctrl_session,
+                        ) {
+                            continue;
+                        }
+                        if let Some((rect, _gen)) = pending_portal_rect {
+                            let should_send = if portal_rect_retries < MAX_PORTAL_RECT_RETRIES {
+                                portal_rect_retries = portal_rect_retries.saturating_add(1);
+                                true
+                            } else if !rect.visible
+                                || (!portal_retired && !portal_suspended_for_relay)
+                            {
+                                // Gentle 500 ms keepalive cadence (every 10th 50 ms tick) without
+                                // overflowing `portal_rect_retries` so slow decoders, lost
+                                // deferred `PRCA` packets, and retirement/suspension hides
+                                // recover cleanly until acknowledged (R44 M7, R46 H5).
+                                let phase = portal_rect_retries - MAX_PORTAL_RECT_RETRIES;
+                                let next_phase = (phase + 1) % PORTAL_RECT_KEEPALIVE_TICKS;
+                                portal_rect_retries = MAX_PORTAL_RECT_RETRIES + next_phase;
+                                next_phase == 0
+                            } else {
+                                false
+                            };
+                            if should_send
+                                && let Some(pkt) =
+                                    crate::portal::encode_portal_rect_datagram(&rect)
+                            {
+                                let _ = ctrl_session.send_raw_datagram(pkt);
+                            }
+                        }
+                        continue;
+                    }
+                    maybe_portal_ack = input_processor.recv_portal_text_ack(),
+                        if input_processor.has_portal_text_ack_rx() =>
+                    {
+                        if let Some(ack) = maybe_portal_ack
+                            && let Some(pkt) = crate::encode_ptxa_datagram(&ack)
+                        {
+                            let _ = ctrl_session.send_raw_datagram(pkt);
+                        }
+                        continue;
+                    }
                     _ = deadman_tick.tick() => {
                         let _ = input_processor.tick(now_monotonic_us());
                         if told_input_ignored
@@ -2947,12 +4083,273 @@ async fn run_streamer(
                 if can_recover && (ctrl_session.is_closed() || feedback_media.is_closed()) {
                     break;
                 }
+                // Re-check dynamic portal chroma compatibility BEFORE handling any incoming `VO`
+                // datagram so late `P444_8`/`P010` publication retires the portal before `PRTL`,
+                // `PRCA`, or `KeyDown` can route into an incompatible stream (R44 M5).
+                let _ = retire_portal_if_chroma_incompatible(
+                    &mut portal_retired,
+                    &ctrl_portal_chroma_retired,
+                    portal_viewer_chroma,
+                    portal_stream_id,
+                    ctrl_portal_tap.as_ref(),
+                    &ctrl_portal_visible,
+                    &ctrl_portal_wire_gen,
+                    &ctrl_peer_supports_portal,
+                    &ctrl_next_portal_rect_gen,
+                    &mut last_raw_portal_rect,
+                    &mut last_portal_rect,
+                    &mut acked_portal_generation,
+                    &mut pending_portal_rect,
+                    &mut portal_rect_retries,
+                    &mut input_processor,
+                    &ctrl_session,
+                );
+                // Re-check relay state immediately before handling any incoming `VO` datagram so
+                // a `KeyDown` racing relay entry never forwards to a frozen portal.
+                let relay_before_dgram = ctrl_relay_clamp.is_relayed()
+                    || ctrl_session.is_relayed()
+                    || feedback_media.is_relayed()
+                    || viewer_portal_relayed;
+                reconcile_ctrl_portal_relay(
+                    relay_before_dgram,
+                    &mut portal_suspended_for_relay,
+                    &mut ctrl_relay_abort,
+                    portal_retired,
+                    portal_stream_id,
+                    allow_input,
+                    ctrl_portal_tap.as_ref(),
+                    &ctrl_portal_tap_closed,
+                    &ctrl_portal_visible,
+                    &ctrl_portal_wire_gen,
+                    &ctrl_peer_supports_portal,
+                    &ctrl_next_portal_rect_gen,
+                    last_raw_portal_rect,
+                    &mut last_portal_rect,
+                    &mut acked_portal_generation,
+                    &mut pending_portal_rect,
+                    &mut portal_rect_retries,
+                    &mut input_processor,
+                    &ctrl_session,
+                );
                 // Late `MAGIC_BIND` retransmit on the control leg (dialer missed our `MAGIC_BOK`).
                 if absorb_post_bind_datagram(&ctrl_session, &dgram, BindLegRole::Control) {
                     continue;
                 }
                 if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_SFEC {
                     ctrl_strided_fec.store(true, Ordering::Release);
+                    continue;
+                }
+                if dgram.len() == 4 && dgram[0..4] == plugged_in_protocol::MAGIC_PIKE {
+                    let _ = ctrl_session
+                        .send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PIKE));
+                    continue;
+                }
+                if dgram.len() == 4 && dgram[0..4] == plugged_in_protocol::MAGIC_RTIL {
+                    ctrl_first_rx_portal.notify_one();
+                    ctrl_peer_supports_static_tiles.store(true, Ordering::Release);
+                    let _ = ctrl_session
+                        .send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_RTIL));
+                    continue;
+                }
+                if dgram.len() == 4 && dgram[0..4] == plugged_in_media::MAGIC_GDR1 {
+                    if host_gdr_loss_recovery_ready(
+                        gdr_loss_recovery,
+                        ctrl_stats.gdr_test_verified_override(),
+                    ) {
+                        ctrl_peer_supports_gdr.store(true, Ordering::Release);
+                        ctrl_stats.set_gdr_negotiated(true);
+                        let _ = ctrl_session
+                            .send_raw_datagram(Bytes::from_static(&plugged_in_media::MAGIC_GDR1));
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == plugged_in_protocol::MAGIC_PRTL {
+                    if let Some(ref tap) = ctrl_portal_tap {
+                        if portal_retired && pending_portal_rect.is_none() {
+                            continue;
+                        }
+                        ctrl_first_rx_portal.notify_one();
+                        ctrl_peer_supports_portal.store(true, Ordering::Release);
+                        let _ = ctrl_session.send_raw_datagram(Bytes::from_static(
+                            &plugged_in_protocol::MAGIC_PRTL,
+                        ));
+                        if portal_suspended_for_relay {
+                            if let Some((rect, _)) = pending_portal_rect
+                                && !rect.visible
+                                && let Some(pkt) = crate::portal::encode_portal_rect_datagram(&rect)
+                            {
+                                let _ = ctrl_session.send_raw_datagram(pkt);
+                            }
+                            continue;
+                        }
+                        let rect_to_send = pending_portal_rect
+                            .map(|(rect, _)| rect)
+                            .or(last_portal_rect);
+                        if let Some(rect) = rect_to_send {
+                            if acked_portal_generation != Some((rect.stream_id, rect.generation)) {
+                                pending_portal_rect = Some((rect, rect.generation));
+                                portal_rect_retries = 0;
+                            }
+                            if let Some(pkt) = crate::portal::encode_portal_rect_datagram(&rect) {
+                                let _ = ctrl_session.send_raw_datagram(pkt);
+                            }
+                        }
+                        if ctrl_portal_visible.load(Ordering::Acquire) {
+                            tap.request_upstream_keyframe();
+                        }
+                    }
+                    continue;
+                }
+                if dgram.len() == plugged_in_protocol::PORTAL_RECT_ACK_WIRE_LEN
+                    && dgram[0..4] == plugged_in_protocol::MAGIC_PRCA
+                {
+                    if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                        && let Some((sid, rect_gen)) =
+                            plugged_in_protocol::decode_portal_rect_ack(&dgram)
+                        && sid == portal_stream_id
+                        && let Some((pending_rect, pending_gen)) = pending_portal_rect
+                        && pending_rect.stream_id == sid
+                        && pending_gen == rect_gen
+                    {
+                        pending_portal_rect = None;
+                        portal_rect_retries = 0;
+                        if pending_rect.visible && !portal_retired && !portal_suspended_for_relay {
+                            acked_portal_generation = Some((sid, rect_gen));
+                            if allow_input {
+                                let tx_seq = input_processor.last_transition_seq();
+                                if let Some(bridge) = input_processor.portal_bridge_mut() {
+                                    let _ = bridge.upsert_rect_with_seq(pending_rect, tx_seq);
+                                }
+                            }
+                        } else if !pending_rect.visible {
+                            acked_portal_generation = None;
+                            let tx_seq = input_processor.last_transition_seq();
+                            if let Some(bridge) = input_processor.portal_bridge_mut() {
+                                if allow_input {
+                                    bridge.remove_rect_with_seq(sid, tx_seq);
+                                } else {
+                                    bridge.remove_rect_local(sid);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if dgram.len() == crate::portal::PRSP_DATAGRAM_LEN
+                    && dgram[0..4] == crate::portal::MAGIC_PRSP
+                {
+                    let Some((suspended, seq)) = crate::portal::decode_portal_relay_suspend(&dgram)
+                    else {
+                        continue;
+                    };
+                    if seq < last_viewer_prsp_seq {
+                        // Stale out-of-order transition: drop completely without mutating state
+                        // or emitting `MAGIC_PRSA`.
+                        continue;
+                    }
+                    if seq == last_viewer_prsp_seq {
+                        // Duplicate retry of the current transition: re-acknowledge current state
+                        // without re-transitioning or burning layout generations.
+                        let ack = crate::portal::encode_portal_relay_suspend_ack(
+                            viewer_portal_relayed,
+                            last_viewer_prsp_seq,
+                        );
+                        let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                        continue;
+                    }
+                    last_viewer_prsp_seq = seq;
+                    viewer_portal_relayed = suspended;
+                    let ack = crate::portal::encode_portal_relay_suspend_ack(suspended, seq);
+                    let _ = ctrl_session.send_raw_datagram(Bytes::copy_from_slice(&ack));
+                    let host_relay_now = ctrl_relay_clamp.is_relayed()
+                        || ctrl_session.is_relayed()
+                        || feedback_media.is_relayed();
+                    let was_suspended = portal_suspended_for_relay;
+                    let effective_relay = suspended || host_relay_now;
+                    reconcile_ctrl_portal_relay(
+                        effective_relay,
+                        &mut portal_suspended_for_relay,
+                        &mut ctrl_relay_abort,
+                        portal_retired,
+                        portal_stream_id,
+                        allow_input,
+                        ctrl_portal_tap.as_ref(),
+                        &ctrl_portal_tap_closed,
+                        &ctrl_portal_visible,
+                        &ctrl_portal_wire_gen,
+                        &ctrl_peer_supports_portal,
+                        &ctrl_next_portal_rect_gen,
+                        last_raw_portal_rect,
+                        &mut last_portal_rect,
+                        &mut acked_portal_generation,
+                        &mut pending_portal_rect,
+                        &mut portal_rect_retries,
+                        &mut input_processor,
+                        &ctrl_session,
+                    );
+                    if !suspended
+                        && !host_relay_now
+                        && !was_suspended
+                        && !portal_suspended_for_relay
+                        && !portal_retired
+                        && !ctrl_portal_tap_closed.load(Ordering::Acquire)
+                        && let Some(ref tap) = ctrl_portal_tap
+                        && !tap.is_closed()
+                        && let Some(raw_rect) = last_raw_portal_rect
+                        && raw_rect.visible
+                    {
+                        // Viewer exited a brief viewer-first relay even if `PRSP(true, ...)` was
+                        // dropped before reaching us: suspend any stale route and always allocate
+                        // a fresh layout generation + IDR so recovery never deadlocks on a stale
+                        // pending generation.
+                        let tx_seq = input_processor.last_transition_seq();
+                        if let Some(bridge) = input_processor.portal_bridge_mut() {
+                            if allow_input {
+                                bridge.remove_rect_with_seq(portal_stream_id, tx_seq);
+                            } else {
+                                bridge.remove_rect_local(portal_stream_id);
+                            }
+                        }
+                        acked_portal_generation = None;
+                        let wire_gen = alloc_portal_rect_gen(&ctrl_next_portal_rect_gen);
+                        let wire_rect = plugged_in_protocol::PortalRect {
+                            generation: wire_gen,
+                            ..raw_rect
+                        };
+                        last_portal_rect = Some(wire_rect);
+                        tap.set_wire_generation(wire_gen);
+                        ctrl_portal_wire_gen.store(wire_gen, Ordering::Release);
+                        ctrl_portal_visible.store(true, Ordering::Release);
+                        pending_portal_rect = Some((wire_rect, wire_gen));
+                        portal_rect_retries = 0;
+                        if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                            && let Some(pkt) =
+                                crate::portal::encode_portal_rect_datagram(&wire_rect)
+                        {
+                            let _ = ctrl_session.send_raw_datagram(pkt);
+                        }
+                        tap.request_upstream_keyframe();
+                    }
+                    continue;
+                }
+                if dgram.len() == plugged_in_protocol::PORTAL_KEYFRAME_REQUEST_WIRE_LEN
+                    && dgram[0..4] == plugged_in_protocol::MAGIC_PKFR
+                {
+                    if !portal_suspended_for_relay && !portal_retired {
+                        if let Some((sid, _stream_gen)) =
+                            plugged_in_protocol::decode_portal_keyframe_request(&dgram)
+                            && let Some(ref tap) = ctrl_portal_tap
+                            && sid == portal_stream_id
+                        {
+                            tap.request_upstream_keyframe();
+                            continue;
+                        }
+                        let _ = input_processor.handle_control_datagram(
+                            &ctrl_session,
+                            &dgram,
+                            now_monotonic_us(),
+                        );
+                    }
                     continue;
                 }
                 if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_AUVO {
@@ -3096,6 +4493,9 @@ async fn run_streamer(
                         if let Some(pkt) = encode_ptxc_datagram(text_cap) {
                             let _ = ctrl_session.send_raw_datagram(pkt);
                         }
+                        let _ = ctrl_session.send_raw_datagram(Bytes::from_static(
+                            &plugged_in_protocol::MAGIC_PIKE,
+                        ));
                         let w = ctrl_stats.width.load(Ordering::Acquire);
                         let h = ctrl_stats.height.load(Ordering::Acquire);
                         let cap_geom = ctrl_display_geometry
@@ -3172,8 +4572,12 @@ async fn run_streamer(
                     PinnedControlDatagramOutcome::QualityPreset(preset) => {
                         ctrl_stats.set_quality_preset(preset);
                     }
-                    PinnedControlDatagramOutcome::TextCommit { .. }
-                    | PinnedControlDatagramOutcome::InputEvent { .. } => {
+                    PinnedControlDatagramOutcome::TextCommit { accepted, .. }
+                    | PinnedControlDatagramOutcome::InputEvent { accepted, .. } => {
+                        if accepted {
+                            ctrl_static_tile_last_input_us.store(rx_us, Ordering::Release);
+                            ctrl_static_tile_cancel.notify_one();
+                        }
                         let live = input_processor.supports_text_commit();
                         if ctrl_supports_utf8_text.swap(live, Ordering::AcqRel) != live
                             && let Some(pkt) = encode_ptxc_datagram(live)
@@ -3198,6 +4602,7 @@ async fn run_streamer(
                     let released = ReleasedInjector {
                         lease: guard._owned_lease.take(),
                         backend: std::mem::replace(&mut guard.injector, Box::new(NoopInjector)),
+                        bounds_wrapped: true,
                     };
                     *reusable
                         .lock()
@@ -3208,6 +4613,23 @@ async fn run_streamer(
             }
             // Drop input_processor FIRST so held-key ReleaseAll never waits on mic teardown,
             // then finish any remaining active mic sink as Unavailable (never Stopped).
+            if can_recover && let Some(mut bridge) = input_processor.take_portal_bridge() {
+                // Release held keys/buttons on every active portal (if interactive) and clear
+                // rects before saving for the replacement pair (which must re-negotiate
+                // PRTL + PRCA).
+                if allow_input {
+                    bridge.clear_all_rects_and_release(
+                        input_processor.last_transition_seq(),
+                        now_monotonic_us(),
+                    );
+                } else {
+                    bridge.clear_all_rects_local();
+                }
+                bridge.set_relay_suspended(false);
+                *ctrl_portal_bridge_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge);
+            }
             drop(input_processor);
             drop(ctrl_mic_guard);
         });
@@ -3267,6 +4689,7 @@ async fn run_streamer(
                 let enc_cursor = cursor.clone();
                 let enc_display_id = Arc::clone(&active_display_id);
                 let enc_display_geometry = Arc::clone(&active_display_geometry);
+                let enc_display_bounds = Arc::clone(&active_display_bounds);
                 let enc_bulk_feed = bulk_feed.clone();
                 let enc_wan_hooks = super::encoder::EncoderWanHooks::new(
                     Arc::clone(&relay_clamp),
@@ -3281,6 +4704,9 @@ async fn run_streamer(
                     hooks
                 };
 
+                let enc_static_tile_hooks = auto_static_tile_hooks.take();
+                #[cfg(target_os = "macos")]
+                let enc_vd_bounds_guard = initial_vd_bounds_guard.take();
                 let run_encoder = move || {
                     if let Some(frames) = synthetic_frames {
                         while !enc_stop.load(Ordering::Acquire) {
@@ -3315,16 +4741,21 @@ async fn run_streamer(
                         enc_stats,
                         enc_display_id,
                         enc_display_geometry,
+                        enc_display_bounds,
                         enc_cursor,
                         enc_bulk_feed,
                         initial_kbps,
                         high_entropy_synthetic,
                         vt_data_rate_limits_mode,
                         receiver_video_capability,
+                        requested_dims,
                         pixel_format,
                         prestarted_capture,
                         enc_wan_hooks,
                         renderer,
+                        enc_static_tile_hooks,
+                        #[cfg(target_os = "macos")]
+                        enc_vd_bounds_guard,
                     ) {
                         let _ = err_tx.send(err);
                     }
@@ -3477,6 +4908,9 @@ async fn run_streamer(
             let mut last_vgeo: Option<plugged_in_protocol::DisplayGeometryData> = None;
             let mut recovery_suppressor = HostRecoverySuppressor::default();
             let mut stuck_viewer = crate::media_send::StuckViewer::default();
+            let mut active_portal_tap = portal_tap.clone();
+            let mut portal_suspended_by_relay = false;
+            let mut in_flight_static_tile: Option<tokio::task::JoinHandle<()>> = None;
             host_media_log = crate::host_media_log::HostMediaLogger::default_for_session();
             host_media_log.log_lifecycle("session_start", "active", audio.is_some());
             // 10 Hz path/tier observation so relay clamping engages and lifts even on a static screen
@@ -3511,6 +4945,24 @@ async fn run_streamer(
                 stats
                     .relayed_low_bandwidth
                     .store(relay_clamp.is_relayed_low_bandwidth(), Ordering::Release);
+                let relay_blocks_side_lanes = relay_clamp.is_relayed()
+                    || media_session.network_path().is_relayed()
+                    || control_session.network_path().is_relayed();
+                if relay_blocks_side_lanes {
+                    portal_suspended_by_relay = true;
+                    cancel_queued_static_tiles(
+                        &mut static_tile_rx,
+                        &mut in_flight_static_tile,
+                        &static_tile_cancel_epoch,
+                    );
+                } else if portal_suspended_by_relay {
+                    portal_suspended_by_relay = false;
+                    if portal_visible.load(Ordering::Acquire)
+                        && let Some(ref tap) = active_portal_tap
+                    {
+                        tap.request_upstream_keyframe();
+                    }
+                }
                 if relay_clamp.video_paused() {
                     deferred_parity.clear();
                     commit_pending_frame_telemetry(
@@ -3650,6 +5102,12 @@ async fn run_streamer(
                             Some((mut ef, fec_group, enc_start_us)) => {
                                 // Never label a pre-handoff encoder backlog as a new generation.
                                 if enc_start_us < accept_frames_after { continue; }
+                                // Yield static refinement immediately in O(1) on every video frame.
+                                cancel_queued_static_tiles(
+                                    &mut static_tile_rx,
+                                    &mut in_flight_static_tile,
+                                    &static_tile_cancel_epoch,
+                                );
                                 if require_idr && !ef.is_keyframe { continue; }
                                 if recovery_suppressor.should_suppress(ef.is_keyframe, Instant::now()) {
                                     stats.frames_held.fetch_add(1, Ordering::Relaxed);
@@ -3807,6 +5265,19 @@ async fn run_streamer(
                                     use_retx.then_some((retx_cache.as_ref(), current_wire_gen));
                                 let link_before =
                                     crate::host_media_log::HostLinkSnapshot::read(&media_session);
+                                let slice_flags = if ef.is_keyframe {
+                                    stats.clear_gdr_wave_for_test();
+                                    0
+                                } else if peer_supports_gdr.load(Ordering::Acquire)
+                                    && host_gdr_loss_recovery_ready(
+                                        gdr_loss_recovery,
+                                        stats.gdr_test_verified_override(),
+                                    )
+                                {
+                                    stats.take_gdr_wave_slice_flags()
+                                } else {
+                                    0
+                                };
                                 let (
                                     outcome,
                                     slice_count,
@@ -3823,6 +5294,7 @@ async fn run_streamer(
                                         (abr_kbps > 0).then_some(abr_kbps),
                                         vi_audio,
                                         retx_arg,
+                                        slice_flags,
                                     )
                                     .await;
                                 let took_ms =
@@ -3974,7 +5446,226 @@ async fn run_streamer(
                             None => break,
                         }
                     }
+                    maybe_portal_frame = async {
+                        match active_portal_tap.as_ref() {
+                            Some(t) => t.recv_next_with_generation().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if active_portal_tap.is_some() => {
+                        match maybe_portal_frame {
+                            Some((ef, queued_gen)) => {
+                                if portal_chroma_retired.load(Ordering::Acquire)
+                                    || active_portal_tap.as_ref().is_some_and(|t| {
+                                        !portal_tap_chroma_compatible(t, portal_viewer_chroma)
+                                    })
+                                {
+                                    portal_chroma_retired.store(true, Ordering::Release);
+                                    portal_visible.store(false, Ordering::Release);
+                                    portal_wire_gen.store(0, Ordering::Release);
+                                    if let Some(ref tap_ref) = active_portal_tap {
+                                        tap_ref.set_wire_generation(0);
+                                    }
+                                    active_portal_tap = None;
+                                    continue;
+                                }
+                                let relay_blocks_portal = relay_clamp.is_relayed()
+                                    || media_session.network_path().is_relayed()
+                                    || control_session.network_path().is_relayed();
+                                if peer_supports_portal.load(Ordering::Acquire)
+                                    && portal_visible.load(Ordering::Acquire)
+                                    && !relay_blocks_portal
+                                {
+                                    let active_portal_gen = portal_wire_gen.load(Ordering::Acquire);
+                                    if active_portal_gen == 0 || queued_gen != active_portal_gen {
+                                        if active_portal_gen != 0
+                                            && let Some(tap_ref) = active_portal_tap.as_ref()
+                                            && !tap_ref.is_closed()
+                                            && portal_tap_chroma_compatible(
+                                                tap_ref,
+                                                portal_viewer_chroma,
+                                            )
+                                        {
+                                            tap_ref.request_upstream_keyframe();
+                                        }
+                                        continue;
+                                    }
+                                    let portal_fec_group = if media_session.network_path()
+                                        == NetworkPath::DirectLan
+                                        && !abr
+                                            .lock()
+                                            .is_ok_and(|g| g.abr().is_stressed(now_monotonic_us()))
+                                    {
+                                        0
+                                    } else {
+                                        8
+                                    };
+                                    let mut abort = relay_clamp.clipboard_abort_signal();
+                                    if active_portal_gen != 0
+                                        && abort.rearm()
+                                        && let Some(tap_ref) = active_portal_tap.as_ref()
+                                    {
+                                        let tap_for_check = Arc::clone(tap_ref);
+                                        let tap_for_wait = Arc::clone(tap_ref);
+                                        let relay_for_check = Arc::clone(&relay_clamp);
+                                        let media_for_check = media_session.clone();
+                                        let ctrl_for_check = control_session.clone();
+                                        let visible_for_check = Arc::clone(&portal_visible);
+                                        let gen_for_check = Arc::clone(&portal_wire_gen);
+                                        let chroma_retired_for_check =
+                                            Arc::clone(&portal_chroma_retired);
+                                        let forward_res =
+                                            crate::portal::forward_encoded_frame_with_generation_cancellable(
+                                                portal_stream_id,
+                                                &ef,
+                                                &media_session,
+                                                portal_fec_group,
+                                                active_portal_gen,
+                                                move || {
+                                                    relay_for_check.is_relayed()
+                                                        || media_for_check
+                                                            .network_path()
+                                                            .is_relayed()
+                                                        || ctrl_for_check
+                                                            .network_path()
+                                                            .is_relayed()
+                                                        || !visible_for_check
+                                                            .load(Ordering::Acquire)
+                                                        || gen_for_check.load(Ordering::Acquire)
+                                                            != active_portal_gen
+                                                        || tap_for_check.is_closed()
+                                                        || chroma_retired_for_check
+                                                            .load(Ordering::Acquire)
+                                                        || !portal_tap_chroma_compatible(
+                                                            &tap_for_check,
+                                                            portal_viewer_chroma,
+                                                        )
+                                                },
+                                                async move {
+                                                    tokio::select! {
+                                                        () = abort.aborted() => {}
+                                                        () = tap_for_wait.wait_closed() => {}
+                                                        () = tap_for_wait.wait_chroma_incompatible(portal_viewer_chroma) => {}
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                        if portal_forward_should_request_keyframe(
+                                            &forward_res,
+                                            relay_clamp.is_relayed()
+                                                || media_session.network_path().is_relayed()
+                                                || control_session.network_path().is_relayed(),
+                                            portal_visible.load(Ordering::Acquire),
+                                            tap_ref.is_closed()
+                                                || portal_chroma_retired.load(Ordering::Acquire)
+                                                || !portal_tap_chroma_compatible(
+                                                    tap_ref,
+                                                    portal_viewer_chroma,
+                                                ),
+                                        ) {
+                                            tap_ref.request_upstream_keyframe();
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                active_portal_tap = None;
+                                portal_visible.store(false, Ordering::Release);
+                                portal_wire_gen.store(0, Ordering::Release);
+                                portal_tap_closed.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    () = static_tile_cancel.notified(), if static_tile_rx.is_some() => {
+                        cancel_queued_static_tiles(
+                            &mut static_tile_rx,
+                            &mut in_flight_static_tile,
+                            &static_tile_cancel_epoch,
+                        );
+                    }
+                    _ = async {
+                        match in_flight_static_tile.as_mut() {
+                            Some(task) => {
+                                let _ = task.await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }, if in_flight_static_tile.is_some() => {
+                        in_flight_static_tile = None;
+                    }
+                    maybe_tile = async {
+                        match static_tile_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if static_tile_rx.is_some() && in_flight_static_tile.is_none() => {
+                        match maybe_tile {
+                            Some(wire) => {
+                                let now_us = now_monotonic_us();
+                                let last_input_us =
+                                    static_tile_last_input_us.load(Ordering::Acquire);
+                                let input_recent = last_input_us != 0
+                                    && now_us.saturating_sub(last_input_us)
+                                        < plugged_in_protocol::DEFAULT_TILE_SETTLE_US;
+                                let abr_stressed = abr
+                                    .lock()
+                                    .is_ok_and(|g| g.abr().is_stressed(now_us));
+                                let link_blocked = relay_clamp.is_relayed()
+                                    || media_session.network_path().is_relayed()
+                                    || control_session.network_path().is_relayed()
+                                    || abr_stressed
+                                    || input_recent;
+                                if peer_supports_static_tiles.load(Ordering::Acquire)
+                                    && !link_blocked
+                                    && wire.len() >= plugged_in_protocol::STATIC_TILE_HEADER_LEN
+                                    && wire[0..4] == plugged_in_protocol::MAGIC_RTIL
+                                    && wire.len()
+                                        <= plugged_in_protocol::STATIC_TILE_HEADER_LEN
+                                            + plugged_in_protocol::MAX_TILE_ENCODED_BYTES
+                                    && let Ok(fid_bytes) = <[u8; 4]>::try_from(&wire[4..8])
+                                {
+                                    let frame_id = u32::from_le_bytes(fid_bytes);
+                                    let session = media_session.clone();
+                                    let mut abort = relay_clamp.clipboard_abort_signal();
+                                    let cancel_epoch = Arc::clone(&static_tile_cancel_epoch);
+                                    in_flight_static_tile = Some(tokio::spawn(async move {
+                                        if !abort.rearm() {
+                                            cancel_epoch.fetch_add(1, Ordering::AcqRel);
+                                            return;
+                                        }
+                                        let send = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            session.send_clipboard_bulk(
+                                                u64::from(frame_id),
+                                                crate::tile_lane::STATIC_TILE_BULK_MIME,
+                                                &wire,
+                                            ),
+                                        );
+                                        tokio::select! {
+                                            biased;
+                                            () = abort.aborted() => {
+                                                cancel_epoch.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            res = send => {
+                                                if !matches!(res, Ok(Ok(()))) {
+                                                    cancel_epoch.fetch_add(1, Ordering::AcqRel);
+                                                }
+                                            }
+                                        }
+                                    }));
+                                } else {
+                                    static_tile_cancel_epoch.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                            None => {
+                                static_tile_rx = None;
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(task) = in_flight_static_tile.take() {
+                task.abort();
+                static_tile_cancel_epoch.fetch_add(1, Ordering::AcqRel);
             }
 
             host_media_log.log_lifecycle(
@@ -4137,6 +5828,15 @@ async fn run_streamer(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
         accept_frames_after = now_monotonic_us();
         while frame_rx.try_recv().is_ok() {}
+        if let Some(rx) = static_tile_rx.as_mut() {
+            let mut drained = false;
+            while rx.try_recv().is_ok() {
+                drained = true;
+            }
+            if drained {
+                static_tile_cancel_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         let generation = next_stream_generation();
         wire_gen = wire_stream_gen(generation);
         {
@@ -4149,6 +5849,11 @@ async fn run_streamer(
         wake_encoder(&input_wake);
     }
 
+    // R47 M4: Pause any attached upstream portal tap on terminal host teardown so subsequent
+    // upstream frames never trigger orphaned keyframe requests after disconnect.
+    if let Some(ref tap) = portal_tap {
+        tap.set_wire_generation(0);
+    }
     drop(audio);
     if let Some(config) = recovery.as_ref() {
         config.provider.cancel();
@@ -4202,6 +5907,241 @@ async fn run_streamer(
         return Err(summary);
     }
     Ok(())
+}
+
+#[inline]
+fn portal_tap_chroma_compatible(
+    tap: &crate::portal::PortalFrameTap,
+    viewer_video_chroma: Option<plugged_in_protocol::VideoChromaCapabilities>,
+) -> bool {
+    crate::portal_chroma_compatible_with_viewer(tap.source_chroma(), viewer_video_chroma)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retire_portal_stream(
+    portal_retired: &mut bool,
+    portal_stream_id: u8,
+    ctrl_portal_tap: Option<&Arc<crate::portal::PortalFrameTap>>,
+    ctrl_portal_visible: &AtomicBool,
+    ctrl_portal_wire_gen: &AtomicU32,
+    ctrl_peer_supports_portal: &AtomicBool,
+    ctrl_next_portal_rect_gen: &AtomicU32,
+    last_raw_portal_rect: &mut Option<plugged_in_protocol::PortalRect>,
+    last_portal_rect: &mut Option<plugged_in_protocol::PortalRect>,
+    acked_portal_generation: &mut Option<(u8, u32)>,
+    pending_portal_rect: &mut Option<(plugged_in_protocol::PortalRect, u32)>,
+    portal_rect_retries: &mut u32,
+    input_processor: &mut PinnedHostInputProcessor,
+    ctrl_session: &LegSession,
+    emit_hidden: bool,
+) {
+    if *portal_retired {
+        return;
+    }
+    *portal_retired = true;
+    ctrl_portal_visible.store(false, Ordering::Release);
+    ctrl_portal_wire_gen.store(0, Ordering::Release);
+    if let Some(tap) = ctrl_portal_tap {
+        tap.set_wire_generation(0);
+    }
+    let tx_seq = input_processor.last_transition_seq();
+    if let Some(bridge) = input_processor.portal_bridge_mut() {
+        bridge.note_transition_seq(tx_seq);
+        bridge.unregister_stream(portal_stream_id);
+    }
+    *last_raw_portal_rect = None;
+    *last_portal_rect = None;
+    *acked_portal_generation = None;
+    if emit_hidden {
+        let hidden_gen = alloc_portal_rect_gen(ctrl_next_portal_rect_gen);
+        let hidden = plugged_in_protocol::PortalRect {
+            stream_id: portal_stream_id,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            norm_w: 0.0,
+            norm_h: 0.0,
+            z_order: 0,
+            visible: false,
+            generation: hidden_gen,
+        };
+        *pending_portal_rect = Some((hidden, hidden_gen));
+        *portal_rect_retries = 0;
+        if ctrl_peer_supports_portal.load(Ordering::Acquire)
+            && let Some(pkt) = crate::portal::encode_portal_rect_datagram(&hidden)
+        {
+            let _ = ctrl_session.send_raw_datagram(pkt);
+        }
+    } else {
+        *pending_portal_rect = None;
+        *portal_rect_retries = 0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retire_portal_if_chroma_incompatible(
+    portal_retired: &mut bool,
+    ctrl_portal_chroma_retired: &AtomicBool,
+    portal_viewer_chroma: Option<plugged_in_protocol::VideoChromaCapabilities>,
+    portal_stream_id: u8,
+    ctrl_portal_tap: Option<&Arc<crate::portal::PortalFrameTap>>,
+    ctrl_portal_visible: &AtomicBool,
+    ctrl_portal_wire_gen: &AtomicU32,
+    ctrl_peer_supports_portal: &AtomicBool,
+    ctrl_next_portal_rect_gen: &AtomicU32,
+    last_raw_portal_rect: &mut Option<plugged_in_protocol::PortalRect>,
+    last_portal_rect: &mut Option<plugged_in_protocol::PortalRect>,
+    acked_portal_generation: &mut Option<(u8, u32)>,
+    pending_portal_rect: &mut Option<(plugged_in_protocol::PortalRect, u32)>,
+    portal_rect_retries: &mut u32,
+    input_processor: &mut PinnedHostInputProcessor,
+    ctrl_session: &LegSession,
+) -> bool {
+    if *portal_retired {
+        return false;
+    }
+    let incompatible = ctrl_portal_chroma_retired.load(Ordering::Acquire)
+        || ctrl_portal_tap.is_some_and(|t| !portal_tap_chroma_compatible(t, portal_viewer_chroma));
+    if !incompatible {
+        return false;
+    }
+    ctrl_portal_chroma_retired.store(true, Ordering::Release);
+    let emit_hidden = ctrl_peer_supports_portal.load(Ordering::Acquire);
+    retire_portal_stream(
+        portal_retired,
+        portal_stream_id,
+        ctrl_portal_tap,
+        ctrl_portal_visible,
+        ctrl_portal_wire_gen,
+        ctrl_peer_supports_portal,
+        ctrl_next_portal_rect_gen,
+        last_raw_portal_rect,
+        last_portal_rect,
+        acked_portal_generation,
+        pending_portal_rect,
+        portal_rect_retries,
+        input_processor,
+        ctrl_session,
+        emit_hidden,
+    );
+    true
+}
+
+fn portal_forward_should_request_keyframe(
+    forward_res: &Result<usize, String>,
+    relayed: bool,
+    portal_visible: bool,
+    tap_closed: bool,
+) -> bool {
+    forward_res.is_err() && !relayed && portal_visible && !tap_closed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_ctrl_portal_relay(
+    relay_now: bool,
+    portal_suspended_for_relay: &mut bool,
+    ctrl_relay_abort: &mut crate::relay_clamp::ClipboardAbortSignal,
+    portal_retired: bool,
+    portal_stream_id: u8,
+    allow_input: bool,
+    ctrl_portal_tap: Option<&Arc<crate::portal::PortalFrameTap>>,
+    ctrl_portal_tap_closed: &AtomicBool,
+    ctrl_portal_visible: &AtomicBool,
+    ctrl_portal_wire_gen: &AtomicU32,
+    ctrl_peer_supports_portal: &AtomicBool,
+    ctrl_next_portal_rect_gen: &AtomicU32,
+    last_raw_portal_rect: Option<plugged_in_protocol::PortalRect>,
+    last_portal_rect: &mut Option<plugged_in_protocol::PortalRect>,
+    acked_portal_generation: &mut Option<(u8, u32)>,
+    pending_portal_rect: &mut Option<(plugged_in_protocol::PortalRect, u32)>,
+    portal_rect_retries: &mut u32,
+    input_processor: &mut PinnedHostInputProcessor,
+    ctrl_session: &LegSession,
+) {
+    if relay_now && !*portal_suspended_for_relay {
+        *portal_suspended_for_relay = true;
+        let had_portal = ctrl_portal_visible.swap(false, Ordering::AcqRel)
+            || acked_portal_generation.is_some()
+            || pending_portal_rect.is_some_and(|(r, _)| r.visible)
+            || last_portal_rect.is_some_and(|r| r.visible)
+            || input_processor.portal_bridge().is_some_and(|b| {
+                matches!(
+                    b.active_target(),
+                    plugged_in_protocol::InputTarget::Portal(_)
+                )
+            });
+        ctrl_portal_wire_gen.store(0, Ordering::Release);
+        if let Some(tap) = ctrl_portal_tap {
+            tap.set_wire_generation(0);
+        }
+        let tx_seq = input_processor.last_transition_seq();
+        if let Some(bridge) = input_processor.portal_bridge_mut() {
+            bridge.set_relay_suspended(true);
+            if allow_input {
+                bridge.remove_rect_with_seq(portal_stream_id, tx_seq);
+            } else {
+                bridge.remove_rect_local(portal_stream_id);
+            }
+        }
+        *acked_portal_generation = None;
+        let existing_pending_hide = pending_portal_rect.filter(|(r, _)| !r.visible);
+        if existing_pending_hide.is_none() {
+            *pending_portal_rect = None;
+            *portal_rect_retries = 0;
+            if !portal_retired
+                && ctrl_portal_tap.is_some()
+                && had_portal
+                && ctrl_peer_supports_portal.load(Ordering::Acquire)
+            {
+                let hidden_gen = alloc_portal_rect_gen(ctrl_next_portal_rect_gen);
+                let hidden = plugged_in_protocol::PortalRect {
+                    stream_id: portal_stream_id,
+                    norm_x: 0.0,
+                    norm_y: 0.0,
+                    norm_w: 0.0,
+                    norm_h: 0.0,
+                    z_order: 0,
+                    visible: false,
+                    generation: hidden_gen,
+                };
+                *pending_portal_rect = Some((hidden, hidden_gen));
+                if let Some(pkt) = crate::portal::encode_portal_rect_datagram(&hidden) {
+                    let _ = ctrl_session.send_raw_datagram(pkt);
+                }
+            }
+        }
+    } else if !relay_now && *portal_suspended_for_relay {
+        *portal_suspended_for_relay = false;
+        let _ = ctrl_relay_abort.rearm();
+        if let Some(bridge) = input_processor.portal_bridge_mut() {
+            bridge.set_relay_suspended(false);
+        }
+        if !portal_retired
+            && !ctrl_portal_tap_closed.load(Ordering::Acquire)
+            && let Some(tap) = ctrl_portal_tap
+            && !tap.is_closed()
+            && let Some(raw_rect) = last_raw_portal_rect
+            && raw_rect.visible
+        {
+            let wire_gen = alloc_portal_rect_gen(ctrl_next_portal_rect_gen);
+            let wire_rect = plugged_in_protocol::PortalRect {
+                generation: wire_gen,
+                ..raw_rect
+            };
+            *last_portal_rect = Some(wire_rect);
+            tap.set_wire_generation(wire_gen);
+            ctrl_portal_wire_gen.store(wire_gen, Ordering::Release);
+            ctrl_portal_visible.store(true, Ordering::Release);
+            *acked_portal_generation = None;
+            *pending_portal_rect = Some((wire_rect, wire_gen));
+            *portal_rect_retries = 0;
+            if ctrl_peer_supports_portal.load(Ordering::Acquire)
+                && let Some(pkt) = crate::portal::encode_portal_rect_datagram(&wire_rect)
+            {
+                let _ = ctrl_session.send_raw_datagram(pkt);
+            }
+            tap.request_upstream_keyframe();
+        }
+    }
 }
 
 /// Conservative default when the receiver did not advertise an explicit video capability:
@@ -4408,7 +6348,7 @@ mod recovery_tests {
             param_sets: None,
             hvcc_payload: (0..7_000).map(|i| (i * 13) as u8).collect(),
         };
-        let rep = send_scheduled_with_retx(
+        let rep = crate::media_send::send_scheduled_with_retx(
             &vi_host,
             &frame,
             max_dgram,
@@ -4623,11 +6563,52 @@ mod startup_tests {
             #[cfg(target_os = "linux")]
             linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
+            linux_session: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
             linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
         };
         let thread = handle.worker.as_mut().unwrap().thread.take().unwrap();
         drop(handle);
         thread.join().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(prestarted_source_matches(
+                HostSourceMode::Virtual,
+                HostSourceMode::Virtual,
+                false,
+                false,
+                true,
+            ));
+            assert!(!prestarted_source_matches(
+                HostSourceMode::Virtual,
+                HostSourceMode::Display,
+                false,
+                false,
+                true,
+            ));
+            assert!(!prestarted_source_matches(
+                HostSourceMode::Virtual,
+                HostSourceMode::Virtual,
+                false,
+                true,
+                true,
+            ));
+            assert!(!prestarted_source_matches(
+                HostSourceMode::Virtual,
+                HostSourceMode::Virtual,
+                false,
+                false,
+                false,
+            ));
+            if !plugged_in_platform::linux::has_persisted_screencast_token_for(
+                plugged_in_platform::linux::ScreenCastMode::Virtual,
+            ) {
+                assert!(
+                    PrestartedMonitorCapture::try_start(HostSourceMode::Virtual, None).is_none()
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         assert!(PrestartedMonitorCapture::try_start(HostSourceMode::Virtual, None).is_none());
     }
 
@@ -4659,6 +6640,8 @@ mod startup_tests {
             external: false,
             #[cfg(target_os = "linux")]
             linux_prebuilt: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_session: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             linux_prestart_error: Arc::new(std::sync::Mutex::new(None)),
         };
@@ -4731,5 +6714,346 @@ mod startup_tests {
         // CLKP can arrive before the first poll of the activity waiter.
         activity.notify_one();
         viewer_activity(Some(&host), &activity).await;
+    }
+
+    #[test]
+    fn bounds_tracking_injector_forwards_virtual_display_origin_updates() {
+        use plugged_in_protocol::{InputEvent, InputKind};
+
+        type BoundsLog = Arc<std::sync::Mutex<Vec<(f64, f64, f64, f64)>>>;
+
+        #[derive(Default)]
+        struct BoundsRecorder(BoundsLog);
+        impl InputInjector for BoundsRecorder {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn warp_normalized(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn set_display_bounds(&mut self, x: f64, y: f64, width: f64, height: f64) {
+                self.0.lock().unwrap().push((x, y, width, height));
+            }
+        }
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = Arc::new(ActiveDisplayBounds::default());
+        let mut wrapper = BoundsTrackingInjector::new(
+            Box::new(BoundsRecorder(Arc::clone(&log))),
+            Arc::clone(&shared),
+        );
+        let ev = InputEvent::new(1, 0, InputKind::MouseAbs, 0, 0, 0);
+        wrapper.inject(&ev).unwrap();
+        assert!(log.lock().unwrap().is_empty());
+
+        shared.update(plugged_in_platform::DisplayBounds {
+            x: 3440.0,
+            y: 0.0,
+            width: 1080.0,
+            height: 810.0,
+        });
+        wrapper.inject(&ev).unwrap();
+        wrapper.inject(&ev).unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![(3440.0, 0.0, 1080.0, 810.0)]);
+
+        shared.update(plugged_in_platform::DisplayBounds {
+            x: 1920.0,
+            y: -100.0,
+            width: 810.0,
+            height: 1080.0,
+        });
+        wrapper.warp_normalized(0.5, 0.5).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (3440.0, 0.0, 1080.0, 810.0),
+                (1920.0, -100.0, 810.0, 1080.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_tracking_injector_forwards_explicit_bounds_and_invalidates_without_nesting() {
+        use plugged_in_protocol::InputEvent;
+
+        #[derive(Default)]
+        struct ExplicitBoundsRecorder {
+            require_calls: Arc<std::sync::Mutex<Vec<bool>>>,
+            invalidate_calls: Arc<std::sync::Mutex<usize>>,
+        }
+        impl InputInjector for ExplicitBoundsRecorder {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn warp_normalized(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn set_require_explicit_display_bounds(&mut self, require: bool) {
+                self.require_calls.lock().unwrap().push(require);
+            }
+            fn invalidate_display_bounds(&mut self) {
+                *self.invalidate_calls.lock().unwrap() += 1;
+            }
+        }
+
+        let require_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let invalidate_calls = Arc::new(std::sync::Mutex::new(0usize));
+        let shared = Arc::new(ActiveDisplayBounds::default());
+        let mut wrapper = BoundsTrackingInjector::new(
+            Box::new(ExplicitBoundsRecorder {
+                require_calls: Arc::clone(&require_calls),
+                invalidate_calls: Arc::clone(&invalidate_calls),
+            }),
+            Arc::clone(&shared),
+        );
+        wrapper.set_require_explicit_display_bounds(true);
+        wrapper.invalidate_display_bounds();
+        wrapper.set_require_explicit_display_bounds(false);
+        assert_eq!(*require_calls.lock().unwrap(), vec![true, false]);
+        assert_eq!(*invalidate_calls.lock().unwrap(), 1);
+
+        // Simulate recovery pair handoff: `bounds_wrapped = true` preserves the single wrapper.
+        let released = ReleasedInjector {
+            lease: None,
+            backend: Box::new(wrapper),
+            bounds_wrapped: true,
+        };
+        assert!(released.bounds_wrapped);
+        let mut restored = released.backend;
+        restored.invalidate_display_bounds();
+        assert_eq!(*invalidate_calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn reused_bounds_tracking_injector_rebinds_unchanged_valid_bounds_on_recovery() {
+        use plugged_in_protocol::InputEvent;
+
+        #[derive(Default)]
+        struct RebindState {
+            require_calls: Vec<bool>,
+            invalidate_calls: usize,
+            bound_updates: Vec<(f64, f64, f64, f64)>,
+        }
+        struct RebindRecorder(Arc<std::sync::Mutex<RebindState>>);
+        impl InputInjector for RebindRecorder {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn warp_normalized(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn set_display_bounds(&mut self, x: f64, y: f64, width: f64, height: f64) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .bound_updates
+                    .push((x, y, width, height));
+            }
+            fn set_require_explicit_display_bounds(&mut self, require: bool) {
+                self.0.lock().unwrap().require_calls.push(require);
+            }
+            fn invalidate_display_bounds(&mut self) {
+                self.0.lock().unwrap().invalidate_calls += 1;
+            }
+        }
+
+        let state = Arc::new(std::sync::Mutex::new(RebindState::default()));
+        let shared = Arc::new(ActiveDisplayBounds::default());
+        shared.update(plugged_in_platform::DisplayBounds {
+            x: 1920.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        });
+        let wrapper = BoundsTrackingInjector::new(
+            Box::new(RebindRecorder(Arc::clone(&state))),
+            Arc::clone(&shared),
+        );
+        // Simulate recovery where `seen_gen` already matches `shared` (unchanged geometry).
+        state.lock().unwrap().bound_updates.clear();
+        let mut recovered = prepare_reused_injector(
+            ReleasedInjector {
+                lease: None,
+                backend: Box::new(wrapper),
+                bounds_wrapped: true,
+            },
+            &shared,
+            true,
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.require_calls, vec![true]);
+            assert_eq!(st.invalidate_calls, 1);
+            assert_eq!(st.bound_updates, vec![(1920.0, 0.0, 1280.0, 720.0)]);
+        }
+
+        // Invalidated zero bounds MUST NOT be rebound after invalidation.
+        shared.update(plugged_in_platform::DisplayBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
+        state.lock().unwrap().bound_updates.clear();
+        recovered = prepare_reused_injector(
+            ReleasedInjector {
+                lease: None,
+                backend: recovered,
+                bounds_wrapped: true,
+            },
+            &shared,
+            true,
+        );
+        let _ = recovered;
+        let st = state.lock().unwrap();
+        assert_eq!(st.invalidate_calls, 2);
+        assert!(st.bound_updates.is_empty());
+    }
+
+    #[test]
+    fn active_display_bounds_forwards_virtual_publication_generation() {
+        use plugged_in_protocol::{InputEvent, InputKind};
+
+        type GenBoundsLog = Arc<std::sync::Mutex<Vec<(f64, f64, f64, f64, Option<u64>)>>>;
+
+        #[derive(Default)]
+        struct GenRecorder(GenBoundsLog);
+        impl InputInjector for GenRecorder {
+            fn inject(
+                &mut self,
+                _event: &InputEvent,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn warp_normalized(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(), plugged_in_platform::PlatformError> {
+                Ok(())
+            }
+            fn set_display_bounds_with_generation(
+                &mut self,
+                x: f64,
+                y: f64,
+                width: f64,
+                height: f64,
+                publication_gen: Option<u64>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((x, y, width, height, publication_gen));
+            }
+        }
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = Arc::new(ActiveDisplayBounds::default());
+        let mut wrapper = BoundsTrackingInjector::new(
+            Box::new(GenRecorder(Arc::clone(&log))),
+            Arc::clone(&shared),
+        );
+        let ev = InputEvent::new(1, 0, InputKind::MouseAbs, 0, 0, 0);
+
+        shared.update_virtual(
+            plugged_in_platform::DisplayBounds {
+                x: 3440.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            42,
+        );
+        wrapper.inject(&ev).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(3440.0, 0.0, 1920.0, 1080.0, Some(42))]
+        );
+
+        // Recovery rebind preserves `Some(42)`.
+        log.lock().unwrap().clear();
+        let mut recovered = prepare_reused_injector(
+            ReleasedInjector {
+                lease: None,
+                backend: Box::new(wrapper),
+                bounds_wrapped: true,
+            },
+            &shared,
+            true,
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(3440.0, 0.0, 1920.0, 1080.0, Some(42))]
+        );
+
+        // Physical display updates carry `None`.
+        log.lock().unwrap().clear();
+        shared.update(plugged_in_platform::DisplayBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1440.0,
+        });
+        recovered.inject(&ev).unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![(0.0, 0.0, 2560.0, 1440.0, None)]);
+    }
+
+    #[test]
+    fn host_gdr_loss_recovery_defaults_closed_and_honors_override() {
+        assert!(!host_gdr_loss_recovery_ready(false, false));
+        assert!(!host_gdr_loss_recovery_ready(false, true));
+        assert!(host_gdr_loss_recovery_ready(true, true));
+        #[cfg(target_os = "linux")]
+        {
+            let expected = plugged_in_media::probe_vaapi_gdr_capabilities()
+                .is_some_and(|c| c.is_loss_recovery_ready());
+            assert_eq!(host_gdr_loss_recovery_ready(true, false), expected);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!host_gdr_loss_recovery_ready(true, false));
+    }
+
+    #[test]
+    fn portal_backpressure_error_requests_keyframe_only_when_direct_and_visible() {
+        let err = Err("portal send buffer exhausted".to_owned());
+        assert!(portal_forward_should_request_keyframe(
+            &err, false, true, false
+        ));
+        assert!(!portal_forward_should_request_keyframe(
+            &Ok(8),
+            false,
+            true,
+            false
+        ));
+        assert!(!portal_forward_should_request_keyframe(
+            &err, true, true, false
+        ));
+        assert!(!portal_forward_should_request_keyframe(
+            &err, false, false, false
+        ));
+        assert!(!portal_forward_should_request_keyframe(
+            &err, false, true, true
+        ));
     }
 }

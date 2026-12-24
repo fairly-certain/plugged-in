@@ -256,6 +256,24 @@ impl TransportSession for LegSession {
         path
     }
 
+    fn is_relayed(&self) -> bool {
+        if self.stress.is_armed()
+            && let Some(masked) = self.stress.masked_tier()
+        {
+            return match masked {
+                CarrierTier::DirectLan
+                | CarrierTier::TailscaleDirect
+                | CarrierTier::Idle
+                | CarrierTier::Unavailable => false,
+                CarrierTier::TailscaleRelay => true,
+                CarrierTier::IrohDirect | CarrierTier::IrohRelay { .. } => {
+                    dispatch!(self, s => s.is_relayed())
+                }
+            };
+        }
+        dispatch!(self, s => s.is_relayed())
+    }
+
     #[inline]
     fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
         if !self.netem_gate(&payload) {

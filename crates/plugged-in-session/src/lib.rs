@@ -41,6 +41,7 @@ pub mod mac_mic;
 #[cfg(target_os = "macos")]
 pub mod mac_mic_capture;
 pub mod pifs_service;
+pub mod portal;
 pub mod recovery;
 mod session_recovery;
 pub use session_recovery::*;
@@ -48,6 +49,7 @@ pub mod relay_clamp;
 pub mod stress;
 pub mod telemetry;
 pub mod three_tier;
+pub mod tile_lane;
 
 mod capture_loop;
 mod config;
@@ -115,8 +117,10 @@ pub use plugged_in_media::{
     PixelFormat, ReceiverVideoCapability, VideoFrame, VideoModeRequest,
     clamp_negotiated_video_mode,
 };
+pub use plugged_in_media::{EncodedFrame, VideoCodec};
 pub use plugged_in_media::{
-    prewarm_platform_decoder_async, prewarm_platform_encoder_async, probe_platform_p010_support,
+    prewarm_platform_decoder_async, prewarm_platform_encoder_async,
+    probe_platform_hevc_decode_chroma, probe_platform_p010_support,
 };
 pub use plugged_in_platform::{
     HostCursorSampler, MockCursorSampler, UnsupportedCursorSampler, native_cursor_sampler,
@@ -129,6 +133,16 @@ pub use plugged_in_protocol::{
 pub use plugged_in_transport::{BulkPressureFeed, BulkYieldMode, BulkYieldPolicy};
 #[cfg(feature = "iroh-wan")]
 pub use plugged_in_transport_iroh as iroh_wan;
+pub use portal::{
+    PORTAL_VIDEO_GEN_FLAG, PORTAL_VIDEO_GEN_PREFIX_LEN, PORTAL_VIDEO_PREFIX_LEN,
+    PooledSessionPortalSink, PortalDirectInputBridge, PortalDispatchOutcome, PortalFrameTap,
+    PortalFrameTapStats, PortalHostAttachment, PortalReceiverSink, PortalStateNotify,
+    PortalUpstreamSink, decode_portal_rect_datagram, encode_portal_rect_datagram,
+    forward_encoded_frame, forward_encoded_frame_cancellable,
+    forward_encoded_frame_with_generation_cancellable, portal_chroma_compatible_with_viewer,
+    unwrap_portal_video_slice, unwrap_portal_video_slice_with_generation, wrap_portal_video_slice,
+    wrap_portal_video_slice_with_generation,
+};
 pub use relay_clamp::{RELAYED_MAX_KBPS, RelayClampGovernor};
 pub use stress::{
     FlightBundleInput, NetemFaultConfig, SessionFlightRecorder, StressController, StressError,
@@ -142,6 +156,11 @@ pub use three_tier::{
     accept_three_tier, dial_three_tier,
 };
 pub use three_tier::{ThreeTierSchedule, three_tier_schedule};
+pub use tile_lane::{
+    DecodedStaticTile, STATIC_TILE_BULK_MIME, StaticTileReceiverSink, StaticTileSenderStats,
+    StaticTileSessionReceiver, StaticTileSessionSender, StaticTileWireReceiver,
+    StaticTileWireSender, nv12_planes_to_rgba,
+};
 
 /// Shared handle to an active Tier 3 `iroh` dual rig (`PinnedHostConfig::iroh_rig`).
 #[cfg(feature = "iroh-wan")]
@@ -455,9 +474,45 @@ pub(crate) fn ephemeral_bind_for(remote: SocketAddr) -> SocketAddr {
 const TEARDOWN_RELEASE_MAX_ATTEMPTS: usize = 5;
 const TEARDOWN_RELEASE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Bounded pre-PIKE reorder protection window for stamped unsequenced (`seq == 0`) presses so a
+/// lost unsequenced release recovers before the deadman timeout while heartbeats continue.
+pub(crate) const PRE_PIKE_UNSEQ_REORDER_GUARD_US: u64 = 350_000;
+
+#[inline]
+const fn newer_order_epoch(a: u32, b: u32) -> u32 {
+    if a == 0 {
+        b
+    } else if b == 0 || (a.wrapping_sub(b) as i32) >= 0 {
+        a
+    } else {
+        b
+    }
+}
+
 #[inline]
 const fn pinned_seq_is_strictly_newer(candidate: u64, baseline: u64) -> bool {
     candidate != 0 && (baseline == 0 || (candidate.wrapping_sub(baseline) as i64) > 0)
+}
+
+#[inline]
+pub(crate) const fn seq_le_u64(candidate: u64, baseline: u64) -> bool {
+    candidate == baseline || (baseline.wrapping_sub(candidate) as i64) > 0
+}
+
+#[inline]
+pub(crate) const fn is_discrete_input_kind(kind: plugged_in_protocol::InputKind) -> bool {
+    matches!(
+        kind,
+        plugged_in_protocol::InputKind::KeyDown
+            | plugged_in_protocol::InputKind::KeyUp
+            | plugged_in_protocol::InputKind::MouseButton
+            | plugged_in_protocol::InputKind::ReleaseAll
+    )
+}
+
+#[inline]
+const fn seq_lt_u64(candidate: u64, baseline: u64) -> bool {
+    (baseline.wrapping_sub(candidate) as i64) > 0
 }
 
 /// RAII guard guaranteeing `release_all` is unconditionally called (with bounded retries on
@@ -605,6 +660,13 @@ pub enum PinnedControlDatagramOutcome {
 /// out of the input deadman, stops refreshing the deadman on pointer motion/scroll once any
 /// `PIKS` snapshot has been accepted, and fences delayed older presses against every accepted
 /// `PIKS` snapshot (empty or non-empty).
+/// Active trackpad gesture currently down on the primary host OS injector (R32 M1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivePrimaryGesture {
+    Pinch,
+    Swipe { fingers: u8 },
+}
+
 pub struct PinnedHostInputProcessor {
     allow_input: bool,
     input_guard: Option<InputInjectorGuard>,
@@ -622,6 +684,135 @@ pub struct PinnedHostInputProcessor {
     input_wake: Option<std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>>,
     telemetry: Option<std::sync::Arc<TelemetryHub>>,
     flight_prod: Option<telemetry::FlightRecorderProducer>,
+    portal_bridge: Option<portal::PortalDirectInputBridge>,
+    last_transition_seq: u64,
+    /// Destination-independent text cancellation floor updated on every `PTXF(fence_seq)`
+    /// regardless of current focus (H1).
+    text_cancel_floor: Option<u64>,
+    /// Highest `fence_seq` confirmed delivered to every active registered portal (H1).
+    /// Only advances when `PIFN`/`PTXF` delivery succeeded on every target portal so failed
+    /// sends remain retryable.
+    last_broadcast_text_fence_seq: Option<u64>,
+    /// Monotonic watermark of the newest accepted `MouseAbs` sequence number so delayed older
+    /// pointer moves never flip focus back across boundaries (H2).
+    last_abs_pointer_seq: Option<u64>,
+    /// Sequence watermark recorded on every focus transition (`primary <-> portal`,
+    /// `portal(a) <-> portal(b)`) so older non-`MouseAbs` input events never cross to the new
+    /// destination (H2).
+    focus_fence_seq: Option<u64>,
+    /// Last observed `PortalInputRouter::focus_epoch()` used to detect focus transitions caused
+    /// either by input routing or layout hide/removal (H2).
+    last_focus_epoch: u32,
+    /// Last observed `PortalDirectInputBridge::release_generation()` used to detect sink
+    /// replacement, unregister, and watchdog releases that clear held portal buttons without
+    /// changing `focus_epoch` (R23).
+    last_portal_release_gen: u64,
+    /// Shared monotonic watermark of the newest accepted discrete `InputEvent` (`KeyDown`,
+    /// `KeyUp`, `MouseButton`, or non-focus-exit `ReleaseAll`) across BOTH primary and portal
+    /// destinations, used to reject stale `PIKS` snapshots (H3). Continuous pointer/scroll events
+    /// and `PIKS` snapshots never advance this watermark (R34 H1).
+    last_accepted_discrete_input_seq: Option<u64>,
+    /// `true` once any discrete `InputEvent` (sequenced OR unsequenced) has been accepted,
+    /// distinguishing unsequenced discrete input history from a snapshot-only lost-press start
+    /// so unsequenced releases never borrow a future `last_accepted_snapshot.seq` (R36 H2).
+    saw_any_discrete_event: bool,
+    /// Highest viewer discrete/snapshot sequence watermark observed at or before the latest
+    /// `released_order_epoch` advance (or empty snapshot while `released_order_epoch != 0`), so
+    /// 46-byte epoch-based stripping never strips strictly newer future snapshots (`PIKS(11)`
+    /// arriving once or twice before `KeyDown(11)`, R33 H1, R34 H1).
+    released_epoch_seq_watermark: Option<u64>,
+    /// Per-control sequence watermark observed when an unsequenced stamped release
+    /// (`KeyUp(0, ep)` / `MouseButton(0, up, ep)`) was accepted, bounding 46-byte `newer_than_floors`
+    /// stripping to snapshots at or below that sequence (R34 H1, R37 H2).
+    key_unseq_release_seq_watermark: [Option<u64>; 256],
+    button_unseq_release_seq_watermark: [Option<u64>; 16],
+    /// Viewer `order_epoch` of the active unsequenced stamped release for each key/button (`0`
+    /// when none is active), so a subsequently received earlier-epoch sequenced discrete event
+    /// (`ev.epoch < unseq_release_epoch`) advances that control's release sequence watermark
+    /// (R37 H2).
+    key_unseq_release_epoch: [u32; 256],
+    button_unseq_release_epoch: [u32; 16],
+    /// Monotonic timestamp of the latest discrete input or non-empty `PIKS` forwarded to a portal
+    /// (or holding drag-lock buttons without a primary injector), driving the portal watchdog.
+    portal_last_activity_us: Option<u64>,
+    /// `true` once a discrete press (`KeyDown` / `MouseButton` down) or non-empty `PIKS` was
+    /// routed to a portal and has not yet been cleared by `ReleaseAll`, empty `PIKS`, focus loss,
+    /// or the watchdog.
+    portal_dirty_input: bool,
+    /// Monotonic viewer discrete order epoch of the newest accepted epoch-tagged `PIKS` snapshot
+    /// (`0` when only legacy 46-byte snapshots have been observed).
+    last_accepted_snapshot_order_epoch: u32,
+    /// Monotonic viewer discrete order epoch of the newest accepted **non-empty** 50-byte `PIKS`
+    /// snapshot (`0` if only empty synthetic 50-byte exit fences have been seen).
+    last_accepted_nonempty_50b_epoch: u32,
+    /// Highest non-zero sequence observed on an accepted 50-byte `PIKS` snapshot.
+    last_accepted_50b_seq: Option<u64>,
+    /// Receive timestamp (`rx_us.max(1)`) of the newest accepted stamped unsequenced `KeyDown`
+    /// per USB HID scancode (`0` if none active).
+    key_unseq_press_us: [u64; 256],
+    /// Receive timestamp (`rx_us.max(1)`) of the newest accepted stamped unsequenced
+    /// `MouseButton(down)` per button index (`0` if none active).
+    button_unseq_press_us: [u64; 16],
+    /// Primary keys and buttons released on focus transition (`primary -> portal`) so pre-PIKE
+    /// confirming heartbeats that still reflect physically held viewer modifiers (e.g. `Ctrl`)
+    /// mask only known exited controls without admitting unrelated stale keys (R31 H2).
+    primary_exited_keys: plugged_in_protocol::PressedKeys,
+    primary_exited_buttons: u16,
+    /// Per-control targeted focus-exit fences (`KeyUp` / `MouseButton(up)` carrying
+    /// `INPUT_FLAG_FOCUS_EXIT_FENCE`) so same-epoch 46-byte and 50-byte snapshots cannot restore
+    /// drag-lock or held keys after a targeted release when the companion empty snapshot is lost
+    /// (R32 H1).
+    targeted_exit_key_epochs: [u32; 256],
+    targeted_exit_button_epochs: [u32; 16],
+    targeted_exit_key_seqs: [u64; 256],
+    targeted_exit_button_seqs: [u64; 16],
+    /// Epoch/sequence through which a button released by a targeted `FOCUS_EXIT_FENCE` retry must
+    /// not be restored into drag-lock by repeated identical or witnessed `PIKS` heartbeats (while
+    /// still keeping the button unfenced for genuine re-presses, R42 #1).
+    button_leak_suppressed_through_epoch: [u32; 16],
+    button_leak_suppressed_through_seq: [u64; 16],
+    /// Active gesture currently held down on the primary host OS injector, used to emit targeted
+    /// `GesturePinch`/`GestureSwipe(Cancelled)` immediately when focus leaves primary or a
+    /// selective exit cancels an older gesture without invoking `injector.release_all()` (R32 M1).
+    active_primary_gesture: Option<ActivePrimaryGesture>,
+    /// Epoch of the newest accepted epoch-tagged `PIKS` snapshot that held each portal button
+    /// (separate from `TransitionOrder::button_order_epochs` so delayed discrete presses pass).
+    portal_button_snapshot_epochs: [u32; 16],
+    /// Sequence of the newest accepted `PIKS` snapshot that held each portal button (separate from
+    /// `TransitionOrder::button_seqs` so delayed discrete presses pass while unstamped selective
+    /// exits preserve snapshot-only newer drags).
+    portal_button_snapshot_seqs: [u64; 16],
+    /// Viewer `order_epoch` watermark at the most recent primary `release_all` (from a `ReleaseAll`
+    /// datagram, `PITX` pre-release, portal focus entry, or deadman timeout). Epoch-tagged `PIKS`
+    /// snapshots strictly newer than this epoch are proven post-`release_all` even if `seq` did not
+    /// advance (e.g. unsequenced events after `release_all`).
+    release_all_order_epoch_floor: u32,
+    /// `true` when the most recent `guard.key_state.release_all_seq_floor` bump came solely from
+    /// a primary deadman firing while a portal held focus (R38 H3), so portal `PIKS` heartbeats
+    /// are not rejected by primary's deadman floor while still rejecting real `ReleaseAll` floors.
+    primary_deadman_while_portal_focused: bool,
+    /// Viewer `order_epoch` of the newest accepted sequenced discrete event (`seq != 0`, `0` if
+    /// none or legacy unstamped). Used to reject stale unsequenced `PIKS(seq=0, epoch)` snapshots
+    /// generated before sequenced input began while still accepting post-reconnect unsequenced
+    /// snapshots.
+    last_accepted_discrete_seq_order_epoch: u32,
+    /// Viewer `order_epoch` watermark recorded on every portal focus transition so delayed
+    /// unsequenced events from the previous focus target cannot cross to the new target.
+    focus_fence_order_epoch: u32,
+    /// `true` once the peer has sent an `InputEvent` carrying `INPUT_FLAG_PIKS_EPOCH_ACTIVE`
+    /// (proving `MAGIC_PIKE` is active on the sending leg, so delayed pre-negotiation 46-byte
+    /// legacy `PIKS` frames are immediately rejected even before the first 50-byte `PIKS`).
+    peer_piks_epoch_active: bool,
+}
+
+impl Drop for PinnedHostInputProcessor {
+    fn drop(&mut self) {
+        if self.allow_input
+            && let Some(ref mut bridge) = self.portal_bridge
+        {
+            bridge.release_all_portals(self.last_transition_seq, 0);
+        }
+    }
 }
 
 impl PinnedHostInputProcessor {
@@ -660,6 +851,44 @@ impl PinnedHostInputProcessor {
             input_wake: None,
             telemetry: None,
             flight_prod: None,
+            portal_bridge: None,
+            last_transition_seq: 0,
+            text_cancel_floor: None,
+            last_broadcast_text_fence_seq: None,
+            last_abs_pointer_seq: None,
+            focus_fence_seq: None,
+            last_focus_epoch: 0,
+            last_portal_release_gen: 0,
+            last_accepted_discrete_input_seq: None,
+            saw_any_discrete_event: false,
+            released_epoch_seq_watermark: None,
+            key_unseq_release_seq_watermark: [None; 256],
+            button_unseq_release_seq_watermark: [None; 16],
+            key_unseq_release_epoch: [0; 256],
+            button_unseq_release_epoch: [0; 16],
+            portal_last_activity_us: None,
+            portal_dirty_input: false,
+            last_accepted_snapshot_order_epoch: 0,
+            last_accepted_nonempty_50b_epoch: 0,
+            last_accepted_50b_seq: None,
+            key_unseq_press_us: [0; 256],
+            button_unseq_press_us: [0; 16],
+            primary_exited_keys: plugged_in_protocol::PressedKeys::EMPTY,
+            primary_exited_buttons: 0,
+            targeted_exit_key_epochs: [0; 256],
+            targeted_exit_button_epochs: [0; 16],
+            targeted_exit_key_seqs: [0; 256],
+            targeted_exit_button_seqs: [0; 16],
+            button_leak_suppressed_through_epoch: [0; 16],
+            button_leak_suppressed_through_seq: [0; 16],
+            active_primary_gesture: None,
+            portal_button_snapshot_epochs: [0; 16],
+            portal_button_snapshot_seqs: [0; 16],
+            release_all_order_epoch_floor: 0,
+            primary_deadman_while_portal_focused: false,
+            last_accepted_discrete_seq_order_epoch: 0,
+            focus_fence_order_epoch: 0,
+            peer_piks_epoch_active: false,
         }
     }
 
@@ -691,7 +920,570 @@ impl PinnedHostInputProcessor {
             input_wake: Some(input_wake),
             telemetry,
             flight_prod,
+            portal_bridge: None,
+            last_transition_seq: 0,
+            text_cancel_floor: None,
+            last_broadcast_text_fence_seq: None,
+            last_abs_pointer_seq: None,
+            focus_fence_seq: None,
+            last_focus_epoch: 0,
+            last_portal_release_gen: 0,
+            last_accepted_discrete_input_seq: None,
+            saw_any_discrete_event: false,
+            released_epoch_seq_watermark: None,
+            key_unseq_release_seq_watermark: [None; 256],
+            button_unseq_release_seq_watermark: [None; 16],
+            key_unseq_release_epoch: [0; 256],
+            button_unseq_release_epoch: [0; 16],
+            portal_last_activity_us: None,
+            portal_dirty_input: false,
+            last_accepted_snapshot_order_epoch: 0,
+            last_accepted_nonempty_50b_epoch: 0,
+            last_accepted_50b_seq: None,
+            key_unseq_press_us: [0; 256],
+            button_unseq_press_us: [0; 16],
+            primary_exited_keys: plugged_in_protocol::PressedKeys::EMPTY,
+            primary_exited_buttons: 0,
+            targeted_exit_key_epochs: [0; 256],
+            targeted_exit_button_epochs: [0; 16],
+            targeted_exit_key_seqs: [0; 256],
+            targeted_exit_button_seqs: [0; 16],
+            button_leak_suppressed_through_epoch: [0; 16],
+            button_leak_suppressed_through_seq: [0; 16],
+            active_primary_gesture: None,
+            portal_button_snapshot_epochs: [0; 16],
+            portal_button_snapshot_seqs: [0; 16],
+            release_all_order_epoch_floor: 0,
+            primary_deadman_while_portal_focused: false,
+            last_accepted_discrete_seq_order_epoch: 0,
+            focus_fence_order_epoch: 0,
+            peer_piks_epoch_active: false,
         }
+    }
+
+    /// Attach a [`portal::PortalDirectInputBridge`] for direct zero-injector portal input bypass.
+    #[must_use]
+    pub fn with_portal_bridge(mut self, mut bridge: portal::PortalDirectInputBridge) -> Self {
+        bridge.set_allow_input(self.allow_input);
+        self.last_focus_epoch = bridge.router().focus_epoch();
+        self.last_portal_release_gen = bridge.release_generation();
+        self.portal_bridge = Some(bridge);
+        self
+    }
+
+    /// Install or clear the [`portal::PortalDirectInputBridge`].
+    pub fn set_portal_bridge(&mut self, bridge: Option<portal::PortalDirectInputBridge>) {
+        self.portal_bridge = bridge.map(|mut b| {
+            b.set_allow_input(self.allow_input);
+            self.last_focus_epoch = b.router().focus_epoch();
+            self.last_portal_release_gen = b.release_generation();
+            b
+        });
+    }
+
+    /// Inspect the attached [`portal::PortalDirectInputBridge`], if any.
+    #[must_use]
+    pub const fn portal_bridge(&self) -> Option<&portal::PortalDirectInputBridge> {
+        self.portal_bridge.as_ref()
+    }
+
+    /// Mutably access the attached [`portal::PortalDirectInputBridge`], if any.
+    #[must_use]
+    pub const fn portal_bridge_mut(&mut self) -> Option<&mut portal::PortalDirectInputBridge> {
+        self.portal_bridge.as_mut()
+    }
+
+    pub(crate) fn take_portal_bridge(&mut self) -> Option<portal::PortalDirectInputBridge> {
+        self.portal_bridge.take()
+    }
+
+    pub(crate) fn last_transition_seq(&self) -> u64 {
+        self.last_transition_seq
+    }
+
+    fn note_transition_seq(&mut self, seq: u64) {
+        if seq != 0
+            && (self.last_transition_seq == 0
+                || (seq.wrapping_sub(self.last_transition_seq) as i64) > 0)
+        {
+            self.last_transition_seq = seq;
+        }
+    }
+
+    fn note_accepted_discrete_input_seq(&mut self, seq: u64) {
+        if seq != 0
+            && self
+                .last_accepted_discrete_input_seq
+                .is_none_or(|prev| pinned_seq_is_strictly_newer(seq, prev))
+        {
+            self.last_accepted_discrete_input_seq = Some(seq);
+        }
+    }
+
+    fn current_discrete_or_snapshot_seq(&self) -> u64 {
+        let mut best = self.last_accepted_discrete_input_seq.unwrap_or(0);
+        if let Some(snap) = self.last_accepted_snapshot
+            && snap.seq != 0
+            && (best == 0 || seq_lt_u64(best, snap.seq))
+        {
+            best = snap.seq;
+        }
+        if let Some(fence) = self.focus_fence_seq
+            && fence != 0
+            && (best == 0 || seq_lt_u64(best, fence))
+        {
+            best = fence;
+        }
+        best
+    }
+
+    fn discrete_seq_for_unseq_release_opt(&self) -> Option<u64> {
+        // Use the last accepted sequenced discrete `InputEvent` watermark. Fall back to
+        // `last_accepted_snapshot.seq` (or `Some(0)` when neither exists) ONLY when no discrete
+        // `InputEvent` (sequenced or unsequenced) has been accepted yet (lost-press snapshot-only
+        // start). When only unsequenced discrete events have arrived (`saw_any_discrete_event ==
+        // true`, `last_accepted_discrete_input_seq == None`), return only `focus_fence_seq` so a
+        // future `PIKS(12)` overtaking `Ctrl↑(0, e2)` never inflates the release watermark (R35 H1,
+        // R36 H2).
+        let base = if let Some(seq) = self.last_accepted_discrete_input_seq {
+            Some(seq)
+        } else if !self.saw_any_discrete_event {
+            Some(self.last_accepted_snapshot.map_or(0, |s| s.seq))
+        } else {
+            None
+        };
+        match (base, self.focus_fence_seq.filter(|&f| f != 0)) {
+            (Some(b), Some(f)) => Some(if b == 0 || seq_lt_u64(b, f) { f } else { b }),
+            (Some(b), None) => Some(b),
+            (None, Some(f)) => Some(f),
+            (None, None) => None,
+        }
+    }
+
+    fn discrete_seq_for_unseq_release(&self) -> u64 {
+        self.discrete_seq_for_unseq_release_opt().unwrap_or(0)
+    }
+
+    fn bump_released_epoch_seq_watermark(&mut self, seq: u64) {
+        // When the release carries an explicit non-zero `seq` (e.g. `ReleaseAll(8, ep=2)` or
+        // empty `PIKS(9)`), use that exact sequence without borrowing a higher
+        // `last_accepted_snapshot` sequence from a future snapshot that overtook the release
+        // (R35 H1).
+        let candidate = if seq != 0 {
+            seq
+        } else {
+            self.discrete_seq_for_unseq_release()
+        };
+        if candidate != 0
+            && self
+                .released_epoch_seq_watermark
+                .is_none_or(|prev| seq_lt_u64(prev, candidate))
+        {
+            self.released_epoch_seq_watermark = Some(candidate);
+        }
+    }
+
+    fn advance_text_cancel_floor(&mut self, fence_seq: u64) -> bool {
+        let advanced = self
+            .text_cancel_floor
+            .is_none_or(|prev| seq_lt_u64(prev, fence_seq));
+        if advanced {
+            self.text_cancel_floor = Some(fence_seq);
+        }
+        self.text_deduper.advance_fence(fence_seq);
+        advanced
+    }
+
+    fn apply_text_fence(&mut self, fence_seq: u64) {
+        let _ = self.advance_text_cancel_floor(fence_seq);
+        if let Some(ref bridge) = self.portal_bridge {
+            let ptxf = crate::pinned::encode_ptxf_datagram(fence_seq);
+            let all_ok = bridge.forward_text_fence(fence_seq, &ptxf);
+            if all_ok
+                && self
+                    .last_broadcast_text_fence_seq
+                    .is_none_or(|prev| seq_lt_u64(prev, fence_seq))
+            {
+                self.last_broadcast_text_fence_seq = Some(fence_seq);
+            }
+        }
+    }
+
+    /// Emit a targeted `GesturePinch`/`GestureSwipe(Cancelled)` to the primary host injector when
+    /// an active primary gesture is invalidated without invoking `injector.release_all()` (R32 M1).
+    fn cancel_active_primary_gesture(&mut self, rx_us: u64) {
+        let Some(gesture) = self.active_primary_gesture.take() else {
+            return;
+        };
+        let Some(ref mut guard) = self.input_guard else {
+            return;
+        };
+        let ev = match gesture {
+            ActivePrimaryGesture::Pinch => plugged_in_protocol::InputEvent::gesture_pinch(
+                0,
+                rx_us,
+                plugged_in_protocol::ScrollPhase::Cancelled,
+                0,
+                0,
+            ),
+            ActivePrimaryGesture::Swipe { fingers } => plugged_in_protocol::InputEvent::new(
+                0,
+                rx_us,
+                plugged_in_protocol::InputKind::GestureSwipe,
+                plugged_in_protocol::pack_gesture_code(
+                    plugged_in_protocol::ScrollPhase::Cancelled,
+                    fingers,
+                ),
+                0,
+                0,
+            ),
+        };
+        let _ = guard.injector.inject(&ev);
+    }
+
+    /// Selectively release all held keys and buttons whose viewer `order_epoch` is at or below
+    /// `exit_epoch` (preserving strictly newer post-re-entry controls `> exit_epoch`) and advance
+    /// `TransitionOrder::released_order_epoch` up through `exit_epoch` without altering sequence
+    /// watermarks, `release_all_seq_floor`, or `last_activity_us` (R19 H1 / R20 H5 / R21 M7).
+    fn apply_selective_epoch_release(
+        &mut self,
+        exit_epoch: u32,
+        gesture_exit: Option<(u64, u64)>,
+        rx_us: u64,
+    ) -> u32 {
+        self.apply_selective_epoch_release_inner(exit_epoch, gesture_exit, true, rx_us)
+            .0
+    }
+
+    fn apply_selective_epoch_release_inner(
+        &mut self,
+        exit_epoch: u32,
+        gesture_exit: Option<(u64, u64)>,
+        is_focus_exit: bool,
+        rx_us: u64,
+    ) -> (u32, bool) {
+        use std::sync::atomic::Ordering;
+
+        let had_active_gesture = self.order.has_active_preserved_gesture();
+        if is_focus_exit {
+            self.order
+                .apply_selective_focus_exit_epoch(exit_epoch, gesture_exit);
+        } else {
+            let exit_seq = gesture_exit.map_or(0, |(ev_seq, _)| ev_seq);
+            self.order
+                .apply_selective_ordinary_release_epoch(exit_epoch, exit_seq);
+        }
+        self.bump_released_epoch_seq_watermark(
+            gesture_exit.map_or(0, |(ev_seq, tx_seq)| ev_seq.max(tx_seq)),
+        );
+        let gesture_cancelled = had_active_gesture && !self.order.has_active_preserved_gesture();
+        if gesture_cancelled {
+            self.cancel_active_primary_gesture(rx_us);
+        }
+        let mut released = 0u32;
+        if let Some(ref mut guard) = self.input_guard {
+            let mut keep_keys = plugged_in_protocol::PressedKeys::default();
+            guard.key_state.pressed_keys().for_each_set(|k| {
+                let k_epoch = self.order.key_order_epoch(k);
+                if k_epoch != 0 && (k_epoch.wrapping_sub(exit_epoch) as i32) > 0 {
+                    keep_keys.insert(k);
+                }
+            });
+            let mut keep_buttons = 0u16;
+            let primary_btns = guard.key_state.pressed_buttons();
+            for b in 0..16u8 {
+                if (primary_btns & (1u16 << b)) != 0 {
+                    let b_epoch = self.order.button_order_epoch(b);
+                    if b_epoch != 0 && (b_epoch.wrapping_sub(exit_epoch) as i32) > 0 {
+                        keep_buttons |= 1u16 << b;
+                    }
+                }
+            }
+            let injector = guard.injector.as_mut();
+            let res = guard.key_state.try_reconcile_releases_preserving_activity(
+                keep_keys,
+                keep_buttons,
+                |tr| inject_pinned_key_transition(injector, tr, rx_us),
+            );
+            released = res.released;
+            if released > 0 {
+                self.stats
+                    .injected_events
+                    .fetch_add(u64::from(released), Ordering::Release);
+            }
+        }
+        let portal_keys = self
+            .portal_bridge
+            .as_ref()
+            .map_or(plugged_in_protocol::PressedKeys::EMPTY, |br| {
+                br.focused_portal_forwarded_keys()
+            });
+        for k in 0..=255u8 {
+            let keep_primary = self
+                .input_guard
+                .as_ref()
+                .is_some_and(|g| g.key_state.pressed_keys().contains(k));
+            let k_epoch = self.order.key_order_epoch(k);
+            let keep_portal = portal_keys.contains(k)
+                && k_epoch != 0
+                && (k_epoch.wrapping_sub(exit_epoch) as i32) > 0;
+            if !keep_primary && !keep_portal {
+                self.key_unseq_press_us[usize::from(k)] = 0;
+            }
+        }
+        let mut retained_btns = self
+            .input_guard
+            .as_ref()
+            .map_or(0u16, |g| g.key_state.pressed_buttons());
+        if let Some(ref mut bridge) = self.portal_bridge {
+            let mut portal_keep_btns = 0u16;
+            let cur_portal_btns = bridge.router().held_buttons();
+            for b in 0..16u8 {
+                if (cur_portal_btns & (1u16 << b)) != 0 {
+                    let idx = usize::from(b);
+                    let eff_epoch = newer_order_epoch(
+                        self.order.button_order_epoch(b),
+                        self.portal_button_snapshot_epochs[idx],
+                    );
+                    if eff_epoch != 0 && (eff_epoch.wrapping_sub(exit_epoch) as i32) > 0 {
+                        portal_keep_btns |= 1u16 << b;
+                    } else {
+                        self.portal_button_snapshot_epochs[idx] = 0;
+                    }
+                }
+            }
+            bridge.sync_held_buttons(portal_keep_btns);
+            retained_btns |= portal_keep_btns;
+        }
+        for b in 0..16u8 {
+            if (retained_btns & (1u16 << b)) == 0 {
+                self.button_unseq_press_us[usize::from(b)] = 0;
+            }
+        }
+        (released, gesture_cancelled)
+    }
+
+    /// Selectively release all held keys and buttons whose accepted sequence is at or below
+    /// `exit_seq` (preserving strictly newer controls `> exit_seq`) without modifying
+    /// `last_activity_us` (R21 H6 / M7).
+    fn apply_selective_seq_release(&mut self, exit_seq: u64, exit_tx_seq: u64, rx_us: u64) -> u32 {
+        use std::sync::atomic::Ordering;
+
+        let had_active_gesture = self.order.has_active_preserved_gesture();
+        self.order
+            .apply_selective_focus_exit_seq(exit_seq, exit_tx_seq);
+        if had_active_gesture && !self.order.has_active_preserved_gesture() {
+            self.cancel_active_primary_gesture(rx_us);
+        }
+        let mut released = 0u32;
+        if let Some(ref mut guard) = self.input_guard {
+            let mut keep_keys = plugged_in_protocol::PressedKeys::default();
+            guard.key_state.pressed_keys().for_each_set(|k| {
+                let k_seq = self.order.key_seq(k);
+                if k_seq == 0 || !seq_le_u64(k_seq, exit_seq) {
+                    keep_keys.insert(k);
+                }
+            });
+            let mut keep_buttons = 0u16;
+            let primary_btns = guard.key_state.pressed_buttons();
+            for b in 0..16u8 {
+                if (primary_btns & (1u16 << b)) != 0 {
+                    let b_seq = self.order.button_seq(b);
+                    if b_seq == 0 || !seq_le_u64(b_seq, exit_seq) {
+                        keep_buttons |= 1u16 << b;
+                    }
+                }
+            }
+            let injector = guard.injector.as_mut();
+            let res = guard.key_state.try_reconcile_releases_preserving_activity(
+                keep_keys,
+                keep_buttons,
+                |tr| inject_pinned_key_transition(injector, tr, rx_us),
+            );
+            released = res.released;
+            if released > 0 {
+                self.stats
+                    .injected_events
+                    .fetch_add(u64::from(released), Ordering::Release);
+            }
+        }
+        let portal_keys = self
+            .portal_bridge
+            .as_ref()
+            .map_or(plugged_in_protocol::PressedKeys::EMPTY, |br| {
+                br.focused_portal_forwarded_keys()
+            });
+        for k in 0..=255u8 {
+            let keep_primary = self
+                .input_guard
+                .as_ref()
+                .is_some_and(|g| g.key_state.pressed_keys().contains(k));
+            let k_seq = self.order.key_seq(k);
+            let keep_portal =
+                portal_keys.contains(k) && (k_seq == 0 || !seq_le_u64(k_seq, exit_seq));
+            if !keep_primary && !keep_portal {
+                self.key_unseq_press_us[usize::from(k)] = 0;
+            }
+        }
+        let mut retained_btns = self
+            .input_guard
+            .as_ref()
+            .map_or(0u16, |g| g.key_state.pressed_buttons());
+        if let Some(ref mut bridge) = self.portal_bridge {
+            let mut portal_keep_btns = 0u16;
+            let cur_portal_btns = bridge.router().held_buttons();
+            for b in 0..16u8 {
+                if (cur_portal_btns & (1u16 << b)) != 0 {
+                    let idx = usize::from(b);
+                    let b_seq = self.order.button_seq(b);
+                    let snap_seq = self.portal_button_snapshot_seqs[idx];
+                    let eff_seq = if b_seq == 0 {
+                        snap_seq
+                    } else if snap_seq == 0 || !seq_lt_u64(b_seq, snap_seq) {
+                        b_seq
+                    } else {
+                        snap_seq
+                    };
+                    if eff_seq == 0 || !seq_le_u64(eff_seq, exit_seq) {
+                        portal_keep_btns |= 1u16 << b;
+                    } else {
+                        self.portal_button_snapshot_epochs[idx] = 0;
+                        self.portal_button_snapshot_seqs[idx] = 0;
+                    }
+                }
+            }
+            bridge.sync_held_buttons(portal_keep_btns);
+            retained_btns |= portal_keep_btns;
+        }
+        for b in 0..16u8 {
+            if (retained_btns & (1u16 << b)) == 0 {
+                self.button_unseq_press_us[usize::from(b)] = 0;
+            }
+        }
+        released
+    }
+
+    fn sync_focus_epoch_fence(&mut self, fence_seq: u64, extra_order_epoch: u32) {
+        self.sync_focus_epoch_fence_inner(fence_seq, extra_order_epoch, true);
+    }
+
+    fn sync_focus_epoch_fence_inner(
+        &mut self,
+        fence_seq: u64,
+        extra_order_epoch: u32,
+        fence_gestures: bool,
+    ) {
+        let (current_epoch, current_release_gen, active_target, cur_portal_btns, departed_controls) = {
+            let Some(ref mut bridge) = self.portal_bridge else {
+                return;
+            };
+            let current_epoch = bridge.router().focus_epoch();
+            let current_release_gen = bridge.release_generation();
+            let active_target = bridge.active_target();
+            let cur_portal_btns = bridge.router().held_buttons();
+            let departed_controls = if current_epoch != self.last_focus_epoch {
+                Some(bridge.take_departed_portal_exited_controls())
+            } else {
+                None
+            };
+            (
+                current_epoch,
+                current_release_gen,
+                active_target,
+                cur_portal_btns,
+                departed_controls,
+            )
+        };
+        if current_epoch != self.last_focus_epoch
+            || current_release_gen != self.last_portal_release_gen
+        {
+            if current_epoch != self.last_focus_epoch {
+                self.primary_deadman_while_portal_focused = false;
+                if let Some((ex_keys, ex_btns)) = departed_controls
+                    && active_target == plugged_in_protocol::InputTarget::PrimaryHost
+                {
+                    for w in 0..4 {
+                        self.primary_exited_keys.0[w] |= ex_keys.0[w];
+                    }
+                    self.primary_exited_buttons |= ex_btns;
+                }
+            }
+            self.last_focus_epoch = current_epoch;
+            self.last_portal_release_gen = current_release_gen;
+            self.key_unseq_press_us = [0; 256];
+            self.button_unseq_press_us = [0; 16];
+            if fence_gestures {
+                self.order.fence_gesture_focus_exit(fence_seq);
+            }
+            if fence_seq != 0 {
+                if self
+                    .focus_fence_seq
+                    .is_none_or(|prev| seq_le_u64(prev, fence_seq))
+                {
+                    self.focus_fence_seq = Some(fence_seq);
+                }
+                self.order.fence_empty_key_snapshot(fence_seq);
+            }
+            let mut high_order_epoch = self.order.highest_seen_order_epoch();
+            if extra_order_epoch != 0
+                && (high_order_epoch == 0
+                    || (extra_order_epoch.wrapping_sub(high_order_epoch) as i32) > 0)
+            {
+                high_order_epoch = extra_order_epoch;
+            }
+            if high_order_epoch != 0
+                && (self.focus_fence_order_epoch == 0
+                    || (high_order_epoch.wrapping_sub(self.focus_fence_order_epoch) as i32) > 0)
+            {
+                self.focus_fence_order_epoch = high_order_epoch;
+            }
+            if high_order_epoch != 0 {
+                // Local portal hide/remove or focus switch invalidated controls at or below
+                // `high_order_epoch`; advance `released_order_epoch` so delayed equal-epoch held
+                // `PIKS` snapshots arriving before the next pointer event cannot reinstate
+                // drag-lock on the primary host (R22).
+                self.order
+                    .apply_selective_focus_exit_epoch(high_order_epoch, None);
+                self.bump_released_epoch_seq_watermark(fence_seq);
+            }
+            for b in 0..16u8 {
+                if (cur_portal_btns & (1u16 << b)) == 0 {
+                    self.portal_button_snapshot_epochs[usize::from(b)] = 0;
+                    self.portal_button_snapshot_seqs[usize::from(b)] = 0;
+                }
+            }
+        }
+    }
+
+    /// Forward any genuine upstream portal `PTXA` confirmations that have arrived since the last
+    /// poll back to the downstream viewer on `ctrl_session`.
+    pub fn poll_portal_text_acks<S: plugged_in_transport::TransportSession>(
+        &mut self,
+        ctrl_session: &S,
+    ) {
+        if let Some(ref mut bridge) = self.portal_bridge {
+            bridge.drain_confirmed_text_acks(|ack| {
+                if let Some(pkt) = encode_ptxa_datagram(&ack) {
+                    let _ = ctrl_session.send_raw_datagram(pkt);
+                }
+            });
+        }
+    }
+
+    /// Asynchronously wait for the next genuine upstream portal `PTXA` confirmation.
+    pub(crate) async fn recv_portal_text_ack(
+        &mut self,
+    ) -> Option<plugged_in_protocol::TextCommitAckData> {
+        match self.portal_bridge.as_mut() {
+            Some(bridge) => bridge.recv_confirmed_text_ack().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn has_portal_text_ack_rx(&self) -> bool {
+        self.portal_bridge
+            .as_ref()
+            .is_some_and(portal::PortalDirectInputBridge::has_text_ack_rx)
     }
 
     pub(crate) fn install_injector_guard(&mut self, guard: Option<InputInjectorGuard>) {
@@ -741,33 +1533,162 @@ impl PinnedHostInputProcessor {
         self.input_deduper.duplicates()
     }
 
+    /// Returns `true` when either primary `key_state` has held/dirty inputs or the portal router
+    /// tracks held drag-lock buttons or active portal focus (so portal-only sessions arm the
+    /// input watchdog too).
+    #[must_use]
+    pub fn has_active_held_state(&self) -> bool {
+        self.input_guard
+            .as_ref()
+            .is_some_and(|g| g.key_state.has_held_inputs() || g.key_state.has_dirty_releases())
+            || self
+                .portal_bridge
+                .as_ref()
+                .is_some_and(portal::PortalDirectInputBridge::has_held_buttons_or_portal_focus)
+    }
+
     /// Run one 100 ms host deadman + dirty-release retry tick at monotonic timestamp `now_us`.
-    /// Returns the total number of OS releases confirmed on this tick.
+    /// Returns the total number of releases confirmed on this tick.
     pub fn tick(&mut self, now_us: u64) -> u32 {
         use std::sync::atomic::Ordering;
 
-        let Some(ref mut guard) = self.input_guard else {
+        if !self.allow_input {
             return 0;
-        };
-        let injector = guard.injector.as_mut();
-        injector.poll_inactivity();
-        let mut released = 0u32;
-        if guard.key_state.has_dirty_releases() {
-            let retry = guard
-                .key_state
-                .retry_dirty_releases(|tr| inject_pinned_key_transition(injector, tr, now_us));
-            released = released.saturating_add(retry.released);
         }
-        let (_fired, deadman) = guard.key_state.try_check_deadman(
-            now_us,
-            crate::pinned::PINNED_DEADMAN_TIMEOUT_US,
-            |tr| inject_pinned_key_transition(injector, tr, now_us),
-        );
-        released = released.saturating_add(deadman.released);
+        let portal_focused = self.portal_bridge.as_ref().is_some_and(|br| {
+            matches!(
+                br.router().active_target(),
+                plugged_in_protocol::InputTarget::Portal(_)
+            )
+        });
+        let mut released = 0u32;
+        let mut primary_confirmed_clear = false;
+        let primary_still_held = if let Some(ref mut guard) = self.input_guard {
+            let injector = guard.injector.as_mut();
+            injector.poll_inactivity();
+            if guard.key_state.has_dirty_releases() {
+                let retry = guard
+                    .key_state
+                    .retry_dirty_releases(|tr| inject_pinned_key_transition(injector, tr, now_us));
+                released = released.saturating_add(retry.released);
+                if retry.released > 0 {
+                    primary_confirmed_clear = true;
+                }
+            }
+            let (fired, deadman) = guard.key_state.try_check_deadman(
+                now_us,
+                crate::pinned::PINNED_DEADMAN_TIMEOUT_US,
+                |tr| inject_pinned_key_transition(injector, tr, now_us),
+            );
+            released = released.saturating_add(deadman.released);
+            if fired {
+                primary_confirmed_clear = true;
+                // Do not advance the shared `release_all_order_epoch_floor` up into the portal's
+                // newer input epochs when a portal holds focus (for example when a failed primary
+                // Ctrl release from portal entry finally clears via deadman while a fresh portal
+                // drag is active, R38 H3).
+                if !portal_focused {
+                    self.release_all_order_epoch_floor = self.order.highest_seen_order_epoch();
+                    self.primary_deadman_while_portal_focused = false;
+                } else {
+                    self.primary_deadman_while_portal_focused = true;
+                }
+                let portal_keys = self
+                    .portal_bridge
+                    .as_ref()
+                    .map_or(plugged_in_protocol::PressedKeys::EMPTY, |br| {
+                        br.focused_portal_forwarded_keys()
+                    });
+                for k in 0..=255u8 {
+                    if !portal_keys.contains(k) {
+                        self.key_unseq_press_us[usize::from(k)] = 0;
+                    }
+                }
+                if !guard.key_state.has_held_inputs() {
+                    let portal_btns = self
+                        .portal_bridge
+                        .as_ref()
+                        .map_or(0u16, |br| br.router().held_buttons());
+                    for b in 0..16u8 {
+                        if (portal_btns & (1u16 << b)) == 0 {
+                            self.button_unseq_press_us[usize::from(b)] = 0;
+                        }
+                    }
+                }
+            }
+            if released > 0 {
+                self.stats
+                    .injected_events
+                    .fetch_add(u64::from(released), Ordering::Release);
+            }
+            guard.key_state.has_held_inputs() || guard.key_state.has_dirty_releases()
+        } else {
+            false
+        };
+
+        let tx_seq = self.last_transition_seq;
+        if let Some(ref mut bridge) = self.portal_bridge {
+            bridge.poll_piks_epoch_reconciliation();
+            let portal_focused = matches!(
+                bridge.router().active_target(),
+                plugged_in_protocol::InputTarget::Portal(_)
+            );
+            let portal_timed_out = (self.portal_dirty_input || bridge.router().held_buttons() != 0)
+                && self.portal_last_activity_us.is_some_and(|last| {
+                    now_us.saturating_sub(last) >= crate::pinned::PINNED_DEADMAN_TIMEOUT_US
+                });
+            // Only clear portal drag-lock from a primary dirty-release retry or primary deadman
+            // when focus is on PrimaryHost (`!portal_focused`). When a portal holds focus (for
+            // example after a failed primary Ctrl release during portal entry retries at 100 ms
+            // while a fresh portal drag is active), the portal's own deadman timer governs it
+            // (R37 H3).
+            if (!portal_focused && primary_confirmed_clear && !primary_still_held)
+                || portal_timed_out
+            {
+                let portal_released = bridge.reconcile_watchdog_release(tx_seq, now_us);
+                self.portal_last_activity_us = None;
+                self.portal_dirty_input = false;
+                self.button_unseq_press_us = [0; 16];
+                self.portal_button_snapshot_epochs = [0; 16];
+                self.portal_button_snapshot_seqs = [0; 16];
+                if portal_released {
+                    released = released.saturating_add(1);
+                }
+                self.sync_focus_epoch_fence(tx_seq, 0);
+            } else if !primary_still_held && !bridge.has_held_buttons_or_portal_focus() {
+                self.portal_dirty_input = false;
+                self.portal_last_activity_us = None;
+            }
+        }
         if released > 0 {
-            self.stats
-                .injected_events
-                .fetch_add(u64::from(released), Ordering::Release);
+            let held_primary_btns = self
+                .input_guard
+                .as_ref()
+                .map_or(0u16, |g| g.key_state.pressed_buttons());
+            let held_portal_btns = self
+                .portal_bridge
+                .as_ref()
+                .map_or(0, |b| b.router().held_buttons());
+            let still_held_btns = held_primary_btns | held_portal_btns;
+            for b in 0..16u8 {
+                if (still_held_btns & (1u16 << b)) == 0 {
+                    self.order.clear_held_and_restored_release_floors(
+                        plugged_in_protocol::InputKind::MouseButton,
+                        u16::from(b),
+                    );
+                }
+            }
+            if !self
+                .input_guard
+                .as_ref()
+                .is_some_and(|g| g.key_state.has_held_inputs())
+                && !self
+                    .portal_bridge
+                    .as_ref()
+                    .is_some_and(|b| b.has_held_buttons_or_portal_focus())
+            {
+                self.order.clear_all_held_and_restored_release_floors();
+            }
         }
         released
     }
@@ -854,6 +1775,14 @@ impl PinnedHostInputProcessor {
             let _ = ctrl_session.send_raw_datagram(encode_quality_preset_ack_datagram(seq, preset));
             return PinnedControlDatagramOutcome::QualityPreset(preset);
         }
+        if dgram.len() == plugged_in_protocol::PORTAL_KEYFRAME_REQUEST_WIRE_LEN
+            && dgram[0..4] == plugged_in_protocol::MAGIC_PKFR
+        {
+            if let Some(ref bridge) = self.portal_bridge {
+                let _ = bridge.handle_portal_control_datagram(dgram);
+            }
+            return PinnedControlDatagramOutcome::Ignored;
+        }
         if dgram.len() > 4
             && dgram[0..4] == MAGIC_PITX
             && let Ok(ControlMessage::TextCommit(data)) = ControlMessage::from_bytes(&dgram[4..])
@@ -874,14 +1803,115 @@ impl PinnedHostInputProcessor {
                 };
             }
             self.note_control_rx();
-            if !data.is_valid() || self.input_guard.is_none() {
+            if !data.is_valid() {
                 send_ack(false);
                 return PinnedControlDatagramOutcome::TextCommit {
                     seq: data.seq,
                     accepted: false,
                 };
             }
-            let accepted = match self.text_deduper.check(data.seq) {
+            if let Some(ref bridge) = self.portal_bridge
+                && bridge.text_owner_entry(data.seq).is_none()
+                && bridge.is_evicted_text_seq(data.seq)
+            {
+                // Ownership history for `data.seq` was evicted from the bounded ring (H6/H7):
+                // drop silently BEFORE `text_cancel_floor` / `text_deduper` so replayed portal
+                // commits never route to primary or emit a synthetic `PTXA(false)`.
+                return PinnedControlDatagramOutcome::Ignored;
+            }
+            // Destination-independent cancellation check (H1): reject ANY `PITX(seq)` at or below
+            // `text_cancel_floor` (only advances on explicit `PTXF` / fenced `PIFN`, never on
+            // normal primary commits) BEFORE routing to any portal or primary host.
+            let below_cancel_floor = self
+                .text_cancel_floor
+                .is_some_and(|floor| seq_le_u64(data.seq, floor));
+            if below_cancel_floor {
+                send_ack(false);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: false,
+                };
+            }
+            // Known portal owners bypass primary `text_deduper` so a later primary commit never
+            // triggers a contradictory synthetic `PTXA(false)` (H6/H7). Drop silently without
+            // mutating ownership if retired, replaced, or suspended for relay (H11).
+            if let Some(ref mut bridge) = self.portal_bridge
+                && let Some(portal::TextCommitOwner::Portal {
+                    stream_id,
+                    incarnation,
+                }) = bridge.text_owner_entry(data.seq)
+            {
+                if incarnation == 0
+                    || bridge.stream_incarnation(stream_id) != incarnation
+                    || bridge.is_relay_suspended()
+                {
+                    return PinnedControlDatagramOutcome::TextCommit {
+                        seq: data.seq,
+                        accepted: false,
+                    };
+                }
+                let forwarded = bridge.forward_text_commit_to(stream_id, dgram);
+                self.poll_portal_text_acks(ctrl_session);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: forwarded,
+                };
+            }
+            let dedup_decision = self.text_deduper.check(data.seq);
+            if matches!(
+                dedup_decision,
+                plugged_in_protocol::TextCommitDecision::Rejected
+                    | plugged_in_protocol::TextCommitDecision::Duplicate { accepted: false }
+            ) {
+                send_ack(false);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: false,
+                };
+            }
+            if let Some(ref mut bridge) = self.portal_bridge
+                && bridge.text_owner_entry(data.seq).is_none()
+            {
+                match bridge.router().route_text_commit_target() {
+                    plugged_in_protocol::InputTarget::Portal(stream_id) => {
+                        if bridge.stream_incarnation(stream_id) == 0 || bridge.is_relay_suspended()
+                        {
+                            send_ack(false);
+                            return PinnedControlDatagramOutcome::TextCommit {
+                                seq: data.seq,
+                                accepted: false,
+                            };
+                        }
+                        bridge.record_text_owner(
+                            data.seq,
+                            plugged_in_protocol::InputTarget::Portal(stream_id),
+                        );
+                        // Forward to the bound portal upstream VO sink and fail closed:
+                        // never fabricate a synthetic `PTXA` before genuine upstream
+                        // confirmation.
+                        let forwarded = bridge.forward_text_commit_to(stream_id, dgram);
+                        self.poll_portal_text_acks(ctrl_session);
+                        return PinnedControlDatagramOutcome::TextCommit {
+                            seq: data.seq,
+                            accepted: forwarded,
+                        };
+                    }
+                    plugged_in_protocol::InputTarget::PrimaryHost => {
+                        bridge.record_text_owner(
+                            data.seq,
+                            plugged_in_protocol::InputTarget::PrimaryHost,
+                        );
+                    }
+                }
+            }
+            if self.input_guard.is_none() {
+                send_ack(false);
+                return PinnedControlDatagramOutcome::TextCommit {
+                    seq: data.seq,
+                    accepted: false,
+                };
+            }
+            let accepted = match dedup_decision {
                 plugged_in_protocol::TextCommitDecision::Rejected => false,
                 plugged_in_protocol::TextCommitDecision::Duplicate { accepted } => accepted,
                 plugged_in_protocol::TextCommitDecision::Accept => {
@@ -894,6 +1924,8 @@ impl PinnedHostInputProcessor {
                     };
                     if guard.key_state.pressed_keys().count() > 0 {
                         let _ = guard.injector.release_all(&mut guard.key_state);
+                        self.release_all_order_epoch_floor = self.order.highest_seen_order_epoch();
+                        self.primary_deadman_while_portal_focused = false;
                     }
                     let accepted = if guard.key_state.pressed_keys().count() > 0 {
                         false
@@ -924,74 +1956,892 @@ impl PinnedHostInputProcessor {
                 return PinnedControlDatagramOutcome::Ignored;
             };
             self.note_control_rx();
-            self.text_deduper.advance_fence(fence_seq);
+            self.apply_text_fence(fence_seq);
             return PinnedControlDatagramOutcome::TextFence(fence_seq);
         }
-        if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
+        if (dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN
+            || dgram.len() == plugged_in_protocol::KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN)
+            && dgram[0..4] == MAGIC_PIKS
+        {
             // Hard refusal: `PIKS` snapshots on a `ViewOnly` session are never decoded,
             // counted as viewer activity, or applied.
             if !self.allow_input {
                 return PinnedControlDatagramOutcome::Ignored;
             }
-            let Some(snapshot) = KeyStateSnapshot::decode_datagram(dgram) else {
+            let Some((snapshot, snap_order_epoch)) =
+                KeyStateSnapshot::decode_datagram_with_epoch(dgram)
+            else {
                 return PinnedControlDatagramOutcome::Ignored;
             };
             self.note_control_rx();
-            let Some(ref mut guard) = self.input_guard else {
+            // Synchronise focus fence if an external local portal hide/remove changed
+            // `focus_epoch` before this `PIKS` snapshot arrived (R22).
+            self.sync_focus_epoch_fence(self.last_transition_seq, 0);
+            // sequence watermark and viewer discrete order epoch BEFORE mutating drag-lock state
+            // or forwarding to any portal (H3). Unsequenced (`snapshot.seq == 0`) snapshots are
+            // accepted ONLY when epoch-tagged (`snap_order_epoch != 0`) and not older than any
+            // previously accepted viewer-stamped sequenced discrete input (H2). Once ANY 50-byte
+            // epoch-tagged `PIKS` has been accepted, delayed pre-negotiation legacy 46-byte `PIKS`
+            // frames (`snap_order_epoch == 0`) are rejected (M1).
+            // Pre-PIKE 46-byte heartbeats (`snap_order_epoch == 0`) sent after focus re-entry plus
+            // an unsequenced (`seq == 0`) stamped press still carry the viewer's pre-re-entry
+            // discrete `snapshot.seq <= focus_fence_seq`, and may also still carry modifiers (e.g.
+            // physically held `Ctrl`) that were exited on focus loss. Mask ONLY known focus-exited
+            // controls before evaluating the confirmation predicate, requiring at least one
+            // unmasked held control and proving EVERY unmasked control is a post-fence unsequenced
+            // press so unrelated stale controls remain rejected (R30 H1, R31 H2).
+            // Mask ONLY focus-exited controls belonging to the CURRENT destination:
+            // - Focused portal: that active portal slot's exited controls only.
+            // - Primary host: `self.primary_exited_*` only (retired independently on primary
+            //   physical press/release without cancelling unfocused portals' upstream retries,
+            //   R31 H2, R32 H3, R42 #2).
+            let focused_portal = self.portal_bridge.as_ref().is_some_and(|b| {
+                matches!(
+                    b.active_target(),
+                    plugged_in_protocol::InputTarget::Portal(_)
+                )
+            });
+            let (mut known_exited_keys, mut known_exited_buttons) = if focused_portal {
+                self.portal_bridge.as_ref().map_or(
+                    (plugged_in_protocol::PressedKeys::EMPTY, 0u16),
+                    |br| {
+                        (
+                            br.focused_portal_exited_keys(),
+                            br.focused_portal_exited_buttons(),
+                        )
+                    },
+                )
+            } else {
+                (self.primary_exited_keys, self.primary_exited_buttons)
+            };
+            // Proven active unsequenced presses always override historical exit masks (R32 H3).
+            for k in 0..=255u8 {
+                if self.key_unseq_press_us[usize::from(k)] != 0 {
+                    known_exited_keys.remove(k);
+                }
+            }
+            for b in 0..16u8 {
+                if self.button_unseq_press_us[usize::from(b)] != 0 {
+                    known_exited_buttons &= !(1u16 << b);
+                }
+            }
+            let confirms_only_post_fence_unseq = snap_order_epoch == 0
+                && snapshot.has_held_inputs()
+                && self.order.highest_seen_order_epoch() != 0
+                && (self.focus_fence_order_epoch == 0
+                    || (self
+                        .order
+                        .highest_seen_order_epoch()
+                        .wrapping_sub(self.focus_fence_order_epoch)
+                        as i32)
+                        > 0)
+                && {
+                    let mut unmasked_keys = snapshot.held_keys;
+                    for w in 0..4 {
+                        unmasked_keys.0[w] &= !known_exited_keys.0[w];
+                    }
+                    let unmasked_buttons = snapshot.held_buttons & !known_exited_buttons;
+                    let mut all_proven = !unmasked_keys.is_empty() || unmasked_buttons != 0;
+                    unmasked_keys.for_each_set(|k| {
+                        let k_ep = self.order.key_order_epoch(k);
+                        if self.key_unseq_press_us[usize::from(k)] == 0
+                            || k_ep == 0
+                            || (self.focus_fence_order_epoch != 0
+                                && (k_ep.wrapping_sub(self.focus_fence_order_epoch) as i32) <= 0)
+                        {
+                            all_proven = false;
+                        }
+                    });
+                    if all_proven && unmasked_buttons != 0 {
+                        for b in 0..16u8 {
+                            if (unmasked_buttons & (1u16 << b)) != 0 {
+                                let b_ep = self.order.button_order_epoch(b);
+                                if self.button_unseq_press_us[usize::from(b)] == 0
+                                    || b_ep == 0
+                                    || (self.focus_fence_order_epoch != 0
+                                        && (b_ep.wrapping_sub(self.focus_fence_order_epoch) as i32)
+                                            <= 0)
+                                {
+                                    all_proven = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    all_proven
+                };
+            let stale_seq = if snapshot.seq == 0 {
+                snap_order_epoch == 0
+                    || (self.last_accepted_discrete_seq_order_epoch != 0
+                        && (snap_order_epoch
+                            .wrapping_sub(self.last_accepted_discrete_seq_order_epoch)
+                            as i32)
+                            < 0)
+            } else {
+                self.last_accepted_discrete_input_seq
+                    .is_some_and(|last_seq| seq_lt_u64(snapshot.seq, last_seq))
+                    || self
+                        .last_accepted_snapshot
+                        .is_some_and(|prev| prev.seq != 0 && seq_lt_u64(snapshot.seq, prev.seq))
+                    || (snap_order_epoch == 0
+                        && snapshot.has_held_inputs()
+                        && !confirms_only_post_fence_unseq
+                        && self
+                            .focus_fence_seq
+                            .is_some_and(|fence| seq_le_u64(snapshot.seq, fence)))
+            };
+            let empty_50b_only = self.last_accepted_snapshot_order_epoch != 0
+                && !self.peer_piks_epoch_active
+                && self.last_accepted_nonempty_50b_epoch == 0;
+            let stale_empty_50b_legacy = empty_50b_only
+                && self
+                    .last_accepted_50b_seq
+                    .is_some_and(|s| seq_le_u64(snapshot.seq, s))
+                && (self.order.highest_seen_order_epoch() == 0
+                    || (self
+                        .order
+                        .highest_seen_order_epoch()
+                        .wrapping_sub(self.last_accepted_snapshot_order_epoch)
+                        as i32)
+                        <= 0);
+            let stale_legacy_after_epoch = snap_order_epoch == 0
+                && (self.peer_piks_epoch_active
+                    || self.last_accepted_nonempty_50b_epoch != 0
+                    || stale_empty_50b_legacy
+                    || (self.last_accepted_discrete_input_seq.is_none()
+                        && self.order.highest_seen_order_epoch() != 0
+                        && !confirms_only_post_fence_unseq
+                        && self
+                            .last_abs_pointer_seq
+                            .is_some_and(|abs_seq| seq_lt_u64(snapshot.seq, abs_seq))));
+            let released_ep = self.order.released_order_epoch();
+            let stale_released_epoch = released_ep != 0
+                && if snapshot.has_held_inputs() {
+                    (snap_order_epoch.wrapping_sub(released_ep) as i32) <= 0
+                } else {
+                    (snap_order_epoch.wrapping_sub(released_ep) as i32) < 0
+                };
+            let stale_older_empty = !snapshot.has_held_inputs()
+                && snap_order_epoch != 0
+                && self.order.highest_seen_order_epoch() != 0
+                && (snap_order_epoch.wrapping_sub(self.order.highest_seen_order_epoch()) as i32)
+                    < 0;
+            let stale_epoch = snap_order_epoch != 0
+                && ((self.last_accepted_snapshot_order_epoch != 0
+                    && (snap_order_epoch.wrapping_sub(self.last_accepted_snapshot_order_epoch)
+                        as i32)
+                        < 0)
+                    || stale_released_epoch
+                    || stale_older_empty);
+            if stale_seq || stale_legacy_after_epoch || stale_epoch {
+                // R20 H5 / R21 M7: When a synthetic focus-exit `ReleaseAll` is lost and only its
+                // surviving empty 50-byte `PIKS(seq, ep)` arrives AFTER a newer press, selectively
+                // release and fence controls at or below `snap_order_epoch` without disturbing
+                // newer controls, active gestures, or `last_activity_us`. Duplicate exits at or
+                // older than `released_order_epoch` never re-run selective release or forward an
+                // older cache entry.
+                let at_or_older_than_released =
+                    released_ep != 0 && (snap_order_epoch.wrapping_sub(released_ep) as i32) <= 0;
+                if snap_order_epoch != 0 && !snapshot.has_held_inputs() {
+                    if at_or_older_than_released {
+                        if let Some(ref mut bridge) = self.portal_bridge {
+                            bridge.forward_selective_empty_piks(
+                                dgram,
+                                snap_order_epoch,
+                                snapshot.seq,
+                                rx_us,
+                            );
+                        }
+                        return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                            accepted: false,
+                            released: 0,
+                        };
+                    }
+                    let released =
+                        self.apply_selective_epoch_release(snap_order_epoch, None, rx_us);
+                    if let Some(ref mut bridge) = self.portal_bridge {
+                        bridge.forward_selective_empty_piks(
+                            dgram,
+                            snap_order_epoch,
+                            snapshot.seq,
+                            rx_us,
+                        );
+                    }
+                    return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                        accepted: true,
+                        released,
+                    };
+                }
                 return PinnedControlDatagramOutcome::KeyStateSnapshot {
                     accepted: false,
                     released: 0,
                 };
-            };
-            let injector = guard.injector.as_mut();
-            let Some(res) = guard.key_state.try_apply_snapshot(&snapshot, rx_us, |tr| {
-                inject_pinned_key_transition(injector, tr, rx_us)
-            }) else {
+            }
+            // Symmetrically reconcile `effective_snapshot` against any control whose host
+            // `order_epoch` is strictly newer than `snap_order_epoch` (or, for a pre-negotiation
+            // 46-byte `PIKS`, strictly newer than the newest sequenced discrete input / release_all
+            // epoch): a snapshot generated strictly BEFORE a fresh press never clears that press,
+            // AND a snapshot generated strictly BEFORE a newer button/key release never reinstates
+            // drag-lock or held state.
+            let mut effective_snapshot = snapshot;
+            let primary_keys = self
+                .input_guard
+                .as_ref()
+                .map(|g| g.key_state.pressed_keys())
+                .unwrap_or_default();
+            let portal_keys = self
+                .portal_bridge
+                .as_ref()
+                .map_or(plugged_in_protocol::PressedKeys::EMPTY, |br| {
+                    br.focused_portal_forwarded_keys()
+                });
+            let mut held_keys = primary_keys;
+            for w in 0..4 {
+                held_keys.0[w] |= portal_keys.0[w];
+            }
+            let held_buttons = self
+                .input_guard
+                .as_ref()
+                .map_or(0u16, |g| g.key_state.pressed_buttons())
+                | self
+                    .portal_bridge
+                    .as_ref()
+                    .map_or(0u16, |br| br.router().held_buttons());
+            let mut stripped_for_forward_keys = plugged_in_protocol::PressedKeys::EMPTY;
+            let mut stripped_for_forward_buttons = 0u16;
+            // Controls masked SOLELY by historical focus-exit masks (while still reported held by
+            // `snapshot`) remain set in `fence_snapshot` so snapshot fencing and absent-control
+            // order updates never reject genuine newer re-presses whose `PIKS` arrives before
+            // `KeyDown` (R37 H1).
+            let mut exited_mask_only_keys = plugged_in_protocol::PressedKeys::EMPTY;
+            let mut exited_mask_only_buttons = 0u16;
+            if snap_order_epoch != 0 {
+                let mut any_stale_50b_strip = false;
+                for k in 0..=255u8 {
+                    let k_epoch = self.order.key_order_epoch(k);
+                    let k_exit_ep = self.targeted_exit_key_epochs[usize::from(k)];
+                    let targeted_exited =
+                        k_exit_ep != 0 && (snap_order_epoch.wrapping_sub(k_exit_ep) as i32) <= 0;
+                    let newer_rel =
+                        k_epoch != 0 && (snap_order_epoch.wrapping_sub(k_epoch) as i32) < 0;
+                    let mask_exited_key = focused_portal && known_exited_keys.contains(k);
+                    if held_keys.contains(k) {
+                        if k_epoch != 0 && (snap_order_epoch.wrapping_sub(k_epoch) as i32) < 0 {
+                            effective_snapshot.held_keys.insert(k);
+                        }
+                    } else if targeted_exited || mask_exited_key || newer_rel {
+                        if (targeted_exited || (!focused_portal && newer_rel))
+                            && effective_snapshot.held_keys.contains(k)
+                        {
+                            any_stale_50b_strip = true;
+                        }
+                        if mask_exited_key
+                            && !targeted_exited
+                            && !newer_rel
+                            && snapshot.held_keys.contains(k)
+                        {
+                            exited_mask_only_keys.insert(k);
+                        }
+                        effective_snapshot.held_keys.remove(k);
+                        if targeted_exited || newer_rel {
+                            stripped_for_forward_keys.insert(k);
+                        }
+                    }
+                }
+                for b in 0..16u8 {
+                    let mask = 1u16 << b;
+                    let b_epoch = self.order.button_order_epoch(b);
+                    let b_exit_ep = self.targeted_exit_button_epochs[usize::from(b)];
+                    let targeted_exited =
+                        b_exit_ep != 0 && (snap_order_epoch.wrapping_sub(b_exit_ep) as i32) <= 0;
+                    let leak_suppressed_ep =
+                        self.button_leak_suppressed_through_epoch[usize::from(b)];
+                    let leak_suppressed = leak_suppressed_ep != 0
+                        && (snap_order_epoch.wrapping_sub(leak_suppressed_ep) as i32) <= 0;
+                    let newer_rel =
+                        b_epoch != 0 && (snap_order_epoch.wrapping_sub(b_epoch) as i32) < 0;
+                    if (held_buttons & mask) != 0 {
+                        if b_epoch != 0 && (snap_order_epoch.wrapping_sub(b_epoch) as i32) < 0 {
+                            effective_snapshot.held_buttons |= mask;
+                        }
+                    } else if targeted_exited
+                        || (known_exited_buttons & mask) != 0
+                        || leak_suppressed
+                        || newer_rel
+                    {
+                        if (targeted_exited || newer_rel)
+                            && (effective_snapshot.held_buttons & mask) != 0
+                        {
+                            any_stale_50b_strip = true;
+                        }
+                        if ((known_exited_buttons & mask) != 0 || leak_suppressed)
+                            && !targeted_exited
+                            && !newer_rel
+                            && (snapshot.held_buttons & mask) != 0
+                        {
+                            exited_mask_only_buttons |= mask;
+                        }
+                        effective_snapshot.held_buttons &= !mask;
+                        if targeted_exited || newer_rel {
+                            stripped_for_forward_buttons |= mask;
+                        }
+                    }
+                }
+                if any_stale_50b_strip
+                    && snapshot.has_held_inputs()
+                    && !effective_snapshot.has_held_inputs()
+                    && held_keys.is_empty()
+                    && held_buttons == 0
+                {
+                    return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                        accepted: false,
+                        released: 0,
+                    };
+                }
+            } else {
+                // Pre-negotiation 46-byte legacy `PIKS` (`snap_order_epoch == 0`): symmetrically
+                // preserve any stamped unsequenced press (both primary AND focused portal, bounded
+                // by `PRE_PIKE_UNSEQ_REORDER_GUARD_US`, R31 H1) OR strip controls that were
+                // exited on focus loss (R31 H2) or released at a strictly newer sequence/epoch
+                // (including same-epoch targeted `FOCUS_EXIT` releases, R31 H3, R32 H1).
+                // Epoch-based stripping only applies when `snapshot.seq` is NOT strictly newer
+                // than the watermark recorded at the release/fence itself, so a reordered future
+                // snapshot (`PIKS(11, [Ctrl, C])`) arriving once or twice before `KeyDown(11,
+                // Ctrl)` after a lost `KeyUp` never strips or fences `Ctrl` (R33 H1, R34 H1).
+                let seq_floor_ep = self.last_accepted_discrete_seq_order_epoch;
+                let rel_floor_ep = self.release_all_order_epoch_floor;
+                let rel_ep_covers_snap = self
+                    .released_epoch_seq_watermark
+                    .is_some_and(|w| seq_le_u64(snapshot.seq, w))
+                    || self
+                        .focus_fence_seq
+                        .is_some_and(|f| seq_le_u64(snapshot.seq, f));
+                for k in 0..=255u8 {
+                    let k_epoch = self.order.key_order_epoch(k);
+                    let k_seq = self.order.key_seq(k);
+                    let k_exit_seq = self.targeted_exit_key_seqs[usize::from(k)];
+                    let k_exit_ep = self.targeted_exit_key_epochs[usize::from(k)];
+                    let newer_than_floors = k_epoch != 0
+                        && (seq_floor_ep == 0 || (k_epoch.wrapping_sub(seq_floor_ep) as i32) > 0)
+                        && (rel_floor_ep == 0 || (k_epoch.wrapping_sub(rel_floor_ep) as i32) > 0);
+                    let unseq_rel_covers_snap =
+                        self.key_unseq_release_seq_watermark[usize::from(k)].is_some_and(|w| {
+                            if w == 0 {
+                                self.last_accepted_discrete_input_seq.is_none()
+                                    && self.last_accepted_snapshot.is_none()
+                            } else {
+                                seq_le_u64(snapshot.seq, w)
+                            }
+                        });
+                    let released_at_newer_seq =
+                        snapshot.seq != 0 && k_seq != 0 && seq_lt_u64(snapshot.seq, k_seq);
+                    let targeted_exited = if snapshot.seq != 0 && k_exit_seq != 0 {
+                        seq_le_u64(snapshot.seq, k_exit_seq)
+                    } else if snapshot.seq != 0 {
+                        false
+                    } else {
+                        k_exit_ep != 0
+                            && (seq_floor_ep == 0
+                                || (seq_floor_ep.wrapping_sub(k_exit_ep) as i32) <= 0)
+                    };
+                    let mask_exited_key = known_exited_keys.contains(k)
+                        && (focused_portal
+                            || self
+                                .focus_fence_seq
+                                .is_some_and(|fence| seq_le_u64(snapshot.seq, fence)));
+                    let other_strip_k = released_at_newer_seq
+                        || targeted_exited
+                        || (newer_than_floors && unseq_rel_covers_snap)
+                        || (!focused_portal
+                            && rel_ep_covers_snap
+                            && k_epoch != 0
+                            && released_ep != 0
+                            && (k_epoch.wrapping_sub(released_ep) as i32) <= 0);
+                    if held_keys.contains(k) {
+                        let press_us = self.key_unseq_press_us[usize::from(k)];
+                        if newer_than_floors
+                            && press_us != 0
+                            && rx_us.saturating_sub(press_us) < PRE_PIKE_UNSEQ_REORDER_GUARD_US
+                        {
+                            effective_snapshot.held_keys.insert(k);
+                        }
+                    } else if mask_exited_key || other_strip_k {
+                        if mask_exited_key && !other_strip_k && snapshot.held_keys.contains(k) {
+                            exited_mask_only_keys.insert(k);
+                        }
+                        effective_snapshot.held_keys.remove(k);
+                        if released_at_newer_seq
+                            || targeted_exited
+                            || (newer_than_floors && unseq_rel_covers_snap)
+                        {
+                            stripped_for_forward_keys.insert(k);
+                        }
+                    }
+                }
+                for b in 0..16u8 {
+                    let mask = 1u16 << b;
+                    let b_epoch = self.order.button_order_epoch(b);
+                    let b_seq = self.order.button_seq(b);
+                    let b_exit_seq = self.targeted_exit_button_seqs[usize::from(b)];
+                    let b_exit_ep = self.targeted_exit_button_epochs[usize::from(b)];
+                    let newer_than_floors = b_epoch != 0
+                        && (seq_floor_ep == 0 || (b_epoch.wrapping_sub(seq_floor_ep) as i32) > 0)
+                        && (rel_floor_ep == 0 || (b_epoch.wrapping_sub(rel_floor_ep) as i32) > 0);
+                    let unseq_rel_covers_snap =
+                        self.button_unseq_release_seq_watermark[usize::from(b)].is_some_and(|w| {
+                            if w == 0 {
+                                self.last_accepted_discrete_input_seq.is_none()
+                                    && self.last_accepted_snapshot.is_none()
+                            } else {
+                                seq_le_u64(snapshot.seq, w)
+                            }
+                        });
+                    let released_at_newer_seq =
+                        snapshot.seq != 0 && b_seq != 0 && seq_lt_u64(snapshot.seq, b_seq);
+                    let targeted_exited = if snapshot.seq != 0 && b_exit_seq != 0 {
+                        seq_le_u64(snapshot.seq, b_exit_seq)
+                    } else if snapshot.seq != 0 {
+                        false
+                    } else {
+                        b_exit_ep != 0
+                            && (seq_floor_ep == 0
+                                || (seq_floor_ep.wrapping_sub(b_exit_ep) as i32) <= 0)
+                    };
+                    let leak_suppressed = snapshot.seq != 0
+                        && self.button_leak_suppressed_through_seq[usize::from(b)] != 0
+                        && seq_le_u64(
+                            snapshot.seq,
+                            self.button_leak_suppressed_through_seq[usize::from(b)],
+                        );
+                    let other_strip_b = released_at_newer_seq
+                        || targeted_exited
+                        || (newer_than_floors && unseq_rel_covers_snap)
+                        || (rel_ep_covers_snap
+                            && b_epoch != 0
+                            && released_ep != 0
+                            && (b_epoch.wrapping_sub(released_ep) as i32) <= 0);
+                    if (held_buttons & mask) != 0 {
+                        let press_us = self.button_unseq_press_us[usize::from(b)];
+                        if newer_than_floors
+                            && press_us != 0
+                            && rx_us.saturating_sub(press_us) < PRE_PIKE_UNSEQ_REORDER_GUARD_US
+                        {
+                            effective_snapshot.held_buttons |= mask;
+                        }
+                    } else if (known_exited_buttons & mask) != 0 || leak_suppressed || other_strip_b
+                    {
+                        if ((known_exited_buttons & mask) != 0 || leak_suppressed)
+                            && !other_strip_b
+                            && (snapshot.held_buttons & mask) != 0
+                        {
+                            exited_mask_only_buttons |= mask;
+                        }
+                        effective_snapshot.held_buttons &= !mask;
+                        if released_at_newer_seq
+                            || targeted_exited
+                            || (newer_than_floors && unseq_rel_covers_snap)
+                        {
+                            stripped_for_forward_buttons |= mask;
+                        }
+                    }
+                }
+                // If EVERY held control in this 46-byte snapshot was already released at a newer
+                // sequence/epoch or exited on focus loss and nothing remains held to reconcile,
+                // reject the stale snapshot outright so it never refreshes deadman timers or
+                // forwards stale held state downstream (R31 H3, R32 H1).
+                if snapshot.has_held_inputs()
+                    && !effective_snapshot.has_held_inputs()
+                    && held_keys.is_empty()
+                    && held_buttons == 0
+                {
+                    return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                        accepted: false,
+                        released: 0,
+                    };
+                }
+            }
+            let older_than_highest_discrete_epoch = snap_order_epoch != 0
+                && self.order.highest_seen_order_epoch() != 0
+                && (snap_order_epoch.wrapping_sub(self.order.highest_seen_order_epoch()) as i32)
+                    < 0;
+            let post_release_all_epoch = snap_order_epoch != 0
+                && self.release_all_order_epoch_floor != 0
+                && (snap_order_epoch.wrapping_sub(self.release_all_order_epoch_floor) as i32) > 0;
+            let released = if let Some(ref mut guard) = self.input_guard {
+                let post_release_all_legacy = snap_order_epoch == 0
+                    && self.release_all_order_epoch_floor != 0
+                    && !guard.key_state.has_dirty_releases()
+                    && self.order.highest_seen_order_epoch() != 0
+                    && (self
+                        .order
+                        .highest_seen_order_epoch()
+                        .wrapping_sub(self.release_all_order_epoch_floor)
+                        as i32)
+                        > 0;
+                let injector = guard.injector.as_mut();
+                if older_than_highest_discrete_epoch {
+                    if self.release_all_order_epoch_floor != 0
+                        && (snap_order_epoch.wrapping_sub(self.release_all_order_epoch_floor)
+                            as i32)
+                            <= 0
+                    {
+                        return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                            accepted: false,
+                            released: 0,
+                        };
+                    }
+                    // R23 M5: An older non-empty snapshot (`snap_order_epoch < highest_seen_order_epoch`)
+                    // still reconciles releases for controls `<= snap_order_epoch` (preserving newer
+                    // controls), without refreshing `last_activity_us` so replaying an obsolete
+                    // snapshot can never extend the deadman timer past 750 ms.
+                    guard
+                        .key_state
+                        .try_reconcile_releases_preserving_activity(
+                            effective_snapshot.held_keys,
+                            effective_snapshot.held_buttons,
+                            |tr| inject_pinned_key_transition(injector, tr, rx_us),
+                        )
+                        .released
+                } else if effective_snapshot.seq == 0 {
+                    if self.release_all_order_epoch_floor != 0
+                        && (snap_order_epoch.wrapping_sub(self.release_all_order_epoch_floor)
+                            as i32)
+                            <= 0
+                    {
+                        return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                            accepted: false,
+                            released: 0,
+                        };
+                    }
+                    guard
+                        .key_state
+                        .try_apply_snapshot_epoch_unsequenced(&effective_snapshot, rx_us, |tr| {
+                            inject_pinned_key_transition(injector, tr, rx_us)
+                        })
+                        .released
+                } else {
+                    let post_release_all_portal =
+                        focused_portal && self.primary_deadman_while_portal_focused;
+                    let res = if post_release_all_epoch
+                        || post_release_all_legacy
+                        || post_release_all_portal
+                    {
+                        guard.key_state.try_apply_snapshot_post_release_all(
+                            &effective_snapshot,
+                            rx_us,
+                            |tr| inject_pinned_key_transition(injector, tr, rx_us),
+                        )
+                    } else {
+                        guard
+                            .key_state
+                            .try_apply_snapshot(&effective_snapshot, rx_us, |tr| {
+                                inject_pinned_key_transition(injector, tr, rx_us)
+                            })
+                    };
+                    let Some(res) = res else {
+                        return PinnedControlDatagramOutcome::KeyStateSnapshot {
+                            accepted: false,
+                            released: 0,
+                        };
+                    };
+                    res.released
+                }
+            } else if focused_portal {
+                // Do not discard valid `PIKS` snapshots for a focused portal when the primary
+                // injector is unavailable (H3).
+                0
+            } else {
                 return PinnedControlDatagramOutcome::KeyStateSnapshot {
                     accepted: false,
                     released: 0,
                 };
             };
             self.saw_piks = true;
-            self.last_accepted_snapshot = Some(snapshot);
-            if !snapshot.has_held_inputs() {
-                self.order.fence_empty_key_snapshot(snapshot.seq);
+            let remaining_primary_keys = self
+                .input_guard
+                .as_ref()
+                .map(|g| g.key_state.pressed_keys())
+                .unwrap_or_default();
+            for k in 0..=255u8 {
+                if !remaining_primary_keys.contains(k)
+                    && !(focused_portal && effective_snapshot.held_keys.contains(k))
+                {
+                    self.key_unseq_press_us[usize::from(k)] = 0;
+                }
+            }
+            let remaining_primary_btns = self
+                .input_guard
+                .as_ref()
+                .map_or(0u16, |g| g.key_state.pressed_buttons());
+            for b in 0..16u8 {
+                if ((remaining_primary_btns | effective_snapshot.held_buttons) & (1u16 << b)) == 0 {
+                    self.button_unseq_press_us[usize::from(b)] = 0;
+                }
+            }
+            let mut fence_snapshot = effective_snapshot;
+            for w in 0..4 {
+                fence_snapshot.held_keys.0[w] |= exited_mask_only_keys.0[w];
+            }
+            fence_snapshot.held_buttons |= exited_mask_only_buttons;
+            if effective_snapshot.seq != 0 {
+                self.last_accepted_snapshot = Some(fence_snapshot);
+                for b in 0..16u8 {
+                    let idx = usize::from(b);
+                    if (effective_snapshot.held_buttons & (1u16 << b)) != 0 {
+                        if self.portal_button_snapshot_seqs[idx] == 0
+                            || seq_lt_u64(
+                                self.portal_button_snapshot_seqs[idx],
+                                effective_snapshot.seq,
+                            )
+                        {
+                            self.portal_button_snapshot_seqs[idx] = effective_snapshot.seq;
+                        }
+                    } else {
+                        self.portal_button_snapshot_seqs[idx] = 0;
+                    }
+                }
+            }
+            if snap_order_epoch != 0 {
+                if self.last_accepted_snapshot_order_epoch == 0
+                    || (snap_order_epoch.wrapping_sub(self.last_accepted_snapshot_order_epoch)
+                        as i32)
+                        > 0
+                {
+                    self.last_accepted_snapshot_order_epoch = snap_order_epoch;
+                }
+                if snapshot.has_held_inputs()
+                    && (self.last_accepted_nonempty_50b_epoch == 0
+                        || (snap_order_epoch.wrapping_sub(self.last_accepted_nonempty_50b_epoch)
+                            as i32)
+                            > 0)
+                {
+                    self.last_accepted_nonempty_50b_epoch = snap_order_epoch;
+                }
+                if effective_snapshot.seq != 0
+                    && self
+                        .last_accepted_50b_seq
+                        .is_none_or(|s| seq_lt_u64(s, effective_snapshot.seq))
+                {
+                    self.last_accepted_50b_seq = Some(effective_snapshot.seq);
+                }
+                for b in 0..16u8 {
+                    let idx = usize::from(b);
+                    if (effective_snapshot.held_buttons & (1u16 << b)) != 0 {
+                        self.portal_button_snapshot_epochs[idx] = newer_order_epoch(
+                            self.portal_button_snapshot_epochs[idx],
+                            snap_order_epoch,
+                        );
+                    } else {
+                        self.portal_button_snapshot_epochs[idx] = 0;
+                    }
+                }
+                self.order.note_order_epoch(snap_order_epoch);
+            }
+            if !older_than_highest_discrete_epoch {
+                for w in 0..4 {
+                    self.primary_exited_keys.0[w] &= snapshot.held_keys.0[w];
+                }
+                self.primary_exited_buttons &= snapshot.held_buttons;
+                if !fence_snapshot.has_held_inputs()
+                    && effective_snapshot.seq != 0
+                    && self.order.released_order_epoch() != 0
+                {
+                    self.bump_released_epoch_seq_watermark(effective_snapshot.seq);
+                }
+            }
+            let prev_router_held_btns = self
+                .portal_bridge
+                .as_ref()
+                .map_or(0u16, |b| b.router().held_buttons());
+            self.note_transition_seq(effective_snapshot.seq);
+            let transition_seq = self.last_transition_seq;
+            if let Some(ref mut bridge) = self.portal_bridge {
+                bridge.sync_held_buttons(effective_snapshot.held_buttons);
+                bridge.note_transition_seq(transition_seq);
+                bridge.note_discrete_seq(effective_snapshot.seq);
+                if snap_order_epoch != 0 {
+                    bridge.note_order_epoch(snap_order_epoch);
+                }
+                if !stripped_for_forward_keys.is_empty() || stripped_for_forward_buttons != 0 {
+                    let mut fwd_snap = snapshot;
+                    for w in 0..4 {
+                        fwd_snap.held_keys.0[w] &= !stripped_for_forward_keys.0[w];
+                    }
+                    fwd_snap.held_buttons &= !stripped_for_forward_buttons;
+                    if snap_order_epoch != 0 {
+                        let mut fwd_buf =
+                            [0u8; plugged_in_protocol::KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN];
+                        fwd_snap.encode_datagram_with_epoch(snap_order_epoch, &mut fwd_buf);
+                        bridge.forward_key_state_snapshot_at(&fwd_buf, rx_us);
+                    } else {
+                        let mut fwd_buf = [0u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN];
+                        fwd_snap.encode_datagram(&mut fwd_buf);
+                        bridge.forward_key_state_snapshot_at(&fwd_buf, rx_us);
+                    }
+                } else {
+                    bridge.forward_key_state_snapshot_at(dgram, rx_us);
+                }
+            }
+            let has_newer_discrete_input = snap_order_epoch != 0
+                && self.order.highest_seen_order_epoch() != 0
+                && (snap_order_epoch.wrapping_sub(self.order.highest_seen_order_epoch()) as i32)
+                    < 0;
+            if !fence_snapshot.has_held_inputs() && !has_newer_discrete_input {
+                self.portal_dirty_input = false;
+                self.portal_last_activity_us = None;
+                // R48 M5: Always clear every held and snapshot-restored release floor on an empty
+                // snapshot (even when `seq == 0 && snap_order_epoch == 0`) so subsequent legacy
+                // clicks are never left blocked by prior snapshot state.
+                self.order.clear_all_held_and_restored_release_floors();
+                if effective_snapshot.seq != 0 {
+                    self.order.fence_empty_key_snapshot(effective_snapshot.seq);
+                }
+                if snap_order_epoch != 0 {
+                    self.order.fence_empty_key_snapshot_epoch(snap_order_epoch);
+                }
             } else {
-                // Non-empty snapshot: fence every absent key and button at `snapshot.seq` so a
-                // delayed press (`seq <= snapshot.seq`) for an absent control cannot sneak in.
+                if !effective_snapshot.has_held_inputs() && !has_newer_discrete_input {
+                    self.portal_dirty_input = false;
+                    self.portal_last_activity_us = None;
+                } else if (focused_portal || effective_snapshot.held_buttons != 0)
+                    && !older_than_highest_discrete_epoch
+                {
+                    self.portal_dirty_input = true;
+                    self.portal_last_activity_us = Some(rx_us);
+                }
+                // Non-empty snapshot (or snapshot with newer discrete input):
+                // - Absent controls are fenced through `snap_order_epoch` (and `seq`) so delayed
+                //   presses (<= snap_order_epoch) cannot sneak in (H3).
+                // - Held controls are fenced strictly BEFORE `snap_order_epoch` (`ep - 1`) so
+                //   delayed older releases (< snap_order_epoch) cannot clear a held control while
+                //   the matching press (`== snap_order_epoch`) is still accepted (M3).
+                let held_prev_epoch = snap_order_epoch.saturating_sub(1);
                 for k in 0..=255u8 {
-                    if !snapshot.held_keys.contains(k) {
-                        let _ = self.order.accept(&InputEvent::new(
-                            snapshot.seq,
-                            rx_us,
-                            InputKind::KeyUp,
-                            u16::from(k),
-                            0,
-                            0,
-                        ));
+                    if !fence_snapshot.held_keys.contains(k) {
+                        self.order
+                            .clear_held_and_restored_release_floors(InputKind::KeyUp, u16::from(k));
+                        if effective_snapshot.seq != 0 {
+                            let _ = self.order.accept(&InputEvent::new(
+                                effective_snapshot.seq,
+                                rx_us,
+                                InputKind::KeyUp,
+                                u16::from(k),
+                                0,
+                                0,
+                            ));
+                        }
+                        if snap_order_epoch != 0 {
+                            self.order.fence_absent_control_epoch(
+                                InputKind::KeyUp,
+                                u16::from(k),
+                                snap_order_epoch,
+                            );
+                        }
+                    } else {
+                        if held_prev_epoch != 0 {
+                            self.order.fence_held_control_release_epoch(
+                                InputKind::KeyUp,
+                                u16::from(k),
+                                held_prev_epoch,
+                            );
+                        }
+                        if effective_snapshot.seq != 0 && effective_snapshot.held_keys.contains(k) {
+                            self.order.fence_held_control_release_seq(
+                                InputKind::KeyUp,
+                                u16::from(k),
+                                effective_snapshot.seq,
+                            );
+                        }
                     }
                 }
                 for b in 0..16u8 {
-                    if (snapshot.held_buttons & (1u16 << b)) == 0 {
-                        let _ = self.order.accept(&InputEvent::new(
-                            snapshot.seq,
-                            rx_us,
+                    if (fence_snapshot.held_buttons & (1u16 << b)) == 0 {
+                        self.order.clear_held_and_restored_release_floors(
                             InputKind::MouseButton,
                             u16::from(b),
-                            0,
-                            0,
-                        ));
+                        );
+                        if effective_snapshot.seq != 0 {
+                            let _ = self.order.accept(&InputEvent::new(
+                                effective_snapshot.seq,
+                                rx_us,
+                                InputKind::MouseButton,
+                                u16::from(b),
+                                0,
+                                0,
+                            ));
+                        }
+                        if snap_order_epoch != 0 {
+                            self.order.fence_absent_control_epoch(
+                                InputKind::MouseButton,
+                                u16::from(b),
+                                snap_order_epoch,
+                            );
+                        }
+                    } else {
+                        if held_prev_epoch != 0 {
+                            self.order.fence_held_control_release_epoch(
+                                InputKind::MouseButton,
+                                u16::from(b),
+                                held_prev_epoch,
+                            );
+                        }
+                        let mask = 1u16 << b;
+                        let idx = usize::from(b);
+                        if (effective_snapshot.held_buttons & mask) != 0 {
+                            // R48 H2: Every button confirmed held in `effective_snapshot` (whether
+                            // already held physically/in-portal or newly restored) establishes a
+                            // release-only sequence floor so older delayed `ButtonUp` releases
+                            // cannot terminate the current hold.
+                            if effective_snapshot.seq != 0 {
+                                self.order.fence_held_control_release_seq(
+                                    InputKind::MouseButton,
+                                    u16::from(b),
+                                    effective_snapshot.seq,
+                                );
+                            }
+                            let newly_restored =
+                                ((remaining_primary_btns | prev_router_held_btns) & mask) == 0;
+                            let confirming_restored =
+                                self.order.has_snapshot_restored_button_floor(u16::from(b));
+                            if newly_restored || confirming_restored {
+                                // R46 H1 / R47 H1: Snapshot restored a missing button OR confirmed
+                                // an already snapshot-restored button at a newer seq/epoch: clear
+                                // any stale targeted exit sequence and advance both epoch (50B)
+                                // and sequence (46B + 50B) floors in `TransitionOrder`.
+                                self.targeted_exit_button_seqs[idx] = 0;
+                                if held_prev_epoch != 0 {
+                                    self.order.fence_snapshot_restored_button_release_epoch(
+                                        u16::from(b),
+                                        held_prev_epoch,
+                                    );
+                                }
+                                if effective_snapshot.seq != 0 {
+                                    self.order.fence_snapshot_restored_button_release_seq(
+                                        u16::from(b),
+                                        effective_snapshot.seq,
+                                    );
+                                }
+                            } else if effective_snapshot.seq != 0
+                                && self.targeted_exit_button_seqs[idx] != 0
+                                && seq_lt_u64(
+                                    self.targeted_exit_button_seqs[idx],
+                                    effective_snapshot.seq,
+                                )
+                            {
+                                self.targeted_exit_button_seqs[idx] = 0;
+                            }
+                        }
                     }
                 }
             }
-            if res.released > 0 {
+            if released > 0 {
                 self.stats
                     .injected_events
-                    .fetch_add(u64::from(res.released), Ordering::Release);
+                    .fetch_add(u64::from(released), Ordering::Release);
             }
             return PinnedControlDatagramOutcome::KeyStateSnapshot {
                 accepted: true,
-                released: res.released,
+                released,
             };
         }
         if dgram.len() == crate::pinned::PINNED_FENCED_INPUT_WIRE_LEN
@@ -1005,9 +2855,7 @@ impl PinnedHostInputProcessor {
             let Some((fence_seq, ev)) = crate::pinned::decode_pifn_datagram(dgram) else {
                 return PinnedControlDatagramOutcome::Ignored;
             };
-            // Atomically advance the text-commit fence BEFORE injecting the disruptive event.
-            self.text_deduper.advance_fence(fence_seq);
-            return self.handle_input_event(ev, rx_us);
+            return self.handle_input_with_optional_fence(ev, Some(fence_seq), rx_us);
         }
         if dgram.len() == crate::pinned::PINNED_INPUT_WIRE_LEN
             && dgram[0..4] == crate::pinned::MAGIC_PIIN
@@ -1020,30 +2868,344 @@ impl PinnedHostInputProcessor {
             let Some(ev) = InputEvent::decode(&dgram[4..]) else {
                 return PinnedControlDatagramOutcome::Ignored;
             };
-            return self.handle_input_event(ev, rx_us);
+            return self.handle_input_with_optional_fence(ev, None, rx_us);
         }
         PinnedControlDatagramOutcome::Ignored
     }
 
-    fn handle_input_event(
+    fn handle_input_with_optional_fence(
         &mut self,
         ev: plugged_in_protocol::InputEvent,
+        fence_seq: Option<u64>,
         rx_us: u64,
     ) -> PinnedControlDatagramOutcome {
+        // H1: apply `PIFN` text-commit cancellation strictly before HID admission, dedup, or
+        // transition-order checks so rejected inputs (e.g. `KeyDown(1)` after `KeyUp(2)`) still
+        // cancel `PITX(<= fence_seq)` on primary and previous portal owners.
+        let _ = fence_seq.is_some_and(|seq| self.advance_text_cancel_floor(seq));
+        let need_broadcast = fence_seq.is_some_and(|seq| {
+            self.last_broadcast_text_fence_seq
+                .is_none_or(|prev| seq_lt_u64(prev, seq))
+        });
+        let is_release_all = ev.kind == plugged_in_protocol::InputKind::ReleaseAll;
+        let (outcome, pifn_delivered_portal) =
+            self.route_input_with_optional_fence(ev, fence_seq, rx_us);
+        if let Some(seq) = fence_seq
+            && (need_broadcast || is_release_all)
+            && let Some(ref bridge) = self.portal_bridge
+        {
+            let ptxf = crate::pinned::encode_ptxf_datagram(seq);
+            let all_ok = bridge.forward_text_fence_excluding(seq, &ptxf, pifn_delivered_portal);
+            if all_ok
+                && self
+                    .last_broadcast_text_fence_seq
+                    .is_none_or(|prev| seq_lt_u64(prev, seq))
+            {
+                self.last_broadcast_text_fence_seq = Some(seq);
+            }
+        }
+        outcome
+    }
+
+    fn route_input_with_optional_fence(
+        &mut self,
+        ev: plugged_in_protocol::InputEvent,
+        fence_seq: Option<u64>,
+        rx_us: u64,
+    ) -> (PinnedControlDatagramOutcome, Option<u8>) {
         use plugged_in_protocol::InputKind;
         use std::sync::atomic::Ordering;
 
-        self.note_control_rx();
-        let Some(ref mut guard) = self.input_guard else {
-            return PinnedControlDatagramOutcome::InputEvent {
-                accepted: false,
-                injected: false,
+        // Emergency unstamped `ReleaseAll` bypasses deduper and releases BOTH primary and every
+        // portal; viewer-stamped `ReleaseAll` respects its discrete order epoch so delayed copies
+        // cannot wipe a fresher press.
+        if ev.kind == InputKind::ReleaseAll {
+            self.note_control_rx();
+            let is_focus_exit = (ev.flags & plugged_in_protocol::INPUT_FLAG_FOCUS_EXIT_FENCE) != 0;
+            let has_order_epoch = (ev.flags & plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH)
+                != 0
+                && ev.epoch != 0;
+            if !self.order.accept(&ev) {
+                // R19 H1: If a delayed synthetic focus-exit `ReleaseAll(FOCUS_EXIT|EPOCH, ep=E)`
+                // arrives AFTER a strictly newer press (`highest_seen_order_epoch > E`), apply the
+                // exit fence selectively: fence all `<= E` delayed presses and release any held
+                // control whose epoch is `<= E`, while preserving every newer control (`> E`).
+                let exit_tx_seq = plugged_in_protocol::input::unpack_focus_exit_transition_seq(&ev);
+                if is_focus_exit
+                    && has_order_epoch
+                    && self.order.highest_seen_order_epoch() != 0
+                    && (self.order.highest_seen_order_epoch().wrapping_sub(ev.epoch) as i32) > 0
+                {
+                    let released = self.apply_selective_epoch_release(
+                        ev.epoch,
+                        Some((ev.seq, exit_tx_seq)),
+                        rx_us,
+                    );
+                    if self.focus_fence_order_epoch == 0
+                        || (ev.epoch.wrapping_sub(self.focus_fence_order_epoch) as i32) > 0
+                    {
+                        self.focus_fence_order_epoch = ev.epoch;
+                    }
+                    let fence_seq = ev.seq.max(exit_tx_seq);
+                    if fence_seq != 0
+                        && self
+                            .focus_fence_seq
+                            .is_none_or(|prev| seq_lt_u64(prev, fence_seq))
+                    {
+                        self.focus_fence_seq = Some(fence_seq);
+                    }
+                    let discrete_seq = self.current_discrete_or_snapshot_seq();
+                    if let Some(ref mut bridge) = self.portal_bridge {
+                        let keep_portal_btns = bridge.router().held_buttons();
+                        // R20 H4 + R21 H5: preserve the exit's original sequence (`ev.seq`),
+                        // never send a blind ReleaseAll to unnegotiated/legacy sinks, and mask
+                        // exited controls on subsequent heartbeats.
+                        bridge.forward_selective_focus_exit(&ev, ev.seq, discrete_seq, rx_us);
+                        bridge.sync_held_buttons(keep_portal_btns);
+                    }
+                    return (
+                        PinnedControlDatagramOutcome::InputEvent {
+                            accepted: true,
+                            injected: released > 0,
+                        },
+                        None,
+                    );
+                }
+                if !is_focus_exit
+                    && has_order_epoch
+                    && self.order.highest_seen_order_epoch() != 0
+                    && (self.order.highest_seen_order_epoch().wrapping_sub(ev.epoch) as i32) > 0
+                    && (self.order.last_release_all_order_epoch() == 0
+                        || (ev
+                            .epoch
+                            .wrapping_sub(self.order.last_release_all_order_epoch())
+                            as i32)
+                            > 0)
+                {
+                    // R35 H5 / R37 M4: Delayed ordinary stamped `ReleaseAll(ep=E)` arriving after
+                    // a strictly newer press (`highest_seen_order_epoch > E`): selectively release
+                    // only controls with `epoch <= E` and cancel only gestures started at or
+                    // before `ev.seq` / `E` while preserving strictly newer controls (`> E`) and
+                    // newer gestures. Report `accepted: true` only when at least one older control
+                    // or gesture was actually released so zero-effect delayed `ReleaseAll` packets
+                    // still report `accepted: false`.
+                    let (released, gesture_cancelled) = self.apply_selective_epoch_release_inner(
+                        ev.epoch,
+                        Some((ev.seq, ev.seq)),
+                        false,
+                        rx_us,
+                    );
+                    let discrete_seq = self.current_discrete_or_snapshot_seq();
+                    if let Some(ref mut bridge) = self.portal_bridge {
+                        let keep_portal_btns = bridge.router().held_buttons();
+                        bridge.forward_selective_ordinary_release(&ev, ev.seq, discrete_seq, rx_us);
+                        bridge.sync_held_buttons(keep_portal_btns);
+                    }
+                    let effect = released > 0 || gesture_cancelled;
+                    return (
+                        PinnedControlDatagramOutcome::InputEvent {
+                            accepted: effect,
+                            injected: effect,
+                        },
+                        None,
+                    );
+                }
+                if is_focus_exit
+                    && !has_order_epoch
+                    && ev.seq != 0
+                    && self.order.highest_seen_seq() != 0
+                    && seq_lt_u64(ev.seq, self.order.highest_seen_seq())
+                {
+                    let released = self.apply_selective_seq_release(ev.seq, exit_tx_seq, rx_us);
+                    let fence_seq = ev.seq.max(exit_tx_seq);
+                    if fence_seq != 0 {
+                        if self
+                            .focus_fence_seq
+                            .is_none_or(|prev| seq_lt_u64(prev, fence_seq))
+                        {
+                            self.focus_fence_seq = Some(fence_seq);
+                        }
+                        self.order.fence_empty_key_snapshot(fence_seq);
+                    }
+                    let discrete_seq = self.current_discrete_or_snapshot_seq();
+                    if let Some(ref mut bridge) = self.portal_bridge {
+                        let keep_portal_btns = bridge.router().held_buttons();
+                        bridge.forward_selective_focus_exit(&ev, ev.seq, discrete_seq, rx_us);
+                        bridge.sync_held_buttons(keep_portal_btns);
+                    }
+                    return (
+                        PinnedControlDatagramOutcome::InputEvent {
+                            accepted: true,
+                            injected: released > 0,
+                        },
+                        None,
+                    );
+                }
+                return (
+                    PinnedControlDatagramOutcome::InputEvent {
+                        accepted: false,
+                        injected: false,
+                    },
+                    None,
+                );
+            }
+            if (ev.flags & plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE) != 0 {
+                self.peer_piks_epoch_active = true;
+            }
+            self.note_transition_seq(ev.seq);
+            if !is_focus_exit {
+                self.note_accepted_discrete_input_seq(ev.seq);
+            }
+            self.bump_released_epoch_seq_watermark(ev.seq);
+            self.primary_deadman_while_portal_focused = false;
+            self.portal_dirty_input = false;
+            self.portal_last_activity_us = None;
+            self.key_unseq_press_us = [0; 256];
+            self.button_unseq_press_us = [0; 16];
+            self.key_unseq_release_seq_watermark = [None; 256];
+            self.button_unseq_release_seq_watermark = [None; 16];
+            self.key_unseq_release_epoch = [0; 256];
+            self.button_unseq_release_epoch = [0; 16];
+            if !is_focus_exit {
+                self.primary_exited_keys.clear();
+                self.primary_exited_buttons = 0;
+                if let Some(ref mut bridge) = self.portal_bridge {
+                    bridge.clear_all_exited_controls();
+                }
+            }
+            self.portal_button_snapshot_epochs = [0; 16];
+            self.portal_button_snapshot_seqs = [0; 16];
+            // Bound the companion empty `PIKS` sequence on the portal bridge to the release's own
+            // sequence (`ev.seq` when non-zero, else `discrete_seq_for_unseq_release()`), never
+            // borrowing a higher `last_accepted_snapshot.seq` from a future snapshot that overtook
+            // the release (R36 H1).
+            let discrete_seq = if ev.seq != 0 {
+                ev.seq
+            } else {
+                self.discrete_seq_for_unseq_release()
             };
-        };
-        // Wrapping-safe snapshot fence supplementing `TransitionOrder`: drop any delayed press
-        // with `seq <= last_accepted_snapshot.seq` for a key/button absent from that snapshot.
+            self.saw_any_discrete_event = true;
+            if let Some(ref mut bridge) = self.portal_bridge {
+                let pre_release_gen = bridge.release_generation();
+                bridge.release_all_portals_with_event(&ev, discrete_seq, rx_us);
+                if is_focus_exit {
+                    // `self.order.accept(&ev)` already applied the exact `exit_tx_seq` gesture
+                    // fence above; still advance snapshot/drag-lock fences at `ev`'s own sequence
+                    // and epoch without clobbering a strictly newer gesture started after
+                    // `exit_tx_seq` (R28 M4, R29).
+                    let ev_fence_seq = ev
+                        .seq
+                        .max(plugged_in_protocol::input::unpack_focus_exit_transition_seq(&ev));
+                    let ev_order_epoch = if has_order_epoch { ev.epoch } else { 0 };
+                    self.sync_focus_epoch_fence_inner(ev_fence_seq, ev_order_epoch, false);
+                } else {
+                    // Ordinary viewer `ReleaseAll`: clear all exited-control masks AFTER
+                    // forwarding so `release_all_portals_with_event` never leaves stale masks
+                    // behind (R33 H2), and consume the bridge's `release_generation` increment
+                    // so the next event never installs a pointer-derived `focus_fence_seq`
+                    // (R34 H2).
+                    bridge.clear_all_exited_controls();
+                    if pre_release_gen == self.last_portal_release_gen {
+                        self.last_portal_release_gen = bridge.release_generation();
+                    }
+                }
+            }
+            return (self.inject_validated_input_event(ev, rx_us), None);
+        }
+
+        // Synchronise focus fence if an external layout hide/remove changed `focus_epoch`.
+        self.sync_focus_epoch_fence(self.last_transition_seq, 0);
+
+        // Reject reordered `MouseAbs` strictly before hit-testing/routing so delayed inside moves
+        // never transfer focus back to a portal (H2).
+        if ev.kind == InputKind::MouseAbs
+            && ev.seq != 0
+            && self
+                .last_abs_pointer_seq
+                .is_some_and(|last| !pinned_seq_is_strictly_newer(ev.seq, last))
+        {
+            self.note_control_rx();
+            return (
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                },
+                None,
+            );
+        }
+
+        // Reject non-`MouseAbs` events older than the latest focus transition fence (in `seq`
+        // space OR viewer `order_epoch` space) so delayed keys/buttons/scrolls never cross focus
+        // boundaries (H2/H3).
+        let has_order_epoch =
+            (ev.flags & plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH) != 0 && ev.epoch != 0;
+        let is_focus_exit_release = (ev.flags & plugged_in_protocol::INPUT_FLAG_FOCUS_EXIT_FENCE)
+            != 0
+            && (ev.kind == InputKind::KeyUp
+                || (ev.kind == InputKind::MouseButton && ev.val_a == 0));
+        if ev.kind != InputKind::MouseAbs
+            && !is_focus_exit_release
+            && ((ev.seq != 0
+                && self
+                    .focus_fence_seq
+                    .is_some_and(|fence| seq_lt_u64(ev.seq, fence)))
+                || (has_order_epoch
+                    && self.focus_fence_order_epoch != 0
+                    && (ev.epoch.wrapping_sub(self.focus_fence_order_epoch) as i32) <= 0))
+        {
+            // R37 H1: A physical `KeyUp` / `MouseButton(up)` that happened between `Leave` and
+            // `Enter` (strictly newer than the exited control's press, even though `< Enter`'s
+            // `focus_fence_seq`) must NOT be forwarded into the new focus target, but DOES prove
+            // the exited control was physically released — so retire its historical exit mask.
+            match ev.kind {
+                InputKind::KeyUp => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        let k_epoch = self.order.key_order_epoch(hid);
+                        let k_seq = self.order.key_seq(hid);
+                        let newer_than_press = if has_order_epoch && k_epoch != 0 {
+                            (ev.epoch.wrapping_sub(k_epoch) as i32) > 0
+                        } else if ev.seq != 0 && k_seq != 0 {
+                            seq_lt_u64(k_seq, ev.seq)
+                        } else {
+                            ev.seq != 0 || has_order_epoch
+                        };
+                        if newer_than_press {
+                            self.primary_exited_keys.remove(hid);
+                        }
+                    }
+                }
+                InputKind::MouseButton if ev.val_a == 0 && ev.code < 16 => {
+                    let btn = ev.code as u8;
+                    let b_epoch = self.order.button_order_epoch(btn);
+                    let b_seq = self.order.button_seq(btn);
+                    let newer_than_press = if has_order_epoch && b_epoch != 0 {
+                        (ev.epoch.wrapping_sub(b_epoch) as i32) > 0
+                    } else if ev.seq != 0 && b_seq != 0 {
+                        seq_lt_u64(b_seq, ev.seq)
+                    } else {
+                        ev.seq != 0 || has_order_epoch
+                    };
+                    if newer_than_press {
+                        self.primary_exited_buttons &= !(1u16 << btn);
+                    }
+                }
+                _ => {}
+            }
+            self.note_control_rx();
+            return (
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                },
+                None,
+            );
+        }
+
+        // Snapshot fence, DualLegInputDeduper, and TransitionOrder MUST run BEFORE portal
+        // routing so replayed, duplicate, or stale datagrams are never forwarded to portals.
         if ev.seq != 0
             && let Some(snap) = self.last_accepted_snapshot
+            && snap.seq != 0
             && !pinned_seq_is_strictly_newer(ev.seq, snap.seq)
         {
             let fenced = match ev.kind {
@@ -1056,21 +3218,610 @@ impl PinnedHostInputProcessor {
                 _ => false,
             };
             if fenced {
-                return PinnedControlDatagramOutcome::InputEvent {
-                    accepted: false,
-                    injected: false,
-                };
+                self.note_control_rx();
+                return (
+                    PinnedControlDatagramOutcome::InputEvent {
+                        accepted: false,
+                        injected: false,
+                    },
+                    None,
+                );
             }
         }
-        // `ReleaseAll` bypasses `DualLegInputDeduper` so emergency/cutover release bursts are
-        // never suppressed by a previously seen sequence number, while advancing
-        // `TransitionOrder::released_through` to fence older delayed presses.
+        // Check dedup read-only BEFORE `order.accept` so an event rejected by `order.accept`
+        // (e.g. stale `order_epoch` with a high `seq`) never advances the dedup window (L1).
+        // A targeted `FOCUS_EXIT_FENCE` `MouseButton(up)` heartbeat retry that reuses its
+        // original exit `ev.seq` while carrying a strictly newer live leak-witness epoch/sequence
+        // in `ev.val_b` bypasses the deduper (still validated by `self.order.accept` so genuine
+        // re-presses stay rejected, R42 #1).
+        let is_seq_witness =
+            (ev.flags & plugged_in_protocol::input::INPUT_FLAG_LEAK_WITNESS_SEQ) != 0;
+        let is_newer_leak_witness =
+            is_focus_exit_release && ev.kind == InputKind::MouseButton && ev.code < 16 && {
+                let idx = usize::from(ev.code);
+                if is_seq_witness {
+                    let witness_seq = ev.seq.wrapping_add(u64::from(ev.val_b as u32));
+                    let prev_seq = self.button_leak_suppressed_through_seq[idx];
+                    witness_seq != 0 && (prev_seq == 0 || seq_lt_u64(prev_seq, witness_seq))
+                } else if ev.val_b != 0 {
+                    let witness_ep = ev.val_b as u32;
+                    let prev_ep = self.button_leak_suppressed_through_epoch[idx];
+                    prev_ep == 0 || (witness_ep.wrapping_sub(prev_ep) as i32) > 0
+                } else {
+                    false
+                }
+            };
+        // R45 H2: On an intermediate portal bridge (`has_focused_portal`), allow matching
+        // `FOCUS_EXIT_FENCE` `MouseButton(up)` / `KeyUp` heartbeat retries to bypass local
+        // deduplication (still validated by `self.order.accept(&ev)`) so a retry whose first
+        // downstream copy was lost in transit between this hop and the leaf recovers on the next
+        // heartbeat. On the leaf host (`!has_focused_portal`), `is_forwarded_exit_retry` stays
+        // `false` so `DualLegInputDeduper` drops duplicates after the first delivery.
+        let has_focused_portal = self.portal_bridge.as_ref().is_some_and(|b| {
+            matches!(
+                b.active_target(),
+                plugged_in_protocol::InputTarget::Portal(_)
+            )
+        });
+        let is_forwarded_exit_retry = has_focused_portal
+            && is_focus_exit_release
+            && match ev.kind {
+                InputKind::MouseButton if ev.code < 16 => {
+                    let idx = usize::from(ev.code);
+                    if ev.seq != 0 && self.targeted_exit_button_seqs[idx] == ev.seq {
+                        true
+                    } else if is_seq_witness {
+                        let witness_seq = ev.seq.wrapping_add(u64::from(ev.val_b as u32));
+                        let prev_seq = self.button_leak_suppressed_through_seq[idx];
+                        witness_seq != 0 && prev_seq != 0 && witness_seq == prev_seq
+                    } else if ev.val_b != 0 {
+                        let prev_ep = self.button_leak_suppressed_through_epoch[idx];
+                        prev_ep != 0 && (ev.val_b as u32) == prev_ep
+                    } else {
+                        false
+                    }
+                }
+                InputKind::KeyUp => u8::try_from(ev.code).is_ok_and(|hid| {
+                    ev.seq != 0 && self.targeted_exit_key_seqs[usize::from(hid)] == ev.seq
+                }),
+                _ => false,
+            };
+        if ev.seq != 0
+            && !is_newer_leak_witness
+            && !is_forwarded_exit_retry
+            && !self.input_deduper.would_accept(ev.seq)
+        {
+            self.input_deduper.record_duplicate();
+            self.note_control_rx();
+            self.stats
+                .input_duplicates_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                },
+                None,
+            );
+        }
+        if !self.order.accept(&ev) {
+            self.note_control_rx();
+            return (
+                PinnedControlDatagramOutcome::InputEvent {
+                    accepted: false,
+                    injected: false,
+                },
+                None,
+            );
+        }
+        if ev.seq != 0 && self.input_deduper.would_accept(ev.seq) {
+            let _ = self.input_deduper.accept(ev.seq);
+        }
+
+        if (ev.flags & plugged_in_protocol::INPUT_FLAG_PIKS_EPOCH_ACTIVE) != 0 {
+            self.peer_piks_epoch_active = true;
+        }
+        self.note_control_rx();
+        self.note_transition_seq(ev.seq);
+        if crate::is_discrete_input_kind(ev.kind) && !is_focus_exit_release {
+            self.note_accepted_discrete_input_seq(ev.seq);
+            if ev.seq != 0 && has_order_epoch {
+                if self.last_accepted_discrete_seq_order_epoch == 0
+                    || (ev
+                        .epoch
+                        .wrapping_sub(self.last_accepted_discrete_seq_order_epoch)
+                        as i32)
+                        > 0
+                {
+                    self.last_accepted_discrete_seq_order_epoch = ev.epoch;
+                }
+                // R37 H2: If this sequenced discrete event arrived late (its `ev.epoch` is
+                // strictly older than an active unsequenced release's epoch), `ev.seq` preceded
+                // that unsequenced release on the viewer — advance that control's release sequence
+                // watermark so stale 46-byte snapshots at `<= ev.seq` still strip it.
+                for idx in 0..256 {
+                    let rel_ep = self.key_unseq_release_epoch[idx];
+                    if rel_ep != 0 && (ev.epoch.wrapping_sub(rel_ep) as i32) < 0 {
+                        let slot = &mut self.key_unseq_release_seq_watermark[idx];
+                        if slot.is_none_or(|prev| prev == 0 || seq_lt_u64(prev, ev.seq)) {
+                            *slot = Some(ev.seq);
+                        }
+                    }
+                    let exit_ep = self.targeted_exit_key_epochs[idx];
+                    if exit_ep != 0
+                        && (ev.epoch.wrapping_sub(exit_ep) as i32) <= 0
+                        && (self.targeted_exit_key_seqs[idx] == 0
+                            || seq_lt_u64(self.targeted_exit_key_seqs[idx], ev.seq))
+                    {
+                        self.targeted_exit_key_seqs[idx] = ev.seq;
+                    }
+                }
+                let mut undo_portal_btns = 0u16;
+                let mut undo_last_snap_btns = 0u16;
+                for idx in 0..16 {
+                    let exit_ep = self.targeted_exit_button_epochs[idx];
+                    if exit_ep != 0
+                        && (ev.epoch.wrapping_sub(exit_ep) as i32) <= 0
+                        && (self.targeted_exit_button_seqs[idx] == 0
+                            || seq_lt_u64(self.targeted_exit_button_seqs[idx], ev.seq))
+                    {
+                        self.targeted_exit_button_seqs[idx] = ev.seq;
+                    }
+                    let rel_ep = self.button_unseq_release_epoch[idx];
+                    if rel_ep != 0 && (ev.epoch.wrapping_sub(rel_ep) as i32) < 0 {
+                        let slot = &mut self.button_unseq_release_seq_watermark[idx];
+                        if slot.is_none_or(|prev| prev == 0 || seq_lt_u64(prev, ev.seq)) {
+                            *slot = Some(ev.seq);
+                        }
+                        // R38 H2 / R39 H4: If a stale pre-release snapshot at `<= ev.seq` had
+                        // already restored button `idx` onto the router before this earlier-epoch
+                        // discrete event arrived, undo it — UNLESS `portal_button_snapshot_epochs`
+                        // proves the drag lock came from a strictly newer epoch `> rel_ep` (e.g.
+                        // an unsequenced post-release drag reusing the previous discrete `seq`).
+                        let snap_seq = self.portal_button_snapshot_seqs[idx];
+                        let snap_ep = self.portal_button_snapshot_epochs[idx];
+                        let proven_newer_by_epoch =
+                            snap_ep != 0 && (snap_ep.wrapping_sub(rel_ep) as i32) > 0;
+                        if snap_seq != 0 && seq_le_u64(snap_seq, ev.seq) && !proven_newer_by_epoch {
+                            self.portal_button_snapshot_seqs[idx] = 0;
+                            self.portal_button_snapshot_epochs[idx] = 0;
+                            undo_portal_btns |= 1u16 << idx;
+                            let last_snap_ep = self.last_accepted_snapshot_order_epoch;
+                            if last_snap_ep == 0 || (last_snap_ep.wrapping_sub(rel_ep) as i32) <= 0
+                            {
+                                undo_last_snap_btns |= 1u16 << idx;
+                            }
+                        }
+                    }
+                }
+                if undo_portal_btns != 0 {
+                    if let Some(ref mut bridge) = self.portal_bridge {
+                        let kept = bridge.router().held_buttons() & !undo_portal_btns;
+                        bridge.sync_held_buttons(kept);
+                    }
+                    if undo_last_snap_btns != 0
+                        && let Some(ref mut snap) = self.last_accepted_snapshot
+                        && snap.seq != 0
+                        && seq_le_u64(snap.seq, ev.seq)
+                    {
+                        snap.held_buttons &= !undo_last_snap_btns;
+                    }
+                }
+            }
+        }
+        if ev.kind == InputKind::MouseAbs && ev.seq != 0 {
+            self.last_abs_pointer_seq = Some(ev.seq);
+            self.order.note_pointer_reentry(ev.seq);
+        }
+        if is_focus_exit_release {
+            match ev.kind {
+                InputKind::KeyUp => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        let idx = usize::from(hid);
+                        if has_order_epoch
+                            && (self.targeted_exit_key_epochs[idx] == 0
+                                || (ev.epoch.wrapping_sub(self.targeted_exit_key_epochs[idx])
+                                    as i32)
+                                    > 0)
+                        {
+                            self.targeted_exit_key_epochs[idx] = ev.epoch;
+                        }
+                        let exit_wm = if ev.seq != 0 {
+                            ev.seq
+                        } else if has_order_epoch {
+                            let k_ep = self.order.key_order_epoch(hid);
+                            let key_seq = if k_ep == 0 || (k_ep.wrapping_sub(ev.epoch) as i32) <= 0
+                            {
+                                self.order.key_seq(hid)
+                            } else {
+                                0
+                            };
+                            let disc_seq = if self.last_accepted_discrete_seq_order_epoch == 0
+                                || (self
+                                    .last_accepted_discrete_seq_order_epoch
+                                    .wrapping_sub(ev.epoch)
+                                    as i32)
+                                    <= 0
+                            {
+                                self.last_accepted_discrete_input_seq.unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if disc_seq != 0 && (key_seq == 0 || seq_lt_u64(key_seq, disc_seq)) {
+                                disc_seq
+                            } else {
+                                key_seq
+                            }
+                        } else {
+                            self.last_accepted_discrete_input_seq.unwrap_or(0)
+                        };
+                        if exit_wm != 0
+                            && (self.targeted_exit_key_seqs[idx] == 0
+                                || seq_lt_u64(self.targeted_exit_key_seqs[idx], exit_wm))
+                        {
+                            self.targeted_exit_key_seqs[idx] = exit_wm;
+                        }
+                    }
+                }
+                InputKind::MouseButton if ev.val_a == 0 && ev.code < 16 => {
+                    let idx = usize::from(ev.code);
+                    let btn = ev.code as u8;
+                    if has_order_epoch
+                        && (self.targeted_exit_button_epochs[idx] == 0
+                            || (ev.epoch.wrapping_sub(self.targeted_exit_button_epochs[idx])
+                                as i32)
+                                > 0)
+                    {
+                        self.targeted_exit_button_epochs[idx] = ev.epoch;
+                    }
+                    let exit_wm = if ev.seq != 0 {
+                        ev.seq
+                    } else if has_order_epoch {
+                        let b_ep = self.order.button_order_epoch(btn);
+                        let btn_seq = if b_ep == 0 || (b_ep.wrapping_sub(ev.epoch) as i32) <= 0 {
+                            self.order.button_seq(btn)
+                        } else {
+                            0
+                        };
+                        let disc_seq = if self.last_accepted_discrete_seq_order_epoch == 0
+                            || (self
+                                .last_accepted_discrete_seq_order_epoch
+                                .wrapping_sub(ev.epoch) as i32)
+                                <= 0
+                        {
+                            self.last_accepted_discrete_input_seq.unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if disc_seq != 0 && (btn_seq == 0 || seq_lt_u64(btn_seq, disc_seq)) {
+                            disc_seq
+                        } else {
+                            btn_seq
+                        }
+                    } else {
+                        self.last_accepted_discrete_input_seq.unwrap_or(0)
+                    };
+                    if exit_wm != 0
+                        && (self.targeted_exit_button_seqs[idx] == 0
+                            || seq_lt_u64(self.targeted_exit_button_seqs[idx], exit_wm))
+                    {
+                        self.targeted_exit_button_seqs[idx] = exit_wm;
+                    }
+                    // R42 #1 / R43 #3 / R44 H4: Prevent repeated identical or leak-witnessed
+                    // `PIKS` heartbeats (50-byte epoch-tagged including high-bit epochs
+                    // `0x8000_0000+` and mixed 46B->50B upgrades, plus 46-byte pre-PIKE) from
+                    // restoring a released button's drag lock on nested portals while keeping the
+                    // button unfenced for genuine re-presses.
+                    if is_seq_witness {
+                        let witness_seq = ev.seq.wrapping_add(u64::from(ev.val_b as u32));
+                        if witness_seq != 0
+                            && (self.button_leak_suppressed_through_seq[idx] == 0
+                                || seq_lt_u64(
+                                    self.button_leak_suppressed_through_seq[idx],
+                                    witness_seq,
+                                ))
+                        {
+                            self.button_leak_suppressed_through_seq[idx] = witness_seq;
+                        }
+                    } else if ev.val_b != 0 {
+                        let witness_ep = ev.val_b as u32;
+                        self.button_leak_suppressed_through_epoch[idx] = newer_order_epoch(
+                            self.button_leak_suppressed_through_epoch[idx],
+                            witness_ep,
+                        );
+                    }
+                    if self.last_accepted_snapshot_order_epoch != 0 {
+                        self.button_leak_suppressed_through_epoch[idx] = newer_order_epoch(
+                            self.button_leak_suppressed_through_epoch[idx],
+                            self.last_accepted_snapshot_order_epoch,
+                        );
+                    }
+                    if self.last_accepted_snapshot_order_epoch == 0 {
+                        if ev.seq != 0
+                            && (self.button_leak_suppressed_through_seq[idx] == 0
+                                || seq_lt_u64(self.button_leak_suppressed_through_seq[idx], ev.seq))
+                        {
+                            self.button_leak_suppressed_through_seq[idx] = ev.seq;
+                        }
+                        if let Some(snap) = self.last_accepted_snapshot
+                            && snap.seq != 0
+                            && (self.button_leak_suppressed_through_seq[idx] == 0
+                                || seq_lt_u64(
+                                    self.button_leak_suppressed_through_seq[idx],
+                                    snap.seq,
+                                ))
+                        {
+                            self.button_leak_suppressed_through_seq[idx] = snap.seq;
+                        }
+                    }
+                    self.order
+                        .clear_snapshot_restored_button_release_epoch(ev.code);
+                }
+                _ => {}
+            }
+        } else {
+            // Authoritative physical press/release retires ONLY the primary host's local exit
+            // mask (each portal slot clears its own upstream retry state independently when an
+            // event or snapshot is actually forwarded to that portal, R32 H3, R42 #2).
+            match ev.kind {
+                InputKind::KeyDown => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        let idx = usize::from(hid);
+                        self.primary_exited_keys.remove(hid);
+                        self.targeted_exit_key_seqs[idx] = 0;
+                        self.key_unseq_release_seq_watermark[idx] = None;
+                        self.key_unseq_release_epoch[idx] = 0;
+                    }
+                    self.saw_any_discrete_event = true;
+                }
+                InputKind::KeyUp => {
+                    if let Ok(hid) = u8::try_from(ev.code) {
+                        let idx = usize::from(hid);
+                        self.primary_exited_keys.remove(hid);
+                        self.targeted_exit_key_seqs[idx] = 0;
+                        if ev.seq == 0 && has_order_epoch {
+                            self.key_unseq_release_epoch[idx] = ev.epoch;
+                            if let Some(wm) = self.discrete_seq_for_unseq_release_opt() {
+                                let slot = &mut self.key_unseq_release_seq_watermark[idx];
+                                if slot.is_none_or(|prev| {
+                                    prev == 0 || (wm != 0 && seq_lt_u64(prev, wm))
+                                }) {
+                                    *slot = Some(wm);
+                                }
+                            }
+                        } else {
+                            self.key_unseq_release_seq_watermark[idx] = None;
+                            self.key_unseq_release_epoch[idx] = 0;
+                        }
+                    }
+                    self.saw_any_discrete_event = true;
+                }
+                InputKind::MouseButton if ev.code < 16 => {
+                    let btn = ev.code as u8;
+                    let idx = usize::from(btn);
+                    self.primary_exited_buttons &= !(1u16 << btn);
+                    self.targeted_exit_button_seqs[idx] = 0;
+                    self.button_leak_suppressed_through_epoch[idx] = 0;
+                    self.button_leak_suppressed_through_seq[idx] = 0;
+                    // R48 H1: Clear snapshot-restored / held release floors only on an
+                    // authoritative RELEASE (`val_a == 0`), never on a press (which could be a
+                    // delayed press older than the confirming snapshot).
+                    if ev.val_a == 0 {
+                        self.order.clear_held_and_restored_release_floors(
+                            InputKind::MouseButton,
+                            ev.code,
+                        );
+                    }
+                    if ev.val_a == 0 && ev.seq == 0 && has_order_epoch {
+                        self.button_unseq_release_epoch[idx] = ev.epoch;
+                        if let Some(wm) = self.discrete_seq_for_unseq_release_opt() {
+                            let slot = &mut self.button_unseq_release_seq_watermark[idx];
+                            if slot
+                                .is_none_or(|prev| prev == 0 || (wm != 0 && seq_lt_u64(prev, wm)))
+                            {
+                                *slot = Some(wm);
+                            }
+                        }
+                    } else {
+                        self.button_unseq_release_seq_watermark[idx] = None;
+                        self.button_unseq_release_epoch[idx] = 0;
+                    }
+                    self.saw_any_discrete_event = true;
+                }
+                _ => {}
+            }
+        }
+        let transition_seq = self.last_transition_seq;
+
+        if let Some(ref mut bridge) = self.portal_bridge {
+            let event_order_epoch = if has_order_epoch { ev.epoch } else { 0 };
+            if event_order_epoch != 0 {
+                bridge.note_order_epoch(event_order_epoch);
+            }
+            let (outcome, pifn_delivered_portal, forwarded_ok) = bridge
+                .route_and_forward_input_with_fence_delivery(ev, fence_seq, rx_us, transition_seq);
+            let held_buttons_nonzero = bridge.router().held_buttons() != 0;
+            // Fence EVERY focus transition (`primary -> portal`, `portal -> primary`,
+            // `portal(a) -> portal(b)`) before proceeding or returning (H2/H1) and drain any
+            // departed portal's exited controls uniformly into `primary_exited_*` (R43 #4).
+            self.sync_focus_epoch_fence(transition_seq, event_order_epoch);
+            match outcome {
+                portal::PortalDispatchOutcome::ForwardedToPortal {
+                    release_primary_host,
+                    ..
+                } => {
+                    match ev.kind {
+                        InputKind::KeyDown => {
+                            if let Ok(hid) = u8::try_from(ev.code) {
+                                let idx = usize::from(hid);
+                                if ev.seq == 0 && has_order_epoch {
+                                    if self.key_unseq_press_us[idx] == 0 {
+                                        self.key_unseq_press_us[idx] = rx_us.max(1);
+                                    }
+                                } else {
+                                    self.key_unseq_press_us[idx] = 0;
+                                }
+                            }
+                        }
+                        InputKind::KeyUp => {
+                            if let Ok(hid) = u8::try_from(ev.code) {
+                                self.key_unseq_press_us[usize::from(hid)] = 0;
+                            }
+                        }
+                        InputKind::MouseButton if ev.code < 16 => {
+                            let idx = usize::from(ev.code);
+                            if ev.val_a != 0 {
+                                if ev.seq == 0 && has_order_epoch {
+                                    if self.button_unseq_press_us[idx] == 0 {
+                                        self.button_unseq_press_us[idx] = rx_us.max(1);
+                                    }
+                                } else {
+                                    self.button_unseq_press_us[idx] = 0;
+                                }
+                            } else {
+                                self.button_unseq_press_us[idx] = 0;
+                                self.portal_button_snapshot_epochs[idx] = 0;
+                                self.portal_button_snapshot_seqs[idx] = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if matches!(ev.kind, InputKind::KeyDown)
+                        || (ev.kind == InputKind::MouseButton && ev.val_a != 0)
+                    {
+                        self.portal_dirty_input = true;
+                        self.portal_last_activity_us = Some(rx_us);
+                    } else if matches!(ev.kind, InputKind::KeyUp | InputKind::MouseButton)
+                        || (!self.saw_piks
+                            && forwarded_ok
+                            && (self.portal_dirty_input || held_buttons_nonzero)
+                            && matches!(
+                                ev.kind,
+                                InputKind::MouseAbs
+                                    | InputKind::MouseAccum
+                                    | InputKind::ScrollContinuous
+                                    | InputKind::ScrollDiscrete
+                            ))
+                    {
+                        self.portal_last_activity_us = Some(rx_us);
+                    }
+                    if release_primary_host {
+                        let had_primary_inputs = self.input_guard.as_ref().is_some_and(|g| {
+                            g.key_state.has_held_inputs() || g.key_state.has_dirty_releases()
+                        });
+                        if had_primary_inputs && let Some(ref mut guard) = self.input_guard {
+                            let released_keys = guard.key_state.pressed_keys();
+                            let released_btns = guard.key_state.pressed_buttons();
+                            for w in 0..4 {
+                                self.primary_exited_keys.0[w] |= released_keys.0[w];
+                            }
+                            self.primary_exited_buttons |= released_btns;
+                            let _ = guard.injector.release_all(&mut guard.key_state);
+                            self.active_primary_gesture = None;
+                            self.release_all_order_epoch_floor =
+                                self.order.highest_seen_order_epoch();
+                            self.primary_deadman_while_portal_focused = false;
+                            let portal_keys = self
+                                .portal_bridge
+                                .as_ref()
+                                .map_or(plugged_in_protocol::PressedKeys::EMPTY, |br| {
+                                    br.focused_portal_forwarded_keys()
+                                });
+                            for k in 0..=255u8 {
+                                if !portal_keys.contains(k) {
+                                    self.key_unseq_press_us[usize::from(k)] = 0;
+                                }
+                            }
+                            let portal_btns = self
+                                .portal_bridge
+                                .as_ref()
+                                .map_or(0u16, |br| br.router().held_buttons());
+                            for b in 0..16u8 {
+                                if (portal_btns & (1u16 << b)) == 0 {
+                                    self.button_unseq_press_us[usize::from(b)] = 0;
+                                }
+                            }
+                        } else {
+                            // Even with no held primary keys/buttons, immediately cancel any
+                            // active primary trackpad gesture so Linux UHID lifts contacts now
+                            // instead of waiting for inactivity timeout (R32 M1).
+                            self.cancel_active_primary_gesture(rx_us);
+                        }
+                    }
+                    return (
+                        PinnedControlDatagramOutcome::InputEvent {
+                            accepted: true,
+                            injected: false,
+                        },
+                        pifn_delivered_portal,
+                    );
+                }
+                portal::PortalDispatchOutcome::InjectOnPrimaryHost { event, .. } => {
+                    self.primary_deadman_while_portal_focused = false;
+                    self.portal_dirty_input = false;
+                    if held_buttons_nonzero {
+                        if !self.saw_piks
+                            || matches!(
+                                event.kind,
+                                InputKind::KeyDown | InputKind::KeyUp | InputKind::MouseButton
+                            )
+                            || self.portal_last_activity_us.is_none()
+                        {
+                            self.portal_last_activity_us = Some(rx_us);
+                        }
+                    } else {
+                        self.portal_last_activity_us = None;
+                    }
+                    return (self.inject_validated_input_event(event, rx_us), None);
+                }
+            }
+        }
+        (self.inject_validated_input_event(ev, rx_us), None)
+    }
+
+    fn inject_validated_input_event(
+        &mut self,
+        ev: plugged_in_protocol::InputEvent,
+        rx_us: u64,
+    ) -> PinnedControlDatagramOutcome {
+        use plugged_in_protocol::InputKind;
+        use std::sync::atomic::Ordering;
+
+        let Some(ref mut guard) = self.input_guard else {
+            return PinnedControlDatagramOutcome::InputEvent {
+                accepted: false,
+                injected: false,
+            };
+        };
         if ev.kind == InputKind::ReleaseAll {
-            let _ = self.order.accept(&ev);
-            if ev.seq > 0 {
+            let is_focus_exit = (ev.flags & plugged_in_protocol::INPUT_FLAG_FOCUS_EXIT_FENCE) != 0;
+            let exit_tx_seq = if is_focus_exit {
+                plugged_in_protocol::input::unpack_focus_exit_transition_seq(&ev)
+            } else {
+                0
+            };
+            if ev.seq > 0 && !is_focus_exit {
                 guard.key_state.note_input_seq(ev.seq);
             }
-            let ok = guard.injector.release_all(&mut guard.key_state).is_ok();
+            // R31 M5 / R35: When an older focus-exit or sequenced ordinary `ReleaseAll` preserves
+            // a strictly newer active gesture (`has_active_preserved_gesture()`), release held
+            // keys/buttons individually without calling `injector.release_all()` so Linux UHID/EIS
+            // touchpad contacts are not lifted between `Began` and `Changed`.
+            let preserve_gesture = self.order.has_active_preserved_gesture()
+                && ((is_focus_exit && exit_tx_seq != 0) || (!is_focus_exit && ev.seq != 0));
+            let ok = if preserve_gesture {
+                let injector = guard.injector.as_mut();
+                guard
+                    .key_state
+                    .try_release_all(|tr| inject_pinned_key_transition(injector, tr, rx_us))
+                    .first_error
+                    .is_none()
+            } else {
+                self.active_primary_gesture = None;
+                guard.injector.release_all(&mut guard.key_state).is_ok()
+            };
+            self.release_all_order_epoch_floor = self.order.highest_seen_order_epoch();
+            self.primary_deadman_while_portal_focused = false;
             if ok {
                 guard.key_state.on_keepalive(rx_us);
             }
@@ -1091,39 +3842,48 @@ impl PinnedHostInputProcessor {
                 injected: ok,
             };
         }
-        if ev.seq != 0 && !self.input_deduper.accept(ev.seq) {
-            self.stats
-                .input_duplicates_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            return PinnedControlDatagramOutcome::InputEvent {
-                accepted: false,
-                injected: false,
-            };
-        }
-        if !self.order.accept(&ev) {
-            return PinnedControlDatagramOutcome::InputEvent {
-                accepted: false,
-                injected: false,
-            };
-        }
+        let has_order_epoch =
+            (ev.flags & plugged_in_protocol::INPUT_FLAG_DISCRETE_ORDER_EPOCH) != 0 && ev.epoch != 0;
+        let is_focus_exit_release = (ev.flags & plugged_in_protocol::INPUT_FLAG_FOCUS_EXIT_FENCE)
+            != 0
+            && (ev.kind == InputKind::KeyUp
+                || (ev.kind == InputKind::MouseButton && ev.val_a == 0));
         let injector = guard.injector.as_mut();
         let injected = match ev.kind {
             InputKind::KeyDown => {
                 if let Ok(hid) = u8::try_from(ev.code) {
                     guard.key_state.note_input_seq(ev.seq);
-                    matches!(
-                        guard
-                            .key_state
-                            .try_key_down(hid, rx_us, |_| injector.inject(&ev)),
-                        Ok(Some(_))
-                    )
+                    match guard
+                        .key_state
+                        .try_key_down(hid, rx_us, |_| injector.inject(&ev))
+                    {
+                        Ok(Some(_)) => {
+                            self.key_unseq_press_us[usize::from(hid)] =
+                                if ev.seq == 0 && has_order_epoch {
+                                    rx_us.max(1)
+                                } else {
+                                    0
+                                };
+                            true
+                        }
+                        Ok(None) => {
+                            if ev.seq != 0 {
+                                self.key_unseq_press_us[usize::from(hid)] = 0;
+                            }
+                            false
+                        }
+                        Err(_) => false,
+                    }
                 } else {
                     false
                 }
             }
             InputKind::KeyUp => {
                 if let Ok(hid) = u8::try_from(ev.code) {
-                    guard.key_state.note_input_seq(ev.seq);
+                    if !is_focus_exit_release {
+                        guard.key_state.note_input_seq(ev.seq);
+                    }
+                    self.key_unseq_press_us[usize::from(hid)] = 0;
                     matches!(
                         guard
                             .key_state
@@ -1136,14 +3896,39 @@ impl PinnedHostInputProcessor {
             }
             InputKind::MouseButton => {
                 if ev.code < 16 {
-                    guard.key_state.note_input_seq(ev.seq);
-                    matches!(
-                        guard
-                            .key_state
-                            .try_button(ev.code as u8, ev.val_a != 0, rx_us, |_| injector
-                                .inject(&ev),),
-                        Ok(Some(_))
-                    )
+                    let idx = usize::from(ev.code);
+                    if !is_focus_exit_release {
+                        guard.key_state.note_input_seq(ev.seq);
+                    }
+                    if ev.val_a == 0 {
+                        self.button_unseq_press_us[idx] = 0;
+                        self.portal_button_snapshot_epochs[idx] = 0;
+                        self.portal_button_snapshot_seqs[idx] = 0;
+                    }
+                    match guard
+                        .key_state
+                        .try_button(ev.code as u8, ev.val_a != 0, rx_us, |_| {
+                            injector.inject(&ev)
+                        }) {
+                        Ok(Some(_)) => {
+                            if ev.val_a != 0 {
+                                self.button_unseq_press_us[idx] = if ev.seq == 0 && has_order_epoch
+                                {
+                                    rx_us.max(1)
+                                } else {
+                                    0
+                                };
+                            }
+                            true
+                        }
+                        Ok(None) => {
+                            if ev.val_a != 0 && ev.seq != 0 {
+                                self.button_unseq_press_us[idx] = 0;
+                            }
+                            false
+                        }
+                        Err(_) => false,
+                    }
                 } else {
                     false
                 }
@@ -1169,6 +3954,57 @@ impl PinnedHostInputProcessor {
                 } else {
                     false
                 }
+            }
+            InputKind::GesturePinch => {
+                let ok = injector.inject(&ev).is_ok();
+                if ok {
+                    let phase = plugged_in_protocol::ScrollPhase::unpack(ev.code).0;
+                    if matches!(
+                        phase,
+                        plugged_in_protocol::ScrollPhase::Ended
+                            | plugged_in_protocol::ScrollPhase::Cancelled
+                    ) {
+                        if matches!(
+                            self.active_primary_gesture,
+                            Some(ActivePrimaryGesture::Pinch)
+                        ) {
+                            self.active_primary_gesture = None;
+                        }
+                    } else if phase == plugged_in_protocol::ScrollPhase::MayBegin {
+                        if self.active_primary_gesture.is_none() {
+                            self.active_primary_gesture = Some(ActivePrimaryGesture::Pinch);
+                        }
+                    } else {
+                        self.active_primary_gesture = Some(ActivePrimaryGesture::Pinch);
+                    }
+                }
+                ok
+            }
+            InputKind::GestureSwipe => {
+                let ok = injector.inject(&ev).is_ok();
+                if ok {
+                    let (phase, fingers) = plugged_in_protocol::unpack_gesture_code(ev.code);
+                    if matches!(
+                        phase,
+                        plugged_in_protocol::ScrollPhase::Ended
+                            | plugged_in_protocol::ScrollPhase::Cancelled
+                    ) {
+                        if matches!(
+                            self.active_primary_gesture,
+                            Some(ActivePrimaryGesture::Swipe { .. })
+                        ) {
+                            self.active_primary_gesture = None;
+                        }
+                    } else if phase == plugged_in_protocol::ScrollPhase::MayBegin {
+                        if self.active_primary_gesture.is_none() {
+                            self.active_primary_gesture =
+                                Some(ActivePrimaryGesture::Swipe { fingers });
+                        }
+                    } else {
+                        self.active_primary_gesture = Some(ActivePrimaryGesture::Swipe { fingers });
+                    }
+                }
+                ok
             }
             _ => injector.inject(&ev).is_ok(),
         };

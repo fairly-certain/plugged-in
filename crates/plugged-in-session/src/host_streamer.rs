@@ -559,6 +559,18 @@ pub(crate) async fn run_host_streamer_with_cursor(
         }
     });
 
+    // On macOS virtual-display hosts, claim the originating `VirtualDisplayBoundsGuard` owner
+    // token BEFORE spawning `ack_task` and the encoder thread so this session's pinned injector
+    // binds to its own owner immediately and cannot adopt a superseding session before valid
+    // geometry arrives (R43 H5).
+    #[cfg(target_os = "macos")]
+    let initial_vd_bounds_guard = (source == HostSourceMode::Virtual)
+        .then(plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard::awaiting);
+    #[cfg(target_os = "macos")]
+    let initial_vd_awaiting_gen = initial_vd_bounds_guard
+        .as_ref()
+        .map(plugged_in_platform::macos::inject::VirtualDisplayBoundsGuard::awaiting_gen);
+
     // Host control receiver: VACK ABR feedback, CLKP RTT replies, EXTM/SFEC capability opt-in,
     // and 32-byte InputEvent injection.
     let abr_rx = Arc::clone(&abr);
@@ -576,7 +588,22 @@ pub(crate) async fn run_host_streamer_with_cursor(
             Box::new(NoopInjector)
         } else {
             match plugged_in_platform::native_injector(ModifierPolicy::Physical) {
-                Ok(inj) => inj,
+                Ok(mut inj) => {
+                    if source == HostSourceMode::Virtual {
+                        inj.set_require_explicit_display_bounds(true);
+                        #[cfg(target_os = "macos")]
+                        if let Some(awaiting_gen) = initial_vd_awaiting_gen {
+                            inj.set_display_bounds_with_generation(
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                Some(awaiting_gen),
+                            );
+                        }
+                    }
+                    inj
+                }
                 Err(e) => {
                     ctrl_host.on_notice(format!(
                         "Host input injection unavailable ({e}); continuing video-only"
@@ -733,6 +760,8 @@ pub(crate) async fn run_host_streamer_with_cursor(
                 receiver_video_capability,
                 enc_display_id,
                 enc_cursor,
+                #[cfg(target_os = "macos")]
+                initial_vd_bounds_guard,
             );
         });
 

@@ -351,6 +351,7 @@ pub(crate) async fn run_session(
                 SessionCommand::SetVirtualDisplay(active) => {
                     #[cfg(target_os = "macos")]
                     {
+                        use plugged_in_platform::macos::inject as mac_inject;
                         if active {
                             let req = requested_video_mode.unwrap_or_else(|| VideoModeRequest {
                                 width: 1920,
@@ -364,14 +365,22 @@ pub(crate) async fn run_session(
                                 req,
                                 receiver_video_capability.unwrap_or_default(),
                             );
+                            let (hi_dpi, logical_w, logical_h, scale_milli) =
+                                crate::capture_loop::resolve_virtual_display_geometry(
+                                    clamped.width,
+                                    clamped.height,
+                                );
                             let vd_cfg = plugged_in_media::macos::VirtualDisplayConfig {
                                 width: clamped.width,
                                 height: clamped.height,
                                 refresh_hz: f64::from(clamped.fps),
-                                hi_dpi: false,
+                                hi_dpi,
                                 name: "Plugged-In Virtual Display".into(),
                                 serial_num: 1,
                             };
+                            // Standalone Sidecar virtual displays have no capture session of their
+                            // own and MUST NOT publish to process-global `VIRTUAL_DISPLAY_BOUNDS`
+                            // (which would redirect an unrelated active host's input injector, R39 H5).
                             match plugged_in_media::macos::MacVirtualDisplay::reconfigure_in_place_or_recreate(
                                 &mut active_vd,
                                 vd_cfg,
@@ -381,11 +390,46 @@ pub(crate) async fn run_session(
                                         plugged_in_media::macos::VirtualDisplayUpdate::ReusedInPlace { .. } => "resized in place",
                                         plugged_in_media::macos::VirtualDisplayUpdate::Recreated { .. } => "attached",
                                     };
+                                    let queried_bounds = active_vd.as_ref().and_then(|vd| {
+                                        let display_id = vd.display_id();
+                                        let mut found = None;
+                                        for attempt in 0..10 {
+                                            if let Some(b) =
+                                                plugged_in_platform::query_captured_display_bounds(
+                                                    Some(display_id),
+                                                )
+                                                && mac_inject::validate_display_bounds(
+                                                    b.x, b.y, b.width, b.height,
+                                                )
+                                                .is_some()
+                                            {
+                                                found = Some(b);
+                                                break;
+                                            }
+                                            if attempt < 9 {
+                                                std::thread::sleep(Duration::from_millis(10));
+                                            }
+                                        }
+                                        found
+                                    });
+                                    let bounds_desc = if let Some(b) = queried_bounds {
+                                        format!(
+                                            ", origin ({:.0},{:.0}) {:.0}x{:.0} pt",
+                                            b.x, b.y, b.width, b.height
+                                        )
+                                    } else {
+                                        ", bounds pending".to_string()
+                                    };
                                     cmd_host.on_virtual_display(
                                         true,
                                         format!(
-                                            "macOS CGVirtualDisplay {verb} ({}x{}@{})",
-                                            clamped.width, clamped.height, clamped.fps
+                                            "macOS CGVirtualDisplay {verb} ({}x{}@{}, {}x{} @{}x{bounds_desc})",
+                                            clamped.width,
+                                            clamped.height,
+                                            clamped.fps,
+                                            logical_w,
+                                            logical_h,
+                                            scale_milli / 1000
                                         ),
                                     );
                                 }

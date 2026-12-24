@@ -841,10 +841,15 @@ async fn blackout(failure: LegFailureKind, stop_during_cut: bool) {
         high_entropy_synthetic: false,
         vt_data_rate_limits_mode: VtDataRateLimitsMode::Off,
         receiver_video_capability: None,
+        requested_width: None,
+        requested_height: None,
         pixel_format: None,
         relay_clamp: None,
         diagnostics_stress: false,
         iroh_rig: None,
+        portal: None,
+        static_tile_rx: None,
+        gdr_loss_recovery: false,
     };
     let (tx, frames) = std::sync::mpsc::channel();
     let host = tokio::spawn(cfg.run_synthetic_frames(frames));
