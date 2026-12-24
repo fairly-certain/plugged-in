@@ -1761,6 +1761,45 @@ impl TransportSession for IrohSession {
         }
     }
 
+    fn is_relayed(&self) -> bool {
+        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .inner
+            .path_gate
+            .direct_path_lost_override
+            .load(Ordering::Acquire)
+        {
+            return self.inner.relay_configured;
+        }
+        if self.inner.direct_lane_required {
+            let state = self
+                .inner
+                .direct_lane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.status == DirectLaneStatus::Active
+                && let Some(conn) = state.conn.as_ref()
+            {
+                return conn
+                    .paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .is_some_and(|selected| {
+                        matches!(selected.remote_addr(), TransportAddr::Relay(_))
+                    });
+            }
+            return self.inner.relay_configured;
+        }
+        self.inner
+            .conn
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .is_some_and(|selected| matches!(selected.remote_addr(), TransportAddr::Relay(_)))
+    }
+
     fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
         match self.inner.role {
             SessionRole::Media => self.send_media_datagram(payload).map(|_| ()),

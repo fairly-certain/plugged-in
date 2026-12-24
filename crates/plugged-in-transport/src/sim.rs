@@ -618,6 +618,14 @@ impl TransportSession for SimSession {
             .clone()
     }
 
+    fn is_relayed(&self) -> bool {
+        self.shared
+            .network_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_relayed()
+    }
+
     fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
         if self.is_closed() {
             return Err(Self::closed_error());

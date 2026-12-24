@@ -135,6 +135,12 @@ pub trait TransportSession: Clone + Send + Sync + 'static {
     /// Canonical 6-state peer route classification.
     fn network_path(&self) -> NetworkPath;
 
+    /// Returns `true` when this session's current route is relayed (`TailscalePeerRelay` or
+    /// `TailscaleDerp`), without cloning [`NetworkPath`] or any relay region `String`.
+    fn is_relayed(&self) -> bool {
+        self.network_path().is_relayed()
+    }
+
     /// Send a raw unreliable datagram payload.
     ///
     /// Returns [`TransportError::OversizedDatagram`] if `payload.len()` exceeds the live

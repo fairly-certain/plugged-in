@@ -2160,6 +2160,15 @@ impl PeerSession {
             .clone()
     }
 
+    /// Zero-allocation relay check avoiding cloning `NetworkPath` / DERP region `String`.
+    #[must_use]
+    pub fn is_relayed(&self) -> bool {
+        self.network_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_relayed()
+    }
+
     /// Update the live [`NetworkPath`] observed by Tailscale LocalAPI or multi-NIC route monitoring.
     pub fn set_network_path(&self, path: NetworkPath) {
         *self
@@ -2696,6 +2705,10 @@ impl TransportSession for PeerSession {
 
     fn network_path(&self) -> NetworkPath {
         PeerSession::network_path(self)
+    }
+
+    fn is_relayed(&self) -> bool {
+        PeerSession::is_relayed(self)
     }
 
     fn send_raw_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
