@@ -22,6 +22,31 @@ private final class PluggedInSessionCallbackContext: @unchecked Sendable {
     }
 }
 
+/// C-compatible trampoline invoked from Rust's hardware decode thread on every decoded frame
+/// carrying its active primary `stream_gen`.
+private func pluggedInSurfaceFrameWithGenTrampoline(
+    ctx: UnsafeMutableRawPointer?,
+    frameId: UInt32,
+    streamGen: UInt32,
+    width: UInt32,
+    height: UInt32,
+    iosurfaceRetained: UnsafeMutableRawPointer?
+) {
+    guard let iosurfaceRetained else { return }
+    let surface: IOSurfaceRef = Unmanaged<IOSurfaceRef>.fromOpaque(iosurfaceRetained).takeRetainedValue()
+    guard let ctx else { return }
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    cbCtx.core?.handleDecodedFrame(
+        frameId: frameId,
+        width: Int(width),
+        height: Int(height),
+        iosurface: surface,
+        generation: cbCtx.generation,
+        rendererGeneration: cbCtx.rendererGeneration,
+        streamGen: streamGen
+    )
+}
+
 /// C-compatible trampoline invoked from Rust's hardware decode thread on every decoded frame.
 private func pluggedInSurfaceFrameTrampoline(
     ctx: UnsafeMutableRawPointer?,
@@ -109,6 +134,105 @@ private func pluggedInSurfaceDisplayGeometryTrampoline(
     )
 }
 
+/// C-compatible trampoline invoked from Rust's `VO` control leg on validated `MAGIC_PRCT` updates.
+/// Returns `1` iff the live session accepted the layout update, `0` otherwise.
+private func pluggedInSurfacePortalRectTrampoline(
+    ctx: UnsafeMutableRawPointer?,
+    streamId: UInt8,
+    normX: Float,
+    normY: Float,
+    normW: Float,
+    normH: Float,
+    zOrder: Int32,
+    visible: UInt8,
+    generation: UInt32
+) -> Int32 {
+    guard let ctx else { return 0 }
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    let rect = PluggedInPortalRect(
+        streamId: streamId,
+        normX: normX,
+        normY: normY,
+        normW: normW,
+        normH: normH,
+        zOrder: zOrder,
+        visible: visible != 0
+    )
+    let accepted = cbCtx.core?.handlePortalRectUpdate(
+        rect,
+        rectGeneration: generation,
+        sessionGeneration: cbCtx.generation,
+        rendererGeneration: cbCtx.rendererGeneration
+    ) ?? false
+    return accepted ? 1 : 0
+}
+
+/// C-compatible trampoline invoked from Rust's `VI` media leg on reassembled `MAGIC_PVID` frames.
+private func pluggedInSurfacePortalFrameTrampoline(
+    ctx: UnsafeMutableRawPointer?,
+    streamId: UInt8,
+    frameId: UInt32,
+    width: UInt32,
+    height: UInt32,
+    isKeyframe: UInt8,
+    vpsPtr: UnsafePointer<UInt8>?,
+    vpsLen: UInt,
+    spsPtr: UnsafePointer<UInt8>?,
+    spsLen: UInt,
+    ppsPtr: UnsafePointer<UInt8>?,
+    ppsLen: UInt,
+    hvccPtr: UnsafePointer<UInt8>?,
+    hvccLen: UInt
+) {
+    guard let ctx, let hvccPtr, hvccLen > 0 else { return }
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    let vps = (vpsPtr != nil && vpsLen > 0) ? Data(bytes: vpsPtr!, count: Int(vpsLen)) : nil
+    let sps = (spsPtr != nil && spsLen > 0) ? Data(bytes: spsPtr!, count: Int(spsLen)) : nil
+    let pps = (ppsPtr != nil && ppsLen > 0) ? Data(bytes: ppsPtr!, count: Int(ppsLen)) : nil
+    let hvcc = Data(bytes: hvccPtr, count: Int(hvccLen))
+    cbCtx.core?.handlePortalEncodedFrame(
+        streamId: streamId,
+        frameId: frameId,
+        width: Int(width),
+        height: Int(height),
+        isKeyframe: isKeyframe != 0,
+        vps: vps,
+        sps: sps,
+        pps: pps,
+        hvccData: hvcc,
+        sessionGeneration: cbCtx.generation,
+        rendererGeneration: cbCtx.rendererGeneration
+    )
+}
+
+/// C-compatible trampoline invoked from Rust's `VI` bulk lane on decoded `MAGIC_RTIL` tiles.
+private func pluggedInSurfaceStaticTileTrampoline(
+    ctx: UnsafeMutableRawPointer?,
+    frameId: UInt32,
+    streamGen: UInt32,
+    tileX: UInt16,
+    tileY: UInt16,
+    tileW: UInt16,
+    tileH: UInt16,
+    rgbaPtr: UnsafePointer<UInt8>?,
+    rgbaLen: Int
+) {
+    guard let ctx, let rgbaPtr, rgbaLen > 0 else { return }
+    let cbCtx = Unmanaged<PluggedInSessionCallbackContext>.fromOpaque(ctx).takeUnretainedValue()
+    let data = Data(bytes: rgbaPtr, count: rgbaLen)
+    cbCtx.core?.handleStaticTile(
+        frameId: frameId,
+        streamGen: streamGen,
+        tileX: tileX,
+        tileY: tileY,
+        tileW: tileW,
+        tileH: tileH,
+        rgbaBytes: data,
+        sessionGeneration: cbCtx.generation,
+        rendererGeneration: cbCtx.rendererGeneration
+    )
+}
+
 /// Thread-safe FFI & Metal bridge owned by `PluggedInViewerSession` so Rust decode / `VO` threads
 /// and GPU `addPresentedHandler` closures never hop onto `@MainActor` on the video hot path.
 final class PluggedInSessionCore: @unchecked Sendable {
@@ -123,6 +247,17 @@ final class PluggedInSessionCore: @unchecked Sendable {
     }
 
     private let condition = NSCondition()
+    private let portalLock = NSLock()
+    private var portalDecoders: [UInt8: PluggedInPortalDecoder] = [:]
+    private var portalRectGenerations: [UInt8: UInt32] = [:]
+    private var portalActivationTokens: [UInt8: UInt64] = [:]
+    private var nextPortalActivationToken: UInt64 = 0
+    private var portalDecodedStreams: Set<UInt8> = []
+    private var portalDecodeFailedStreams: Set<UInt8> = []
+    private var portalConsecutiveDecodeErrors: [UInt8: Int] = [:]
+    private var activePortalRect: PluggedInPortalRect?
+    private var activePortalSessionGeneration: UInt64?
+    private static let maxConsecutivePortalDecodeErrors = 3
     private let audioSessionLock = NSLock()
     private var audioSessionGeneration: UInt64?
     private var audioSessionMode: AudioSessionMode = .inactive
@@ -411,12 +546,8 @@ final class PluggedInSessionCore: @unchecked Sendable {
             }
         }
 
-        if let rawHandle {
-            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
-            plugged_in_ios_set_display_geometry_callback(rawHandle, pluggedInSurfaceDisplayGeometryTrampoline, cbPtr)
-            plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
-        }
-
+        var staleDecoders: [PluggedInPortalDecoder] = []
+        var registeredNewHandle = false
         var supersededHandle: UnsafeMutableRawPointer?
         condition.lock()
         if startingGeneration == startGeneration {
@@ -426,6 +557,22 @@ final class PluggedInSessionCore: @unchecked Sendable {
             activeCallbackContext = cbRetained
             viewerHandle = rawHandle
             isStopping = false
+            // Lock order is strictly `condition` -> `portalLock`.
+            portalLock.lock()
+            staleDecoders = Array(portalDecoders.values)
+            portalDecoders.removeAll()
+            portalRectGenerations.removeAll()
+            portalActivationTokens.removeAll()
+            portalDecodedStreams.removeAll()
+            portalDecodeFailedStreams.removeAll()
+            portalConsecutiveDecodeErrors.removeAll()
+            activePortalRect = nil
+            activePortalSessionGeneration = startGeneration
+            portalLock.unlock()
+            // Hold `inFlightCount` while registering native callbacks so a concurrent
+            // `stopViewer()` waits before freeing `rawHandle`.
+            inFlightCount += 1
+            registeredNewHandle = true
         } else {
             supersededHandle = rawHandle
             if sessionGeneration == startGeneration {
@@ -433,6 +580,31 @@ final class PluggedInSessionCore: @unchecked Sendable {
             }
         }
         condition.unlock()
+
+        for decoder in staleDecoders {
+            decoder.invalidate()
+        }
+
+        if registeredNewHandle, let rawHandle {
+            plugged_in_ios_set_frame_with_gen_callback(
+                rawHandle,
+                pluggedInSurfaceFrameWithGenTrampoline,
+                cbPtr
+            )
+            plugged_in_ios_set_cursor_callback(rawHandle, pluggedInSurfaceCursorTrampoline, cbPtr)
+            plugged_in_ios_set_display_geometry_callback(rawHandle, pluggedInSurfaceDisplayGeometryTrampoline, cbPtr)
+            plugged_in_ios_set_portal_rect_callback(rawHandle, pluggedInSurfacePortalRectTrampoline, cbPtr)
+            plugged_in_ios_set_portal_frame_callback(rawHandle, pluggedInSurfacePortalFrameTrampoline, cbPtr)
+            plugged_in_ios_set_static_tile_callback(rawHandle, pluggedInSurfaceStaticTileTrampoline, cbPtr)
+            plugged_in_ios_set_touch_mode(rawHandle, mode.rawValue)
+
+            condition.lock()
+            inFlightCount -= 1
+            if inFlightCount == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
 
         if let supersededHandle {
             plugged_in_ios_stop_viewer(supersededHandle)
@@ -536,6 +708,21 @@ final class PluggedInSessionCore: @unchecked Sendable {
         let oldCbContext = activeCallbackContext
         viewerHandle = nil
         activeCallbackContext = nil
+        // Atomically detach ONLY `stoppedGeneration`'s portal state under `condition` -> `portalLock`.
+        var detachedPortalDecoders: [PluggedInPortalDecoder] = []
+        portalLock.lock()
+        if activePortalSessionGeneration == stoppedGeneration {
+            activePortalSessionGeneration = nil
+            activePortalRect = nil
+            portalRectGenerations.removeAll()
+            portalActivationTokens.removeAll()
+            portalDecodedStreams.removeAll()
+            portalDecodeFailedStreams.removeAll()
+            portalConsecutiveDecodeErrors.removeAll()
+            detachedPortalDecoders = Array(portalDecoders.values)
+            portalDecoders.removeAll()
+        }
+        portalLock.unlock()
         sessionGeneration &+= 1
         let postStopGeneration = sessionGeneration
         // Serialise renderer generation bump with `sessionGeneration` under `condition.lock()`
@@ -548,7 +735,12 @@ final class PluggedInSessionCore: @unchecked Sendable {
         audioSessionLock.unlock()
 
         if let oldHandle {
+            plugged_in_ios_set_frame_with_gen_callback(oldHandle, nil, nil)
+            plugged_in_ios_set_static_tile_callback(oldHandle, nil, nil)
             plugged_in_ios_stop_viewer(oldHandle)
+        }
+        for decoder in detachedPortalDecoders {
+            decoder.invalidate()
         }
         oldCbContext?.release()
         let notice = deactivateAudioSessionIfNeeded(forGeneration: expectedGeneration != nil ? stoppedGeneration : nil)
@@ -718,7 +910,8 @@ final class PluggedInSessionCore: @unchecked Sendable {
         height: Int,
         iosurface: IOSurfaceRef,
         generation: UInt64,
-        rendererGeneration: UInt64
+        rendererGeneration: UInt64,
+        streamGen: UInt32 = 0
     ) {
         guard acceptsCallback(forGeneration: generation) else { return }
         renderer?.enqueueFrame(
@@ -727,7 +920,8 @@ final class PluggedInSessionCore: @unchecked Sendable {
             height: height,
             iosurface: iosurface,
             sessionGeneration: generation,
-            expectedRendererGeneration: rendererGeneration
+            expectedRendererGeneration: rendererGeneration,
+            streamGen: streamGen
         )
     }
 
@@ -739,6 +933,419 @@ final class PluggedInSessionCore: @unchecked Sendable {
     func handleDisplayGeometryUpdate(_ event: PluggedInDisplayGeometryEvent, generation: UInt64) {
         guard acceptsCallback(forGeneration: generation) else { return }
         onDisplayGeometryUpdate?(event, generation)
+    }
+
+    @discardableResult
+    func handlePortalRectUpdate(
+        _ rect: PluggedInPortalRect,
+        rectGeneration: UInt32,
+        sessionGeneration: UInt64,
+        rendererGeneration: UInt64 = 0
+    ) -> Bool {
+        guard let renderer, rect.isValid, acceptsCallback(forGeneration: sessionGeneration) else {
+            return false
+        }
+        var decoderToInvalidate: PluggedInPortalDecoder?
+        var displacedDecoderToInvalidate: PluggedInPortalDecoder?
+        var displacedStreamToReset: UInt8?
+        var shouldResetOwnPending = false
+        var shouldSetRect: PluggedInPortalRect??
+        var prevGen: UInt32?
+        var prevActive: PluggedInPortalRect?
+        var appliedActive: PluggedInPortalRect?
+        portalLock.lock()
+        guard activePortalSessionGeneration == sessionGeneration else {
+            portalLock.unlock()
+            return false
+        }
+        if let prev = portalRectGenerations[rect.streamId], rectGeneration < prev {
+            portalLock.unlock()
+            return false
+        }
+        prevActive = activePortalRect
+        if let prev = portalRectGenerations[rect.streamId], rectGeneration == prev {
+            if !rect.visible {
+                let isFailed = portalDecodeFailedStreams.contains(rect.streamId)
+                decoderToInvalidate = portalDecoders.removeValue(forKey: rect.streamId)
+                portalDecodedStreams.remove(rect.streamId)
+                portalActivationTokens.removeValue(forKey: rect.streamId)
+                // Keep `portalDecodeFailedStreams` latched for the full session lifetime so local
+                // hide or host `PRSP(true)` hide never resets `FAILED_REVOKE` back to pending (R46 M6).
+                portalConsecutiveDecodeErrors.removeValue(forKey: rect.streamId)
+                if activePortalRect?.streamId == rect.streamId {
+                    activePortalRect = nil
+                    shouldSetRect = .some(nil)
+                }
+                portalLock.unlock()
+                decoderToInvalidate?.invalidate()
+                if let nextRect = shouldSetRect {
+                    let expectedGen: UInt64? = rendererGeneration > 0 ? rendererGeneration : nil
+                    if !renderer.setPortalRect(nextRect, expectedRendererGeneration: expectedGen) {
+                        portalLock.lock()
+                        if activePortalSessionGeneration == sessionGeneration
+                            && portalRectGenerations[rect.streamId] == rectGeneration
+                            && activePortalRect == nil
+                        {
+                            activePortalRect = prevActive
+                        }
+                        portalLock.unlock()
+                        return false
+                    }
+                }
+                if !isFailed {
+                    portalLock.lock()
+                    let canResetToPending = activePortalSessionGeneration == sessionGeneration
+                        && !portalDecodeFailedStreams.contains(rect.streamId)
+                        && activePortalRect?.streamId != rect.streamId
+                    portalLock.unlock()
+                    if canResetToPending {
+                        notifyPortalDecodeState(
+                            streamId: rect.streamId,
+                            state: 0,
+                            expectedGeneration: sessionGeneration
+                        )
+                    }
+                }
+                return true
+            }
+            let accepted = !portalDecodeFailedStreams.contains(rect.streamId)
+                && activePortalRect?.streamId == rect.streamId
+                && activePortalRect == rect
+            portalLock.unlock()
+            return accepted
+        }
+        if rect.visible && portalDecodeFailedStreams.contains(rect.streamId) {
+            // Stream hit persistent decode failure (e.g., unsupported chroma profile): refuse
+            // visible layout so host never activates blind portal input routing (R42 #5, R43 H2).
+            portalLock.unlock()
+            return false
+        }
+        prevGen = portalRectGenerations[rect.streamId]
+        portalRectGenerations[rect.streamId] = rectGeneration
+        var isFailed = false
+        if rect.visible {
+            let switchingActiveStream = prevActive?.streamId != rect.streamId
+            if switchingActiveStream {
+                // R48 H4: Replacing one visible portal stream with another discards the previous
+                // stream's Metal surface and requires a fresh decode before either the displaced
+                // stream or the newly activated stream can become input-ready again.
+                if let displaced = prevActive, displaced.streamId != rect.streamId {
+                    portalDecodedStreams.remove(displaced.streamId)
+                    portalActivationTokens.removeValue(forKey: displaced.streamId)
+                    portalConsecutiveDecodeErrors.removeValue(forKey: displaced.streamId)
+                    displacedDecoderToInvalidate = portalDecoders.removeValue(forKey: displaced.streamId)
+                    if !portalDecodeFailedStreams.contains(displaced.streamId) {
+                        displacedStreamToReset = displaced.streamId
+                    }
+                }
+                portalDecodedStreams.remove(rect.streamId)
+                decoderToInvalidate = portalDecoders.removeValue(forKey: rect.streamId)
+                nextPortalActivationToken &+= 1
+                portalActivationTokens[rect.streamId] = nextPortalActivationToken
+                shouldResetOwnPending = true
+            }
+            activePortalRect = rect
+            appliedActive = rect
+            shouldSetRect = .some(rect)
+        } else {
+            isFailed = portalDecodeFailedStreams.contains(rect.streamId)
+            decoderToInvalidate = portalDecoders.removeValue(forKey: rect.streamId)
+            portalDecodedStreams.remove(rect.streamId)
+            portalActivationTokens.removeValue(forKey: rect.streamId)
+            // Keep `portalDecodeFailedStreams` latched for the full session lifetime so local hide
+            // or host `PRSP(true)` hide never resets `FAILED_REVOKE` back to pending (R46 M6).
+            portalConsecutiveDecodeErrors.removeValue(forKey: rect.streamId)
+            if activePortalRect?.streamId == rect.streamId {
+                activePortalRect = nil
+                appliedActive = nil
+                shouldSetRect = .some(nil)
+            }
+        }
+        portalLock.unlock()
+
+        displacedDecoderToInvalidate?.invalidate()
+        decoderToInvalidate?.invalidate()
+        if let nextRect = shouldSetRect {
+            let expectedGen: UInt64? = rendererGeneration > 0 ? rendererGeneration : nil
+            if !renderer.setPortalRect(nextRect, expectedRendererGeneration: expectedGen) {
+                portalLock.lock()
+                if activePortalSessionGeneration == sessionGeneration
+                    && portalRectGenerations[rect.streamId] == rectGeneration
+                {
+                    portalRectGenerations[rect.streamId] = prevGen
+                    if activePortalRect == appliedActive {
+                        activePortalRect = prevActive
+                    }
+                }
+                portalLock.unlock()
+                return false
+            }
+        }
+        if let displaced = displacedStreamToReset {
+            notifyPortalDecodeState(
+                streamId: displaced,
+                state: 0,
+                expectedGeneration: sessionGeneration
+            )
+        }
+        if shouldResetOwnPending {
+            notifyPortalDecodeState(
+                streamId: rect.streamId,
+                state: 0,
+                expectedGeneration: sessionGeneration
+            )
+        }
+        if !rect.visible && !isFailed {
+            portalLock.lock()
+            let canResetToPending = activePortalSessionGeneration == sessionGeneration
+                && !portalDecodeFailedStreams.contains(rect.streamId)
+                && activePortalRect?.streamId != rect.streamId
+            portalLock.unlock()
+            if canResetToPending {
+                notifyPortalDecodeState(
+                    streamId: rect.streamId,
+                    state: 0,
+                    expectedGeneration: sessionGeneration
+                )
+            }
+        }
+        // Accept visible layout immediately so Rust enables `MAGIC_PVID` video reception and
+        // `MAGIC_PKFR` recovery, while `portal_input_ready` defers `MAGIC_PRCA` until the first
+        // frame decodes cleanly (R43 H1).
+        return true
+    }
+
+    private func recordPortalDecodeSuccess(
+        streamId: UInt8,
+        sessionGeneration: UInt64,
+        expectedActivationToken: UInt64
+    ) {
+        var shouldNotifyReady = false
+        portalLock.lock()
+        guard activePortalSessionGeneration == sessionGeneration,
+              activePortalRect?.streamId == streamId,
+              activePortalRect?.visible == true,
+              portalActivationTokens[streamId] == expectedActivationToken,
+              !portalDecodeFailedStreams.contains(streamId)
+        else {
+            portalLock.unlock()
+            return
+        }
+        portalConsecutiveDecodeErrors[streamId] = 0
+        shouldNotifyReady = portalDecodedStreams.insert(streamId).inserted
+        portalLock.unlock()
+
+        if shouldNotifyReady {
+            notifyPortalDecodeState(
+                streamId: streamId,
+                state: 1,
+                expectedGeneration: sessionGeneration
+            )
+        }
+    }
+
+    private func recordPortalDecodeFailure(
+        streamId: UInt8,
+        sessionGeneration: UInt64,
+        rendererGeneration: UInt64
+    ) {
+        var decoderToInvalidate: PluggedInPortalDecoder?
+        var shouldClearRenderer = false
+        var shouldNotifyFailed = false
+        var shouldRequestKeyframe = false
+        portalLock.lock()
+        guard activePortalSessionGeneration == sessionGeneration,
+              activePortalRect?.streamId == streamId,
+              activePortalRect?.visible == true
+        else {
+            portalLock.unlock()
+            return
+        }
+        let failures = (portalConsecutiveDecodeErrors[streamId] ?? 0) + 1
+        portalConsecutiveDecodeErrors[streamId] = failures
+        if failures >= Self.maxConsecutivePortalDecodeErrors {
+            portalDecodeFailedStreams.insert(streamId)
+            portalDecodedStreams.remove(streamId)
+            portalActivationTokens.removeValue(forKey: streamId)
+            decoderToInvalidate = portalDecoders.removeValue(forKey: streamId)
+            if activePortalRect?.streamId == streamId {
+                activePortalRect = nil
+                shouldClearRenderer = true
+            }
+            shouldNotifyFailed = true
+        } else {
+            shouldRequestKeyframe = true
+        }
+        portalLock.unlock()
+
+        // Notify Rust FIRST so host input routing is revoked immediately before renderer cleanup
+        // and asynchronous VideoToolbox teardown (R44 H1).
+        if shouldNotifyFailed {
+            notifyPortalDecodeState(
+                streamId: streamId,
+                state: 2,
+                expectedGeneration: sessionGeneration
+            )
+        }
+        if shouldClearRenderer, let renderer {
+            let expectedGen: UInt64? = rendererGeneration > 0 ? rendererGeneration : nil
+            _ = renderer.setPortalRect(nil, expectedRendererGeneration: expectedGen)
+        }
+        // Tear down VideoToolbox off-thread so calling this from `VTDecompressionSessionDecodeFrame`'s
+        // async callback never deadlocks on `VTDecompressionSessionWaitForAsynchronousFrames` (R44 H1).
+        decoderToInvalidate?.invalidateAsync()
+        if shouldRequestKeyframe {
+            requestPortalKeyframe(
+                streamId: streamId,
+                streamGen: 0,
+                expectedGeneration: sessionGeneration
+            )
+        }
+    }
+
+    func handlePortalEncodedFrame(
+        streamId: UInt8,
+        frameId: UInt32,
+        width _: Int,
+        height _: Int,
+        isKeyframe _: Bool,
+        vps: Data?,
+        sps: Data?,
+        pps: Data?,
+        hvccData: Data,
+        sessionGeneration: UInt64,
+        rendererGeneration: UInt64
+    ) {
+        guard streamId >= 1,
+              streamId <= 15,
+              acceptsCallback(forGeneration: sessionGeneration),
+              let renderer
+        else {
+            return
+        }
+
+        portalLock.lock()
+        guard activePortalSessionGeneration == sessionGeneration,
+              activePortalRect?.streamId == streamId,
+              activePortalRect?.visible == true,
+              let activationToken = portalActivationTokens[streamId],
+              !portalDecodeFailedStreams.contains(streamId)
+        else {
+            portalLock.unlock()
+            return
+        }
+        var decoder = portalDecoders[streamId]
+        portalLock.unlock()
+
+        if decoder == nil {
+            let created: PluggedInPortalDecoder
+            do {
+                created = try PluggedInPortalDecoder(
+                    streamId: streamId,
+                    renderer: renderer,
+                    expectedRendererGeneration: rendererGeneration,
+                    onDecodedFrame: { [weak self] decodedStreamId, _ in
+                        self?.recordPortalDecodeSuccess(
+                            streamId: decodedStreamId,
+                            sessionGeneration: sessionGeneration,
+                            expectedActivationToken: activationToken
+                        )
+                    }
+                )
+            } catch {
+                recordPortalDecodeFailure(
+                    streamId: streamId,
+                    sessionGeneration: sessionGeneration,
+                    rendererGeneration: rendererGeneration
+                )
+                return
+            }
+            created.onDecodeError = { [weak self] errStreamId, _errFrameId, _status in
+                self?.recordPortalDecodeFailure(
+                    streamId: errStreamId,
+                    sessionGeneration: sessionGeneration,
+                    rendererGeneration: rendererGeneration
+                )
+            }
+            var discardCreated = false
+            portalLock.lock()
+            if activePortalSessionGeneration != sessionGeneration
+                || activePortalRect?.streamId != streamId
+                || activePortalRect?.visible != true
+                || portalDecodeFailedStreams.contains(streamId)
+            {
+                discardCreated = true
+            } else if let existing = portalDecoders[streamId] {
+                decoder = existing
+                discardCreated = true
+            } else {
+                portalDecoders[streamId] = created
+                decoder = created
+            }
+            portalLock.unlock()
+            if discardCreated {
+                created.invalidate()
+            }
+        }
+
+        guard let activeDecoder = decoder else { return }
+        do {
+            try activeDecoder.decodeAccessUnit(
+                hvccData,
+                frameId: frameId,
+                vps: vps,
+                sps: sps,
+                pps: pps
+            )
+        } catch {
+            recordPortalDecodeFailure(
+                streamId: streamId,
+                sessionGeneration: sessionGeneration,
+                rendererGeneration: rendererGeneration
+            )
+        }
+    }
+
+    func handleStaticTile(
+        frameId: UInt32,
+        streamGen: UInt32,
+        tileX: UInt16,
+        tileY: UInt16,
+        tileW: UInt16,
+        tileH: UInt16,
+        rgbaBytes: Data,
+        sessionGeneration: UInt64,
+        rendererGeneration: UInt64
+    ) {
+        guard acceptsCallback(forGeneration: sessionGeneration),
+              let renderer
+        else {
+            return
+        }
+        _ = renderer.applyStaticTilePatch(
+            PluggedInStaticTilePatch(
+                frameId: frameId,
+                streamGen: streamGen,
+                x: Int(tileX),
+                y: Int(tileY),
+                width: Int(tileW),
+                height: Int(tileH),
+                rgbaBytes: rgbaBytes
+            ),
+            expectedRendererGeneration: rendererGeneration
+        )
+    }
+
+    func requestPortalKeyframe(streamId: UInt8, streamGen: UInt32, expectedGeneration: UInt64) {
+        withActiveHandle(expectedGeneration: expectedGeneration) { handle in
+            _ = plugged_in_ios_request_portal_keyframe(handle, streamId, streamGen)
+        }
+    }
+
+    func notifyPortalDecodeState(streamId: UInt8, state: UInt8, expectedGeneration: UInt64) {
+        withActiveHandle(expectedGeneration: expectedGeneration) { handle in
+            plugged_in_ios_notify_portal_decode_state(handle, streamId, state)
+        }
     }
 
     func notifyFramePresented(

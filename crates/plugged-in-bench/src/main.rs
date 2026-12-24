@@ -9,6 +9,7 @@
 //!   plugged-in-bench transport-gate                       # W1-06 deterministic MTU/path/lifecycle sim gate
 
 mod analyze;
+mod chain_e2e;
 mod diagnose;
 mod kvm;
 mod kvm_e2e;
@@ -1974,6 +1975,17 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "chain-e2e" => match chain_e2e::run_chain_e2e_cli(&args[2..]) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Err(err) => {
+                eprintln!("chain-e2e failed: {err}");
+                std::process::exit(2);
+            }
+        },
         "pifs-load" => match pifs_bench::run_pifs_load_cli(&args[2..]) {
             Ok(code) => {
                 if code != 0 {
@@ -1988,7 +2000,7 @@ fn main() {
         other => {
             eprintln!("Unknown subcommand: {other}");
             eprintln!(
-                "Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|transport-gate|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|pifs-load|video-e2e|video-serve|video-send|suite]"
+                "Usage: plugged-in-bench [sim|tailscale|loopback|breakdown|udp-echo|wire-floor|serve|client|load|degrade|workloads|kvm-probe|kvm-recv|kvm-send|kvm-e2e|kvm-drive|kvm-border|diagnose|transport-gate|fuzz-netem|record-trace|replay-trace|export-dataset|analyze-trace|session-e2e|chain-e2e|pifs-load|video-e2e|video-serve|video-send|suite]"
             );
             std::process::exit(2);
         }

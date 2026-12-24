@@ -101,15 +101,131 @@ fragment float4 nv12Fragment(
 
     return float4(saturate(float3(r, g, b)), 1.0);
 }
+
+// Vertex shader projecting normalized dirty tile UVs onto `primaryQuadNdc` in one draw call.
+vertex VertexOut rgbTileAtlasVertex(
+    uint vertexID [[vertex_id]],
+    const device float2 *uvVertices [[buffer(0)]],
+    constant float4 &primaryQuadNdc [[buffer(1)]]
+) {
+    const float2 uv = uvVertices[vertexID];
+    VertexOut out;
+    out.position = float4(
+        mix(primaryQuadNdc.x, primaryQuadNdc.z, uv.x),
+        mix(primaryQuadNdc.w, primaryQuadNdc.y, uv.y),
+        0.0,
+        1.0
+    );
+    out.texCoord = uv;
+    return out;
+}
+
+// Lossless static RGB tile overlay sampled with nearest-neighbour filtering for crisp 1:1 text.
+fragment float4 rgbTileFragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> rgbaTex [[texture(0)]],
+    sampler nearestSampler [[sampler(0)]]
+) {
+    return rgbaTex.sample(nearestSampler, in.texCoord);
+}
 """
+
+/// Normalized rectangle describing a secondary Portal video overlay inside the primary frame.
+public struct PluggedInPortalRect: Equatable, Sendable {
+    public let streamId: UInt8
+    public let normX: Float
+    public let normY: Float
+    public let normW: Float
+    public let normH: Float
+    public let zOrder: Int32
+    public let visible: Bool
+
+    public init(
+        streamId: UInt8,
+        normX: Float,
+        normY: Float,
+        normW: Float,
+        normH: Float,
+        zOrder: Int32 = 0,
+        visible: Bool = true
+    ) {
+        self.streamId = streamId
+        self.normX = normX
+        self.normY = normY
+        self.normW = normW
+        self.normH = normH
+        self.zOrder = zOrder
+        self.visible = visible
+    }
+
+    public var isValid: Bool {
+        guard streamId >= 1, streamId <= 15,
+              normX.isFinite, normY.isFinite, normW.isFinite, normH.isFinite,
+              normX >= 0, normY >= 0
+        else {
+            return false
+        }
+        if !visible {
+            return true
+        }
+        return normW > 0
+            && normH > 0
+            && normX + normW <= Float(1.0001)
+            && normY + normH <= Float(1.0001)
+    }
+}
+
+/// Lossless RGBA8 static tile patch refined over a sub-rectangle of the retained primary frame.
+public struct PluggedInStaticTilePatch: Sendable {
+    public let frameId: UInt32
+    public let streamGen: UInt32
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+    public let rgbaBytes: Data
+
+    public init(
+        frameId: UInt32,
+        streamGen: UInt32 = 0,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        rgbaBytes: Data
+    ) {
+        self.frameId = frameId
+        self.streamGen = streamGen
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rgbaBytes = rgbaBytes
+    }
+
+    public var hasValidPayload: Bool {
+        guard x >= 0, y >= 0, width > 0, height > 0 else { return false }
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow else { return false }
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow else { return false }
+        return rgbaBytes.count == byteCount
+    }
+
+    func fits(inFrameWidth frameWidth: Int, height frameHeight: Int) -> Bool {
+        guard hasValidPayload, frameWidth > 0, frameHeight > 0 else { return false }
+        return x <= frameWidth && y <= frameHeight
+            && width <= frameWidth - x && height <= frameHeight - y
+    }
+}
 
 /// RAII wrapper keeping `IOSurfaceIncrementUseCount` balanced with `IOSurfaceDecrementUseCount`
 /// across retained static frames and in-flight GPU command buffers so VideoToolbox's buffer pool
 /// cannot overwrite a frame while a static zoom/pan/rotation redraw is reading it.
-final class UseCountedIOSurface: @unchecked Sendable {
-    let surface: IOSurfaceRef
+public final class UseCountedIOSurface: @unchecked Sendable {
+    public let surface: IOSurfaceRef
 
-    init(_ surface: IOSurfaceRef) {
+    public init(_ surface: IOSurfaceRef) {
         self.surface = surface
         IOSurfaceIncrementUseCount(surface)
     }
@@ -122,6 +238,7 @@ final class UseCountedIOSurface: @unchecked Sendable {
 /// Pending zero-copy decoded frame waiting for the dedicated Metal render queue.
 private struct PendingFrame {
     let frameId: UInt32
+    let streamGen: UInt32
     let width: Int
     let height: Int
     let surface: UseCountedIOSurface
@@ -131,6 +248,8 @@ private struct PendingFrame {
 
 /// Last successfully bound frame retained for zero-latency static redraws on pinch/pan/rotation.
 private struct RetainedFrame {
+    let frameId: UInt32
+    let streamGen: UInt32
     let width: Int
     let height: Int
     let surface: UseCountedIOSurface
@@ -139,6 +258,91 @@ private struct RetainedFrame {
     let colorParams: SIMD4<Float>
     let generation: UInt64
     let sessionGeneration: UInt64?
+}
+
+/// Pending zero-copy decoded Portal frame waiting for the dedicated Metal render queue.
+private struct PendingPortalFrame {
+    let streamId: UInt8
+    let frameId: UInt32
+    let width: Int
+    let height: Int
+    let surface: UseCountedIOSurface
+    let generation: UInt64
+    let visibilityGen: UInt64
+}
+
+/// Last successfully bound Portal frame retained for single-pass compositing over the primary frame.
+private struct RetainedPortalFrame {
+    let streamId: UInt8
+    let frameId: UInt32
+    let width: Int
+    let height: Int
+    let surface: UseCountedIOSurface
+    let yTex: MTLTexture
+    let uvTex: MTLTexture
+    let colorParams: SIMD4<Float>
+    let generation: UInt64
+    let visibilityGen: UInt64
+}
+
+/// Active dirty tile rectangle painted into the reusable full-frame `Rgba8Unorm` overlay atlas.
+private struct ActiveStaticTileRect: Equatable {
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let frameId: UInt32
+    let streamGen: UInt32
+    let generation: UInt64
+
+    func contains(_ other: ActiveStaticTileRect) -> Bool {
+        x <= other.x
+            && y <= other.y
+            && x + width >= other.x + other.width
+            && y + height >= other.y + other.height
+    }
+
+    func intersects(_ other: ActiveStaticTileRect) -> Bool {
+        x < other.x + other.width
+            && x + width > other.x
+            && y < other.y + other.height
+            && y + height > other.y
+    }
+}
+
+/// Queued lossless RGBA8 tile upload blitted onto `overlayTexture` inside the same
+/// `MTLCommandBuffer` before the render pass so CPU writes never race an in-flight GPU sample.
+private struct PendingTileUpload {
+    var uploadId: UInt64
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    var rgbaBytes: Data
+    let frameId: UInt32
+    let streamGen: UInt32
+    let generation: UInt64
+
+    func isCovered(by rect: ActiveStaticTileRect) -> Bool {
+        rect.x <= x
+            && rect.y <= y
+            && rect.x + rect.width >= x + width
+            && rect.y + rect.height >= y + height
+    }
+
+    func contains(_ rect: ActiveStaticTileRect) -> Bool {
+        x <= rect.x
+            && y <= rect.y
+            && x + width >= rect.x + rect.width
+            && y + height >= rect.y + rect.height
+    }
+
+    func intersects(_ rect: ActiveStaticTileRect) -> Bool {
+        x < rect.x + rect.width
+            && x + width > rect.x
+            && y < rect.y + rect.height
+            && y + height > rect.y
+    }
 }
 
 /// Pure NDC quad calculation exposed for unit testing.
@@ -171,17 +375,97 @@ func computeMetalQuadNdc(
     return SIMD4<Float>(x0, y0Bottom, x1, y1Top)
 }
 
+/// Pure helper mapping a normalized Portal sub-rect inside `primaryViewportRect` (respecting
+/// active zoom and pan) into Metal NDC `(x0, y0_bottom, x1, y1_top)`.
+func computePortalSubQuadNdc(
+    primaryViewportRect: CGRect,
+    portalRect: PluggedInPortalRect,
+    drawableWidth: Double,
+    drawableHeight: Double,
+    contentsScale: CGFloat
+) -> SIMD4<Float> {
+    guard portalRect.isValid, portalRect.visible,
+          drawableWidth > 0, drawableHeight > 0,
+          primaryViewportRect.width > 0, primaryViewportRect.height > 0,
+          contentsScale > 0
+    else {
+        return SIMD4<Float>(0, 0, 0, 0)
+    }
+    let x0Norm = Double(portalRect.normX)
+    let y0Norm = Double(portalRect.normY)
+    let x1Norm = min(1.0, x0Norm + Double(portalRect.normW))
+    let y1Norm = min(1.0, y0Norm + Double(portalRect.normH))
+    guard x1Norm > x0Norm, y1Norm > y0Norm else {
+        return SIMD4<Float>(0, 0, 0, 0)
+    }
+    let subRect = CGRect(
+        x: primaryViewportRect.minX + CGFloat(x0Norm) * primaryViewportRect.width,
+        y: primaryViewportRect.minY + CGFloat(y0Norm) * primaryViewportRect.height,
+        width: CGFloat(x1Norm - x0Norm) * primaryViewportRect.width,
+        height: CGFloat(y1Norm - y0Norm) * primaryViewportRect.height
+    )
+    return computeMetalQuadNdc(
+        drawableWidth: drawableWidth,
+        drawableHeight: drawableHeight,
+        viewportRect: subRect,
+        contentsScale: contentsScale
+    )
+}
+
+/// Pure helper mapping a pixel-space static tile rectangle inside the primary video frame through
+/// `primaryViewportRect` (respecting zoom and pan) into Metal NDC `(x0, y0_bottom, x1, y1_top)`.
+func computeTileSubQuadNdc(
+    primaryViewportRect: CGRect,
+    videoWidth: Int,
+    videoHeight: Int,
+    tileX: Int,
+    tileY: Int,
+    tileWidth: Int,
+    tileHeight: Int,
+    drawableWidth: Double,
+    drawableHeight: Double,
+    contentsScale: CGFloat
+) -> SIMD4<Float> {
+    guard videoWidth > 0, videoHeight > 0,
+          tileX >= 0, tileY >= 0, tileWidth > 0, tileHeight > 0,
+          tileX <= videoWidth, tileY <= videoHeight,
+          tileWidth <= videoWidth - tileX, tileHeight <= videoHeight - tileY,
+          drawableWidth > 0, drawableHeight > 0,
+          primaryViewportRect.width > 0, primaryViewportRect.height > 0,
+          contentsScale > 0
+    else {
+        return SIMD4<Float>(0, 0, 0, 0)
+    }
+    let vw = Double(videoWidth)
+    let vh = Double(videoHeight)
+    let subRect = CGRect(
+        x: primaryViewportRect.minX + CGFloat(Double(tileX) / vw) * primaryViewportRect.width,
+        y: primaryViewportRect.minY + CGFloat(Double(tileY) / vh) * primaryViewportRect.height,
+        width: CGFloat(Double(tileWidth) / vw) * primaryViewportRect.width,
+        height: CGFloat(Double(tileHeight) / vh) * primaryViewportRect.height
+    )
+    return computeMetalQuadNdc(
+        drawableWidth: drawableWidth,
+        drawableHeight: drawableHeight,
+        viewportRect: subRect,
+        contentsScale: contentsScale
+    )
+}
+
 /// Zero-copy `CAMetalLayer` renderer that binds VideoToolbox's `IOSurface` planes directly into
 /// Metal textures without any CPU pixel copy, supports zoomed/panned quad rendering and static
 /// redraws on idle hosts, and reports `CAMetalDrawable.presentedTime` only for fresh video frames.
 final class PluggedInMetalRenderer: @unchecked Sendable {
     private static let shaderCacheLock = NSLock()
     private static var shaderCache: [ObjectIdentifier: MTLLibrary] = [:]
+    private static let maxStaticTiles = 4096
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
+    private let rgbTilePipelineState: MTLRenderPipelineState
     private let samplerState: MTLSamplerState
+    private let nearestSamplerState: MTLSamplerState
     private let renderQueue = DispatchQueue(
         label: "dev.pluggedin.surface.metal",
         qos: .userInteractive
@@ -201,14 +485,37 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     private let lock = NSLock()
     private weak var metalLayer: CAMetalLayer?
     private var sessionGeneration: UInt64 = 0
+    private var retainedPrimaryFrameId: UInt32 = 0
+    private var retainedPrimaryStreamGen: UInt32 = 0
+    private var latestSubmittedPrimaryFrameId: UInt32 = 0
+    private var latestSubmittedPrimaryStreamGen: UInt32 = 0
     private var pendingFrame: PendingFrame?
     private var retainedFrame: RetainedFrame?
+    private var portalRect: PluggedInPortalRect?
+    private var portalVisibilityGenerations: [UInt8: UInt64] = [:]
+    private var nextPortalVisibilityGen: UInt64 = 1
+    private var pendingPortalFrames: [UInt8: PendingPortalFrame] = [:]
+    private var retainedPortalFrames: [UInt8: RetainedPortalFrame] = [:]
+    private var overlayTexture: MTLTexture?
+    private var overlayTextureWidth = 0
+    private var overlayTextureHeight = 0
+    private var activeTileRects: [ActiveStaticTileRect] = []
+    private var pendingTileUploads: [PendingTileUpload] = []
+    private var nextTileUploadId: UInt64 = 1
+    private var _failNextTileStagingForTesting = false
+    private var overlayVersion: UInt64 = 0
+    private var cachedTileVertexBuffer: MTLBuffer?
+    private var cachedTileVertexVersion: UInt64 = 0
+    private var cachedTileVertexCount = 0
     private var staticRedrawPending = false
     private var drainScheduled = false
     private var currentVideoSize: CGSize = .zero
     private var viewportRectOverride: CGRect?
     private var viewportContentsScale: CGFloat = 1.0
     private var lastSampleScaleRatio: Float?
+    private var lastRenderCompositedPortal = false
+    private var lastRenderTileCount = 0
+    private var lastRenderTileDrawCalls = 0
 
     /// Invoked asynchronously from `CAMetalDrawable.addPresentedHandler` for newly decoded frames
     /// only (never for static zoom/pan/rotation redraws).
@@ -231,6 +538,23 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     /// Testing hook invoked on `renderQueue` after texture binding and before re-checking
     /// `sessionGeneration` to retain/present a frame.
     var onBeforeRetainForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked on `renderQueue` after Portal texture binding and before re-checking
+    /// session generation, visibility, streamId, and visibility generation to retain the surface.
+    var onBeforeRetainPortalForTesting: ((UInt8) -> Void)?
+    /// Testing fault-injection flag causing the next tile staging buffer allocation to fail once.
+    var failNextTileStagingForTesting: Bool {
+        get {
+            lock.lock()
+            let value = _failNextTileStagingForTesting
+            lock.unlock()
+            return value
+        }
+        set {
+            lock.lock()
+            _failNextTileStagingForTesting = newValue
+            lock.unlock()
+        }
+    }
     /// Testing hook invoked inside `addScheduledHandler` right before re-checking
     /// `sessionGeneration` and calling `drawable.present()`.
     var onBeforeScheduledPresentForTesting: ((UInt64) -> Void)?
@@ -249,6 +573,69 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let hasRetained = retainedFrame != nil
         lock.unlock()
         return hasRetained
+    }
+
+    var hasRetainedPortalFrameForTesting: Bool {
+        lock.lock()
+        let hasPortal = !retainedPortalFrames.isEmpty
+        lock.unlock()
+        return hasPortal
+    }
+
+    func hasRetainedPortalFrameForTesting(streamId: UInt8) -> Bool {
+        lock.lock()
+        let hasPortal = retainedPortalFrames[streamId] != nil
+        lock.unlock()
+        return hasPortal
+    }
+
+    var hasActiveStaticTileOverlayForTesting: Bool {
+        lock.lock()
+        let hasTiles = !activeTileRects.isEmpty
+        lock.unlock()
+        return hasTiles
+    }
+
+    var activeStaticTileCountForTesting: Int {
+        lock.lock()
+        let count = activeTileRects.count
+        lock.unlock()
+        return count
+    }
+
+    var pendingTileUploadCountForTesting: Int {
+        lock.lock()
+        let count = pendingTileUploads.count
+        lock.unlock()
+        return count
+    }
+
+    var lastRenderCompositedPortalForTesting: Bool {
+        lock.lock()
+        let composited = lastRenderCompositedPortal
+        lock.unlock()
+        return composited
+    }
+
+    var lastRenderTileCountForTesting: Int {
+        lock.lock()
+        let count = lastRenderTileCount
+        lock.unlock()
+        return count
+    }
+
+    var lastRenderTileDrawCallsForTesting: Int {
+        lock.lock()
+        let count = lastRenderTileDrawCalls
+        lock.unlock()
+        return count
+    }
+
+    func hasPendingPortalFrameForTesting(streamId: UInt8) -> Bool {
+        lock.lock()
+        let hasPending = pendingPortalFrames[streamId] != nil
+        lock.unlock()
+        return hasPending
     }
 
     var currentContentsScaleForTesting: CGFloat {
@@ -275,6 +662,31 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     func waitForIdleForTesting() {
         renderQueue.sync {}
         presentedQueue.sync {}
+    }
+
+    private func allocatePortalVisibilityGenLocked() -> UInt64 {
+        let gen = nextPortalVisibilityGen
+        nextPortalVisibilityGen &+= 1
+        if nextPortalVisibilityGen == 0 {
+            nextPortalVisibilityGen = 1
+        }
+        return gen
+    }
+
+    private func bumpPortalVisibilityGenLocked(for streamId: UInt8) {
+        portalVisibilityGenerations[streamId] = allocatePortalVisibilityGenLocked()
+    }
+
+    private func bumpAllPortalVisibilityGenerationsLocked() {
+        var affected = Set(portalVisibilityGenerations.keys)
+        affected.formUnion(pendingPortalFrames.keys)
+        affected.formUnion(retainedPortalFrames.keys)
+        if let activeStreamId = portalRect?.streamId {
+            affected.insert(activeStreamId)
+        }
+        for streamId in affected {
+            bumpPortalVisibilityGenLocked(for: streamId)
+        }
     }
 
     private func isCurrentGeneration(_ generation: UInt64) -> Bool {
@@ -339,7 +751,9 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
               let commandQueue = device.makeCommandQueue(),
               let library = Self.makeShaderLibrary(device: device),
               let vertexFn = library.makeFunction(name: "nv12Vertex"),
-              let fragmentFn = library.makeFunction(name: "nv12Fragment")
+              let fragmentFn = library.makeFunction(name: "nv12Fragment"),
+              let rgbTileVertexFn = library.makeFunction(name: "rgbTileAtlasVertex"),
+              let rgbTileFragmentFn = library.makeFunction(name: "rgbTileFragment")
         else {
             return nil
         }
@@ -349,7 +763,15 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         pipelineDesc.fragmentFunction = fragmentFn
         pipelineDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
 
-        guard let pipelineState = try? device.makeRenderPipelineState(descriptor: pipelineDesc) else {
+        let rgbTilePipelineDesc = MTLRenderPipelineDescriptor()
+        rgbTilePipelineDesc.vertexFunction = rgbTileVertexFn
+        rgbTilePipelineDesc.fragmentFunction = rgbTileFragmentFn
+        rgbTilePipelineDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        rgbTilePipelineDesc.colorAttachments[0].isBlendingEnabled = false
+
+        guard let pipelineState = try? device.makeRenderPipelineState(descriptor: pipelineDesc),
+              let rgbTilePipelineState = try? device.makeRenderPipelineState(descriptor: rgbTilePipelineDesc)
+        else {
             return nil
         }
 
@@ -358,14 +780,25 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         samplerDesc.magFilter = .linear
         samplerDesc.sAddressMode = .clampToEdge
         samplerDesc.tAddressMode = .clampToEdge
-        guard let samplerState = device.makeSamplerState(descriptor: samplerDesc) else {
+
+        let nearestSamplerDesc = MTLSamplerDescriptor()
+        nearestSamplerDesc.minFilter = .nearest
+        nearestSamplerDesc.magFilter = .nearest
+        nearestSamplerDesc.sAddressMode = .clampToEdge
+        nearestSamplerDesc.tAddressMode = .clampToEdge
+
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDesc),
+              let nearestSamplerState = device.makeSamplerState(descriptor: nearestSamplerDesc)
+        else {
             return nil
         }
 
         self.device = device
         self.commandQueue = commandQueue
         self.pipelineState = pipelineState
+        self.rgbTilePipelineState = rgbTilePipelineState
         self.samplerState = samplerState
+        self.nearestSamplerState = nearestSamplerState
     }
 
     func attach(layer: CAMetalLayer) {
@@ -380,17 +813,38 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         layer.allowsNextDrawableTimeout = true
 
         lock.lock()
+        var droppedPrimary: (PendingFrame?, RetainedFrame?) = (nil, nil)
         if self.metalLayer !== layer {
-            // Do not advance `sessionGeneration` here: SwiftUI may recreate the Metal view
-            // mid-session while a live session's callback context holds its `rendererGeneration`.
-            // Session boundaries advance `sessionGeneration` via `clearRetainedFrame()`.
+            // Do not advance `sessionGeneration` or clear Portal state here: SwiftUI may recreate
+            // the Metal view mid-session while a live session's callback context holds its
+            // `rendererGeneration` and static portals do not resend frames. Portal
+            // `UseCountedIOSurface` and Metal textures are owned by `self.device`, not the
+            // replaced `CAMetalLayer`; real session boundaries advance `sessionGeneration` and
+            // clear Portal state via `clearRetainedFrame()`.
+            droppedPrimary = (pendingFrame, retainedFrame)
             retainedFrame = nil
             pendingFrame = nil
+            retainedPrimaryFrameId = 0
+            retainedPrimaryStreamGen = 0
+            latestSubmittedPrimaryFrameId = 0
+            latestSubmittedPrimaryStreamGen = 0
+            overlayTexture = nil
+            overlayTextureWidth = 0
+            overlayTextureHeight = 0
+            activeTileRects.removeAll()
+            pendingTileUploads.removeAll()
+            overlayVersion &+= 1
+            cachedTileVertexBuffer = nil
+            cachedTileVertexCount = 0
             staticRedrawPending = false
             currentVideoSize = .zero
+            lastRenderCompositedPortal = false
+            lastRenderTileCount = 0
+            lastRenderTileDrawCalls = 0
             self.metalLayer = layer
         }
         lock.unlock()
+        withExtendedLifetime(droppedPrimary) {}
     }
 
     /// Update the viewport transform produced by Rust `ViewportTouchEngine` and schedule a
@@ -465,8 +919,441 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
     }
 
-    /// Clear the retained static frame and advance `sessionGeneration` so any in-flight frame
-    /// bind or presentation callback from the previous session is discarded.
+    /// Update the active Portal overlay rectangle. Passing `nil` or a rect with `visible == false`
+    /// removes the overlay immediately on the next coalesced static redraw. When hiding a stream,
+    /// both its pending and retained `UseCountedIOSurface` references are released immediately
+    /// outside the lock. Invalid non-nil rects or mismatched `expectedRendererGeneration` are
+    /// rejected without disturbing existing state.
+    @discardableResult
+    func setPortalRect(
+        _ rect: PluggedInPortalRect?,
+        expectedRendererGeneration: UInt64? = nil
+    ) -> Bool {
+        if let rect, !rect.isValid {
+            return false
+        }
+        lock.lock()
+        if let expectedRendererGeneration, expectedRendererGeneration != sessionGeneration {
+            lock.unlock()
+            return false
+        }
+        let previous = portalRect
+        var droppedPending: [PendingPortalFrame] = []
+        var droppedRetained: [RetainedPortalFrame] = []
+        if let rect {
+            if !rect.visible {
+                bumpPortalVisibilityGenLocked(for: rect.streamId)
+                if let p = pendingPortalFrames.removeValue(forKey: rect.streamId) {
+                    droppedPending.append(p)
+                }
+                if let r = retainedPortalFrames.removeValue(forKey: rect.streamId) {
+                    droppedRetained.append(r)
+                }
+                if portalRect?.streamId == rect.streamId {
+                    portalRect = rect
+                }
+            } else {
+                if let prev = previous, prev.streamId != rect.streamId {
+                    bumpPortalVisibilityGenLocked(for: prev.streamId)
+                    if let p = pendingPortalFrames.removeValue(forKey: prev.streamId) {
+                        droppedPending.append(p)
+                    }
+                    if let r = retainedPortalFrames.removeValue(forKey: prev.streamId) {
+                        droppedRetained.append(r)
+                    }
+                }
+                if previous == nil || previous?.visible != true || previous?.streamId != rect.streamId {
+                    bumpPortalVisibilityGenLocked(for: rect.streamId)
+                }
+                portalRect = rect
+            }
+        } else {
+            bumpAllPortalVisibilityGenerationsLocked()
+            droppedPending = Array(pendingPortalFrames.values)
+            droppedRetained = Array(retainedPortalFrames.values)
+            pendingPortalFrames.removeAll()
+            retainedPortalFrames.removeAll()
+            portalRect = nil
+        }
+        let changed = previous != portalRect
+            || !droppedPending.isEmpty
+            || !droppedRetained.isEmpty
+        let hasRetained = retainedFrame != nil
+        var shouldSchedule = false
+        if changed && hasRetained {
+            staticRedrawPending = true
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+        // Release use-counted surfaces outside `lock`.
+        withExtendedLifetime(droppedPending) {}
+        withExtendedLifetime(droppedRetained) {}
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+        return true
+    }
+
+    /// Enqueue a zero-copy Portal `IOSurface` using latest-frame-wins coalescing per `streamId`.
+    /// Never blocks the decode thread and never inflates primary `onFramePresented` telemetry.
+    func enqueuePortalFrame(
+        streamId: UInt8,
+        frameId: UInt32,
+        width: Int,
+        height: Int,
+        iosurface: IOSurfaceRef,
+        expectedRendererGeneration: UInt64? = nil
+    ) {
+        guard streamId >= 1, streamId <= 15, width >= 2, height >= 2 else { return }
+        let counted = UseCountedIOSurface(iosurface)
+
+        lock.lock()
+        if let expectedRendererGeneration, expectedRendererGeneration != sessionGeneration {
+            lock.unlock()
+            withExtendedLifetime(counted) {}
+            return
+        }
+        guard portalRect?.visible == true, portalRect?.streamId == streamId,
+              let visibilityGen = portalVisibilityGenerations[streamId], visibilityGen != 0
+        else {
+            lock.unlock()
+            withExtendedLifetime(counted) {}
+            return
+        }
+        let gen = sessionGeneration
+        let overwritten = pendingPortalFrames.updateValue(
+            PendingPortalFrame(
+                streamId: streamId,
+                frameId: frameId,
+                width: width,
+                height: height,
+                surface: counted,
+                generation: gen,
+                visibilityGen: visibilityGen
+            ),
+            forKey: streamId
+        )
+        let shouldRedraw = retainedFrame != nil
+        var shouldSchedule = false
+        if shouldRedraw {
+            staticRedrawPending = true
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+        // Release any superseded surface outside `lock`.
+        withExtendedLifetime(overwritten) {}
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+    }
+
+    /// Clear all pending and retained Portal surfaces and schedule a redraw if a visible portal
+    /// was active over a retained primary frame.
+    func clearPortalFrames() {
+        lock.lock()
+        bumpAllPortalVisibilityGenerationsLocked()
+        let oldPending = pendingPortalFrames
+        let oldRetained = retainedPortalFrames
+        pendingPortalFrames.removeAll()
+        retainedPortalFrames.removeAll()
+        let shouldRedraw = retainedFrame != nil && portalRect?.visible == true
+        var shouldSchedule = false
+        if shouldRedraw {
+            staticRedrawPending = true
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+        // Release use-counted surfaces outside `lock`.
+        withExtendedLifetime(oldPending) {}
+        withExtendedLifetime(oldRetained) {}
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+    }
+
+    /// Upload a lossless RGBA8 static tile patch into the lazy full-frame `Rgba8Unorm` overlay
+    /// atlas and schedule a coalesced single-pass static redraw. Returns `false` if generation,
+    /// primary frame/streamGen identity, payload size, or bounds validation fails.
+    @discardableResult
+    func applyStaticTilePatch(
+        _ patch: PluggedInStaticTilePatch,
+        expectedRendererGeneration: UInt64? = nil
+    ) -> Bool {
+        guard patch.hasValidPayload else { return false }
+
+        lock.lock()
+        let gen = sessionGeneration
+        if let expectedRendererGeneration, expectedRendererGeneration != gen {
+            lock.unlock()
+            return false
+        }
+        guard let retained = retainedFrame,
+              retained.generation == gen,
+              patch.fits(inFrameWidth: retained.width, height: retained.height)
+        else {
+            lock.unlock()
+            return false
+        }
+        if latestSubmittedPrimaryFrameId != 0 {
+            guard patch.frameId != 0,
+                  patch.frameId == latestSubmittedPrimaryFrameId,
+                  patch.frameId >= retainedPrimaryFrameId,
+                  patch.streamGen == latestSubmittedPrimaryStreamGen
+            else {
+                lock.unlock()
+                return false
+            }
+        }
+        let targetWidth = retained.width
+        let targetHeight = retained.height
+        let needsAtlasAlloc = (overlayTexture == nil
+            || overlayTextureWidth != targetWidth
+            || overlayTextureHeight != targetHeight)
+        lock.unlock()
+
+        var newlyAllocatedTexture: MTLTexture?
+        if needsAtlasAlloc {
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: targetWidth,
+                height: targetHeight,
+                mipmapped: false
+            )
+            texDesc.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: texDesc) else {
+                return false
+            }
+            newlyAllocatedTexture = texture
+        }
+
+        let newRect = ActiveStaticTileRect(
+            x: patch.x,
+            y: patch.y,
+            width: patch.width,
+            height: patch.height,
+            frameId: patch.frameId,
+            streamGen: patch.streamGen,
+            generation: gen
+        )
+
+        lock.lock()
+        // Re-check generation, frame identity, and bounds under lock so a clear, resize, or newer
+        // frame racing lazy atlas allocation drops this patch cleanly without mutating the atlas.
+        guard sessionGeneration == gen,
+              let currentRetained = retainedFrame,
+              currentRetained.generation == gen,
+              currentRetained.width == targetWidth,
+              currentRetained.height == targetHeight,
+              patch.fits(inFrameWidth: currentRetained.width, height: currentRetained.height)
+        else {
+            lock.unlock()
+            return false
+        }
+        if latestSubmittedPrimaryFrameId != 0 {
+            guard patch.frameId != 0,
+                  patch.frameId == latestSubmittedPrimaryFrameId,
+                  patch.frameId >= retainedPrimaryFrameId,
+                  patch.streamGen == latestSubmittedPrimaryStreamGen
+            else {
+                lock.unlock()
+                return false
+            }
+        }
+        if overlayTexture == nil
+            || overlayTextureWidth != targetWidth
+            || overlayTextureHeight != targetHeight
+        {
+            guard let tex = newlyAllocatedTexture else {
+                lock.unlock()
+                return false
+            }
+            overlayTexture = tex
+            overlayTextureWidth = targetWidth
+            overlayTextureHeight = targetHeight
+            activeTileRects.removeAll(keepingCapacity: true)
+            pendingTileUploads.removeAll(keepingCapacity: true)
+            overlayVersion &+= 1
+            cachedTileVertexBuffer = nil
+            cachedTileVertexCount = 0
+        }
+        guard overlayTexture != nil else {
+            lock.unlock()
+            return false
+        }
+
+        // Queue pixel data for GPU-ordered MTLBlitCommandEncoder upload inside the next render
+        // command buffer rather than mutating the atlas from the CPU while a GPU pass may read it.
+        pendingTileUploads.removeAll { existing in
+            existing.generation != gen || existing.isCovered(by: newRect)
+        }
+        let uploadId = nextTileUploadId
+        nextTileUploadId &+= 1
+        if nextTileUploadId == 0 {
+            nextTileUploadId = 1
+        }
+        var compositedInPlace = false
+        for idx in stride(from: pendingTileUploads.count - 1, through: 0, by: -1) {
+            let matchesIdentity = pendingTileUploads[idx].generation == gen
+                && pendingTileUploads[idx].frameId == patch.frameId
+                && pendingTileUploads[idx].streamGen == patch.streamGen
+            guard matchesIdentity else { continue }
+            if pendingTileUploads[idx].contains(newRect) {
+                let ex = pendingTileUploads[idx].x
+                let ey = pendingTileUploads[idx].y
+                let ew = pendingTileUploads[idx].width
+                let eh = pendingTileUploads[idx].height
+                let expectedDstBytes = ew * eh * 4
+                let srcRowBytes = patch.width * 4
+                let dx = patch.x - ex
+                let dy = patch.y - ey
+                patch.rgbaBytes.withUnsafeBytes { srcRaw in
+                    guard let srcBase = srcRaw.baseAddress,
+                          srcRaw.count == srcRowBytes * patch.height
+                    else {
+                        return
+                    }
+                    pendingTileUploads[idx].rgbaBytes.withUnsafeMutableBytes { dstRaw in
+                        guard let dstBase = dstRaw.baseAddress,
+                              dstRaw.count == expectedDstBytes
+                        else {
+                            return
+                        }
+                        for row in 0..<patch.height {
+                            let srcPtr = srcBase.advanced(by: row * srcRowBytes)
+                            let dstPtr = dstBase.advanced(by: ((dy + row) * ew + dx) * 4)
+                            memcpy(dstPtr, srcPtr, srcRowBytes)
+                        }
+                    }
+                }
+                pendingTileUploads[idx].uploadId = uploadId
+                compositedInPlace = true
+                break
+            }
+            if pendingTileUploads[idx].intersects(newRect) {
+                // Preserve painter's order when a newer pending upload partially overlaps `newRect`.
+                break
+            }
+        }
+        if !compositedInPlace {
+            if pendingTileUploads.count >= Self.maxStaticTiles {
+                let evicted = pendingTileUploads.removeFirst()
+                let evictedRect = ActiveStaticTileRect(
+                    x: evicted.x,
+                    y: evicted.y,
+                    width: evicted.width,
+                    height: evicted.height,
+                    frameId: evicted.frameId,
+                    streamGen: evicted.streamGen,
+                    generation: evicted.generation
+                )
+                let beforeCount = activeTileRects.count
+                activeTileRects.removeAll { existing in
+                    existing.generation == evictedRect.generation
+                        && existing.frameId == evictedRect.frameId
+                        && existing.streamGen == evictedRect.streamGen
+                        && existing.intersects(evictedRect)
+                }
+                if activeTileRects.count != beforeCount {
+                    overlayVersion &+= 1
+                    cachedTileVertexBuffer = nil
+                    cachedTileVertexCount = 0
+                }
+            }
+            pendingTileUploads.append(PendingTileUpload(
+                uploadId: uploadId,
+                x: patch.x,
+                y: patch.y,
+                width: patch.width,
+                height: patch.height,
+                rgbaBytes: patch.rgbaBytes,
+                frameId: patch.frameId,
+                streamGen: patch.streamGen,
+                generation: gen
+            ))
+        }
+
+        let alreadyCovered = activeTileRects.contains { existing in
+            existing.frameId == newRect.frameId
+                && existing.streamGen == newRect.streamGen
+                && existing.generation == newRect.generation
+                && existing.contains(newRect)
+        }
+        if !alreadyCovered {
+            // Preserve strict FIFO insertion order after removing any covered earlier quads.
+            activeTileRects.removeAll { existing in
+                newRect.contains(existing)
+            }
+            if activeTileRects.count >= Self.maxStaticTiles {
+                activeTileRects.removeFirst()
+            }
+            activeTileRects.append(newRect)
+            overlayVersion &+= 1
+            cachedTileVertexBuffer = nil
+            cachedTileVertexCount = 0
+        }
+        staticRedrawPending = true
+        let shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+        return true
+    }
+
+    /// Clear all active lossless static RGB tile overlays and schedule a coalesced redraw if a
+    /// retained primary frame exists. Retains the atlas backing texture for fast reuse.
+    func clearStaticTileOverlay() {
+        lock.lock()
+        let hadTiles = !activeTileRects.isEmpty || !pendingTileUploads.isEmpty
+        activeTileRects.removeAll(keepingCapacity: true)
+        pendingTileUploads.removeAll(keepingCapacity: true)
+        overlayVersion &+= 1
+        cachedTileVertexBuffer = nil
+        cachedTileVertexCount = 0
+        var shouldSchedule = false
+        if hadTiles && retainedFrame != nil {
+            staticRedrawPending = true
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            renderQueue.async { [weak self] in
+                self?.drainPendingWork()
+            }
+        }
+    }
+
+    /// Clear the retained static frame, Portal frames, and static RGB tile overlay, and advance
+    /// `sessionGeneration` so any in-flight bind or presentation callback from the previous session
+    /// is discarded.
     @discardableResult
     func clearRetainedFrame() -> UInt64 {
         presentLock.lock()
@@ -474,23 +1361,53 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         lock.lock()
         sessionGeneration &+= 1
         let nextGeneration = sessionGeneration
+        bumpAllPortalVisibilityGenerationsLocked()
+        let oldPending = pendingFrame
+        let oldRetained = retainedFrame
+        let oldPendingPortals = pendingPortalFrames
+        let oldRetainedPortals = retainedPortalFrames
+        let oldOverlayTexture = overlayTexture
+        let oldTileVertexBuffer = cachedTileVertexBuffer
         retainedFrame = nil
         pendingFrame = nil
+        retainedPrimaryFrameId = 0
+        retainedPrimaryStreamGen = 0
+        latestSubmittedPrimaryFrameId = 0
+        latestSubmittedPrimaryStreamGen = 0
+        portalRect = nil
+        pendingPortalFrames.removeAll()
+        retainedPortalFrames.removeAll()
+        overlayTexture = nil
+        overlayTextureWidth = 0
+        overlayTextureHeight = 0
+        activeTileRects.removeAll()
+        pendingTileUploads.removeAll()
+        overlayVersion &+= 1
+        cachedTileVertexBuffer = nil
+        cachedTileVertexCount = 0
         staticRedrawPending = false
         currentVideoSize = .zero
+        lastRenderCompositedPortal = false
+        lastRenderTileCount = 0
+        lastRenderTileDrawCalls = 0
         lock.unlock()
+        // Release all use-counted surfaces and GPU buffers outside `lock`.
+        _ = (oldPending, oldRetained, oldPendingPortals, oldRetainedPortals, oldOverlayTexture, oldTileVertexBuffer)
         return nextGeneration
     }
 
     /// Enqueue a newly decoded `IOSurface` (already retained by caller) using latest-frame-wins
     /// coalescing so the Rust decode thread never blocks on GPU drawable availability.
+    /// Automatically clears active static RGB tile rects in O(1) while retaining the atlas
+    /// texture for instant reuse on the next settle (dropping it only when dimensions change).
     func enqueueFrame(
         frameId: UInt32,
         width: Int,
         height: Int,
         iosurface: IOSurfaceRef,
         sessionGeneration externalSessionGeneration: UInt64? = nil,
-        expectedRendererGeneration: UInt64? = nil
+        expectedRendererGeneration: UInt64? = nil,
+        streamGen: UInt32 = 0
     ) {
         let counted = UseCountedIOSurface(iosurface)
         let newSize = CGSize(width: width, height: height)
@@ -504,12 +1421,31 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let overwrittenFrame = pendingFrame
         pendingFrame = PendingFrame(
             frameId: frameId,
+            streamGen: streamGen,
             width: width,
             height: height,
             surface: counted,
             generation: gen,
             sessionGeneration: externalSessionGeneration
         )
+        latestSubmittedPrimaryFrameId = frameId
+        latestSubmittedPrimaryStreamGen = streamGen
+        // Automatically invalidate static lossless tile rects in O(1) on every new motion frame,
+        // retaining the backing atlas texture unless dimensions changed.
+        if !activeTileRects.isEmpty || !pendingTileUploads.isEmpty {
+            activeTileRects.removeAll(keepingCapacity: true)
+            pendingTileUploads.removeAll(keepingCapacity: true)
+            overlayVersion &+= 1
+            cachedTileVertexBuffer = nil
+            cachedTileVertexCount = 0
+        }
+        var droppedOverlayTexture: MTLTexture?
+        if overlayTexture != nil && (overlayTextureWidth != width || overlayTextureHeight != height) {
+            droppedOverlayTexture = overlayTexture
+            overlayTexture = nil
+            overlayTextureWidth = 0
+            overlayTextureHeight = 0
+        }
         let sizeChanged = currentVideoSize != newSize
         currentVideoSize = newSize
         let shouldSchedule = !drainScheduled
@@ -517,6 +1453,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             drainScheduled = true
         }
         lock.unlock()
+        _ = droppedOverlayTexture
 
         if let overwrittenFrame {
             emitFrameOverwritten(
@@ -578,7 +1515,19 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             let currentGen = sessionGeneration
             let nextFrame = pendingFrame
             pendingFrame = nil
-            let shouldRedrawStatic = (nextFrame == nil) && staticRedrawPending
+            let activePortalRect = portalRect
+            var nextPortalFrame: PendingPortalFrame?
+            var droppedStalePortal: PendingPortalFrame?
+            if let rect = activePortalRect, rect.visible {
+                if let candidate = pendingPortalFrames.removeValue(forKey: rect.streamId) {
+                    if candidate.visibilityGen == portalVisibilityGenerations[rect.streamId] {
+                        nextPortalFrame = candidate
+                    } else {
+                        droppedStalePortal = candidate
+                    }
+                }
+            }
+            let shouldRedrawStatic = (nextFrame == nil) && (staticRedrawPending || nextPortalFrame != nil)
             if nextFrame != nil || shouldRedrawStatic {
                 staticRedrawPending = false
             }
@@ -587,14 +1536,65 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             let overrideRect = viewportRectOverride
             let contentsScale = viewportContentsScale
             let beforeRetainHook = onBeforeRetainForTesting
+            let beforeRetainPortalHook = onBeforeRetainPortalForTesting
             if nextFrame == nil && !shouldRedrawStatic {
                 drainScheduled = false
                 lock.unlock()
+                withExtendedLifetime(droppedStalePortal) {}
                 return
             }
             lock.unlock()
+            withExtendedLifetime(droppedStalePortal) {}
+
+            // Bind any pending Portal frame for the visible stream BEFORE checking `metalLayer`,
+            // because `bindTextures(surface:width:height:)` depends only on `self.device`, not
+            // `layer`. Retaining the portal textures here ensures static portal frames drained
+            // while `metalLayer == nil` (before `attach(layer:)` or during layer replacement) are
+            // never dropped and composite immediately once a layer and primary frame arrive.
+            if let portalFrame = nextPortalFrame, portalFrame.generation == currentGen {
+                if let boundPortal = bindTextures(
+                    surface: portalFrame.surface,
+                    width: portalFrame.width,
+                    height: portalFrame.height
+                ) {
+                    beforeRetainPortalHook?(portalFrame.streamId)
+                    let retainedPortal = RetainedPortalFrame(
+                        streamId: portalFrame.streamId,
+                        frameId: portalFrame.frameId,
+                        width: portalFrame.width,
+                        height: portalFrame.height,
+                        surface: portalFrame.surface,
+                        yTex: boundPortal.yTex,
+                        uvTex: boundPortal.uvTex,
+                        colorParams: boundPortal.colorParams,
+                        generation: portalFrame.generation,
+                        visibilityGen: portalFrame.visibilityGen
+                    )
+                    lock.lock()
+                    let oldPortal: RetainedPortalFrame?
+                    let discardedPortal: RetainedPortalFrame?
+                    if sessionGeneration == portalFrame.generation,
+                       portalRect?.visible == true,
+                       portalRect?.streamId == portalFrame.streamId,
+                       portalVisibilityGenerations[portalFrame.streamId] == portalFrame.visibilityGen
+                    {
+                        oldPortal = retainedPortalFrames.updateValue(
+                            retainedPortal,
+                            forKey: portalFrame.streamId
+                        )
+                        discardedPortal = nil
+                    } else {
+                        oldPortal = nil
+                        discardedPortal = retainedPortal
+                    }
+                    lock.unlock()
+                    withExtendedLifetime(oldPortal) {}
+                    withExtendedLifetime(discardedPortal) {}
+                }
+            }
 
             guard let layer else { continue }
+
             if let frame = nextFrame {
                 guard frame.generation == currentGen else {
                     continue
@@ -608,11 +1608,13 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                         continue
                     }
                     retainedFrame = bound
+                    retainedPrimaryFrameId = frame.frameId
+                    retainedPrimaryStreamGen = frame.streamGen
                     let latestOverrideRect = viewportRectOverride
                     let latestContentsScale = viewportContentsScale
                     lock.unlock()
 
-                    render(
+                    let needsDeferredRetry = render(
                         retained: bound,
                         frameId: frame.frameId,
                         isStaticRedraw: false,
@@ -620,6 +1622,10 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                         overrideRect: latestOverrideRect,
                         contentsScale: latestContentsScale
                     )
+                    if needsDeferredRetry {
+                        scheduleDeferredTileRetry(forGeneration: frame.generation)
+                        return
+                    }
                 } else {
                     if isCurrentGeneration(frame.generation) {
                         emitFrameOverwritten(
@@ -632,7 +1638,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                 guard bound.generation == currentGen else {
                     continue
                 }
-                render(
+                let needsDeferredRetry = render(
                     retained: bound,
                     frameId: 0,
                     isStaticRedraw: true,
@@ -640,14 +1646,41 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                     overrideRect: overrideRect,
                     contentsScale: contentsScale
                 )
+                if needsDeferredRetry {
+                    scheduleDeferredTileRetry(forGeneration: bound.generation)
+                    return
+                }
             }
         }
     }
 
-    private func bindTextures(for frame: PendingFrame) -> RetainedFrame? {
-        guard frame.width >= 2, frame.height >= 2 else { return nil }
+    private func scheduleDeferredTileRetry(forGeneration generation: UInt64) {
+        lock.lock()
+        drainScheduled = false
+        let shouldRetry = staticRedrawPending && sessionGeneration == generation
+        lock.unlock()
+        guard shouldRetry else { return }
+        renderQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.staticRedrawPending, !self.drainScheduled else {
+                self.lock.unlock()
+                return
+            }
+            self.drainScheduled = true
+            self.lock.unlock()
+            self.drainPendingWork()
+        }
+    }
 
-        let osType = IOSurfaceGetPixelFormat(frame.surface.surface)
+    private func bindTextures(
+        surface: UseCountedIOSurface,
+        width: Int,
+        height: Int
+    ) -> (yTex: MTLTexture, uvTex: MTLTexture, colorParams: SIMD4<Float>)? {
+        guard width >= 2, height >= 2 else { return nil }
+
+        let osType = IOSurfaceGetPixelFormat(surface.surface)
         let is10Bit: Bool
         let uvWidthDiv: Int
         let uvHeightDiv: Int
@@ -697,114 +1730,245 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
         let yDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: is10Bit ? .r16Unorm : .r8Unorm,
-            width: frame.width,
-            height: frame.height,
+            width: width,
+            height: height,
             mipmapped: false
         )
         yDesc.usage = .shaderRead
 
         let uvDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: is10Bit ? .rg16Unorm : .rg8Unorm,
-            width: max(1, frame.width / uvWidthDiv),
-            height: max(1, frame.height / uvHeightDiv),
+            width: max(1, width / uvWidthDiv),
+            height: max(1, height / uvHeightDiv),
             mipmapped: false
         )
         uvDesc.usage = .shaderRead
 
-        guard let yTex = device.makeTexture(descriptor: yDesc, iosurface: frame.surface.surface, plane: 0),
-              let uvTex = device.makeTexture(descriptor: uvDesc, iosurface: frame.surface.surface, plane: 1)
+        guard let yTex = device.makeTexture(descriptor: yDesc, iosurface: surface.surface, plane: 0),
+              let uvTex = device.makeTexture(descriptor: uvDesc, iosurface: surface.surface, plane: 1)
         else {
             return nil
         }
 
+        return (yTex, uvTex, colorParams)
+    }
+
+    private func bindTextures(for frame: PendingFrame) -> RetainedFrame? {
+        guard let bound = bindTextures(surface: frame.surface, width: frame.width, height: frame.height) else {
+            return nil
+        }
         return RetainedFrame(
+            frameId: frame.frameId,
+            streamGen: frame.streamGen,
             width: frame.width,
             height: frame.height,
             surface: frame.surface,
-            yTex: yTex,
-            uvTex: uvTex,
-            colorParams: colorParams,
+            yTex: bound.yTex,
+            uvTex: bound.uvTex,
+            colorParams: bound.colorParams,
             generation: frame.generation,
             sessionGeneration: frame.sessionGeneration
         )
     }
 
-    private func render(
+    private func snapshotOverlaysLocked(for retained: RetainedFrame) -> (
+        portalRect: PluggedInPortalRect?,
+        portalFrame: RetainedPortalFrame?,
+        overlayTexture: MTLTexture?,
+        tileVertexBuffer: MTLBuffer?,
+        tileCount: Int,
+        pendingUploads: [PendingTileUpload]
+    ) {
+        let generation = retained.generation
+        guard sessionGeneration == generation else {
+            return (nil, nil, nil, nil, 0, [])
+        }
+        let tileFrameMatches = (latestSubmittedPrimaryFrameId == 0)
+            || (retained.frameId == latestSubmittedPrimaryFrameId
+                && retained.streamGen == latestSubmittedPrimaryStreamGen)
+        var resolvedOverlayTex: MTLTexture?
+        var resolvedTileVB: MTLBuffer?
+        var resolvedTileCount = 0
+        var uploadsToBlit: [PendingTileUpload] = []
+        if tileFrameMatches,
+           let atlas = overlayTexture,
+           overlayTextureWidth == retained.width,
+           overlayTextureHeight == retained.height,
+           !activeTileRects.isEmpty
+        {
+            let matchingRects = activeTileRects.filter { rect in
+                rect.generation == generation
+                    && (latestSubmittedPrimaryFrameId == 0
+                        || (rect.frameId == retained.frameId && rect.streamGen == retained.streamGen))
+            }
+            if !matchingRects.isEmpty {
+                let count = matchingRects.count
+                if matchingRects.count == activeTileRects.count,
+                   let cached = cachedTileVertexBuffer,
+                   cachedTileVertexVersion == overlayVersion,
+                   cachedTileVertexCount == count
+                {
+                    resolvedOverlayTex = atlas
+                    resolvedTileVB = cached
+                    resolvedTileCount = count
+                } else {
+                    let vw = Double(overlayTextureWidth)
+                    let vh = Double(overlayTextureHeight)
+                    var uvs: [SIMD2<Float>] = []
+                    uvs.reserveCapacity(count * 6)
+                    for r in matchingRects {
+                        let u0 = Float(Double(r.x) / vw)
+                        let u1 = Float(Double(r.x + r.width) / vw)
+                        let v0 = Float(Double(r.y) / vh)
+                        let v1 = Float(Double(r.y + r.height) / vh)
+                        uvs.append(SIMD2<Float>(u0, v0))
+                        uvs.append(SIMD2<Float>(u0, v1))
+                        uvs.append(SIMD2<Float>(u1, v1))
+                        uvs.append(SIMD2<Float>(u0, v0))
+                        uvs.append(SIMD2<Float>(u1, v1))
+                        uvs.append(SIMD2<Float>(u1, v0))
+                    }
+                    let builtBuffer = uvs.withUnsafeBytes { raw -> MTLBuffer? in
+                        guard let base = raw.baseAddress, raw.count > 0 else { return nil }
+                        return device.makeBuffer(
+                            bytes: base,
+                            length: raw.count,
+                            options: .storageModeShared
+                        )
+                    }
+                    if let builtBuffer {
+                        resolvedOverlayTex = atlas
+                        resolvedTileVB = builtBuffer
+                        resolvedTileCount = count
+                        if matchingRects.count == activeTileRects.count {
+                            cachedTileVertexBuffer = builtBuffer
+                            cachedTileVertexVersion = overlayVersion
+                            cachedTileVertexCount = count
+                        }
+                    }
+                }
+                if resolvedOverlayTex != nil && !pendingTileUploads.isEmpty {
+                    uploadsToBlit = pendingTileUploads.filter { upload in
+                        upload.generation == generation
+                            && (latestSubmittedPrimaryFrameId == 0
+                                || (upload.frameId == retained.frameId && upload.streamGen == retained.streamGen))
+                    }
+                }
+            }
+        }
+        if let rect = portalRect, rect.visible,
+           let portal = retainedPortalFrames[rect.streamId],
+           portal.generation == generation,
+           portal.visibilityGen == portalVisibilityGenerations[rect.streamId]
+        {
+            return (rect, portal, resolvedOverlayTex, resolvedTileVB, resolvedTileCount, uploadsToBlit)
+        }
+        return (nil, nil, resolvedOverlayTex, resolvedTileVB, resolvedTileCount, uploadsToBlit)
+    }
+
+    private func encodePendingTileBlits(
+        commandBuffer: MTLCommandBuffer,
+        atlas: MTLTexture?,
+        uploads: [PendingTileUpload]
+    ) -> (stagingBuffers: [MTLBuffer], completedUploadIds: Set<UInt64>, failedAny: Bool) {
+        guard !uploads.isEmpty else {
+            return ([], [], false)
+        }
+        guard let atlas, let blit = commandBuffer.makeBlitCommandEncoder() else {
+            return ([], [], true)
+        }
+        var stagingBuffers: [MTLBuffer] = []
+        var completedUploadIds: Set<UInt64> = []
+        var failedAny = false
+        stagingBuffers.reserveCapacity(uploads.count)
+        for upload in uploads {
+            let bytesPerRow = upload.width * 4
+            let expectedBytes = bytesPerRow * upload.height
+            guard upload.rgbaBytes.count == expectedBytes,
+                  upload.x >= 0, upload.y >= 0,
+                  upload.x + upload.width <= atlas.width,
+                  upload.y + upload.height <= atlas.height
+            else {
+                continue
+            }
+            lock.lock()
+            let injectFailure = _failNextTileStagingForTesting
+            if injectFailure {
+                _failNextTileStagingForTesting = false
+            }
+            lock.unlock()
+            let staging: MTLBuffer?
+            if injectFailure {
+                staging = nil
+            } else {
+                staging = upload.rgbaBytes.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress, raw.count == expectedBytes else { return nil }
+                    return device.makeBuffer(bytes: base, length: raw.count, options: .storageModeShared)
+                }
+            }
+            guard let staging else {
+                failedAny = true
+                break
+            }
+            stagingBuffers.append(staging)
+            blit.copy(
+                from: staging,
+                sourceOffset: 0,
+                sourceBytesPerRow: bytesPerRow,
+                sourceBytesPerImage: expectedBytes,
+                sourceSize: MTLSize(width: upload.width, height: upload.height, depth: 1),
+                to: atlas,
+                destinationSlice: 0,
+                destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: upload.x, y: upload.y, z: 0)
+            )
+            completedUploadIds.insert(upload.uploadId)
+        }
+        blit.endEncoding()
+        return (stagingBuffers, completedUploadIds, failedAny)
+    }
+
+    private func encodeSingleRenderPass(
+        encoder: MTLRenderCommandEncoder,
         retained: RetainedFrame,
-        frameId: UInt32,
-        isStaticRedraw: Bool,
-        to layer: CAMetalLayer,
+        portalRect: PluggedInPortalRect?,
+        portalFrame: RetainedPortalFrame?,
+        overlayTexture: MTLTexture?,
+        tileVertexBuffer: MTLBuffer?,
+        tileCount: Int,
+        drawableWidth dw: Double,
+        drawableHeight dh: Double,
         overrideRect: CGRect?,
         contentsScale: CGFloat
-    ) {
-        guard isCurrentGeneration(retained.generation) else {
-            return
-        }
-        guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
-              let drawable = layer.nextDrawable(),
-              let commandBuffer = commandQueue.makeCommandBuffer()
-        else {
-            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
-                emitFrameOverwritten(
-                    frameId: frameId,
-                    sessionGeneration: retained.sessionGeneration
-                )
-            }
-            return
-        }
-
-        let passDesc = MTLRenderPassDescriptor()
-        passDesc.colorAttachments[0].texture = drawable.texture
-        passDesc.colorAttachments[0].loadAction = .clear
-        passDesc.colorAttachments[0].storeAction = .store
-        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
-            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
-                emitFrameOverwritten(
-                    frameId: frameId,
-                    sessionGeneration: retained.sessionGeneration
-                )
-            }
-            return
-        }
-
-        let dw = Double(drawable.texture.width)
-        let dh = Double(drawable.texture.height)
+    ) -> Float {
         let vw = Double(retained.width)
         let vh = Double(retained.height)
 
-        let quadNdc: SIMD4<Float>
-        let contentPxW: Double
+        let primaryViewportRect: CGRect
+        let effectiveScale: CGFloat
         if let rect = overrideRect, rect.width > 0, rect.height > 0, contentsScale > 0 {
-            quadNdc = computeMetalQuadNdc(
-                drawableWidth: dw,
-                drawableHeight: dh,
-                viewportRect: rect,
-                contentsScale: contentsScale
-            )
-            contentPxW = Double(rect.width * contentsScale)
+            primaryViewportRect = rect
+            effectiveScale = contentsScale
         } else {
             let drawableAspect = dw / dh
             let videoAspect = vw / vh
-            let fitRect: CGRect
             if videoAspect > drawableAspect {
                 let h = dw / videoAspect
-                fitRect = CGRect(x: 0, y: (dh - h) * 0.5, width: dw, height: h)
+                primaryViewportRect = CGRect(x: 0, y: (dh - h) * 0.5, width: dw, height: h)
             } else {
                 let w = dh * videoAspect
-                fitRect = CGRect(x: (dw - w) * 0.5, y: 0, width: w, height: dh)
+                primaryViewportRect = CGRect(x: (dw - w) * 0.5, y: 0, width: w, height: dh)
             }
-            quadNdc = computeMetalQuadNdc(
-                drawableWidth: dw,
-                drawableHeight: dh,
-                viewportRect: fitRect,
-                contentsScale: 1.0
-            )
-            contentPxW = Double(fitRect.width)
+            effectiveScale = 1.0
         }
 
-        var quadUniform = quadNdc
+        var quadUniform = computeMetalQuadNdc(
+            drawableWidth: dw,
+            drawableHeight: dh,
+            viewportRect: primaryViewportRect,
+            contentsScale: effectiveScale
+        )
+        let contentPxW = Double(primaryViewportRect.width * effectiveScale)
         var colorParams = retained.colorParams
         let scaleRatio = Float(contentPxW / max(1.0, vw))
         var sampleParams = SIMD4<Float>(
@@ -823,19 +1987,286 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         encoder.setFragmentBytes(&colorParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setFragmentBytes(&sampleParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        // Composite all active lossless static RGB tiles from the full-frame atlas in ONE draw call.
+        if let overlayTexture, let tileVertexBuffer, tileCount > 0 {
+            encoder.setRenderPipelineState(rgbTilePipelineState)
+            encoder.setVertexBuffer(tileVertexBuffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&quadUniform, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.setFragmentTexture(overlayTexture, index: 0)
+            encoder.setFragmentSamplerState(nearestSamplerState, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: tileCount * 6)
+        }
+
+        // Composite the active secondary Portal IOSurface in the exact same single render pass.
+        if let portalRect, let portalFrame {
+            var portalQuad = computePortalSubQuadNdc(
+                primaryViewportRect: primaryViewportRect,
+                portalRect: portalRect,
+                drawableWidth: dw,
+                drawableHeight: dh,
+                contentsScale: effectiveScale
+            )
+            if portalQuad.z > portalQuad.x, portalQuad.w > portalQuad.y {
+                let pw = Double(portalFrame.width)
+                let ph = Double(portalFrame.height)
+                let portalContentPxW = Double(
+                    (min(1.0, Double(portalRect.normX) + Double(portalRect.normW)) - Double(portalRect.normX))
+                        * Double(primaryViewportRect.width)
+                        * Double(effectiveScale)
+                )
+                var portalColorParams = portalFrame.colorParams
+                var portalSampleParams = SIMD4<Float>(
+                    Float(1.0 / max(1.0, pw)),
+                    Float(1.0 / max(1.0, ph)),
+                    Float(portalContentPxW / max(1.0, pw)),
+                    0.0
+                )
+                encoder.setRenderPipelineState(pipelineState)
+                encoder.setVertexBytes(&portalQuad, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setFragmentTexture(portalFrame.yTex, index: 0)
+                encoder.setFragmentTexture(portalFrame.uvTex, index: 1)
+                encoder.setFragmentSamplerState(samplerState, index: 0)
+                encoder.setFragmentBytes(&portalColorParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setFragmentBytes(&portalSampleParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        return scaleRatio
+    }
+
+    /// Render the currently retained primary frame, active static RGB tiles, and active Portal
+    /// surface into an offscreen `.bgra8Unorm` texture using the exact same single-pass encoder.
+    @discardableResult
+    func renderToTextureForTesting(
+        destination: MTLTexture,
+        overrideRect: CGRect? = nil,
+        contentsScale: CGFloat = 1.0
+    ) -> Bool {
+        guard destination.pixelFormat == .bgra8Unorm,
+              destination.usage.contains(.renderTarget),
+              destination.width >= 1,
+              destination.height >= 1
+        else {
+            return false
+        }
+
+        let snapshot: (
+            retained: RetainedFrame,
+            portalRect: PluggedInPortalRect?,
+            portalFrame: RetainedPortalFrame?,
+            overlayTexture: MTLTexture?,
+            tileVertexBuffer: MTLBuffer?,
+            tileCount: Int,
+            pendingUploads: [PendingTileUpload]
+        )? = renderQueue.sync {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let retained = retainedFrame, retained.generation == sessionGeneration else {
+                return nil
+            }
+            let overlays = snapshotOverlaysLocked(for: retained)
+            return (
+                retained,
+                overlays.portalRect,
+                overlays.portalFrame,
+                overlays.overlayTexture,
+                overlays.tileVertexBuffer,
+                overlays.tileCount,
+                overlays.pendingUploads
+            )
+        }
+
+        guard let snapshot,
+              let commandBuffer = commandQueue.makeCommandBuffer()
+        else {
+            return false
+        }
+
+        let blitResult = encodePendingTileBlits(
+            commandBuffer: commandBuffer,
+            atlas: snapshot.overlayTexture,
+            uploads: snapshot.pendingUploads
+        )
+        let heldTileStagingBuffers = blitResult.stagingBuffers
+        let effectiveTileCount = blitResult.failedAny ? 0 : snapshot.tileCount
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = destination
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].storeAction = .store
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
+            if !snapshot.pendingUploads.isEmpty {
+                lock.lock()
+                if sessionGeneration == snapshot.retained.generation && !pendingTileUploads.isEmpty {
+                    staticRedrawPending = true
+                }
+                lock.unlock()
+            }
+            return false
+        }
+
+        let scaleRatio = encodeSingleRenderPass(
+            encoder: encoder,
+            retained: snapshot.retained,
+            portalRect: snapshot.portalRect,
+            portalFrame: snapshot.portalFrame,
+            overlayTexture: snapshot.overlayTexture,
+            tileVertexBuffer: snapshot.tileVertexBuffer,
+            tileCount: effectiveTileCount,
+            drawableWidth: Double(destination.width),
+            drawableHeight: Double(destination.height),
+            overrideRect: overrideRect,
+            contentsScale: contentsScale
+        )
         encoder.endEncoding()
 
-        // Re-check generation right before presenting or committing so a cleared session never
-        // presents or records presentation telemetry.
-        guard isCurrentGeneration(retained.generation) else {
-            return
+        let heldSurface = snapshot.retained.surface
+        let heldPortalSurface = snapshot.portalFrame?.surface
+        let heldOverlayTexture = snapshot.overlayTexture
+        let heldTileVertexBuffer = snapshot.tileVertexBuffer
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(heldSurface) {}
+            withExtendedLifetime(heldPortalSurface) {}
+            withExtendedLifetime(heldOverlayTexture) {}
+            withExtendedLifetime(heldTileVertexBuffer) {}
+            withExtendedLifetime(heldTileStagingBuffers) {}
         }
+
+        lock.lock()
+        let stillCurrent = (sessionGeneration == snapshot.retained.generation)
+        let tileFenceOk = (effectiveTileCount == 0 && blitResult.completedUploadIds.isEmpty)
+            || (latestSubmittedPrimaryFrameId == 0)
+            || (snapshot.retained.frameId == latestSubmittedPrimaryFrameId
+                && snapshot.retained.streamGen == latestSubmittedPrimaryStreamGen)
+        guard stillCurrent && tileFenceOk else {
+            lock.unlock()
+            return false
+        }
+        if !blitResult.completedUploadIds.isEmpty {
+            pendingTileUploads.removeAll { blitResult.completedUploadIds.contains($0.uploadId) }
+        }
+        if blitResult.failedAny && !pendingTileUploads.isEmpty {
+            staticRedrawPending = true
+        } else if !blitResult.failedAny && pendingTileUploads.isEmpty {
+            staticRedrawPending = false
+        }
+        lastSampleScaleRatio = scaleRatio
+        lastRenderCompositedPortal = (snapshot.portalFrame != nil)
+        lastRenderTileCount = effectiveTileCount
+        lastRenderTileDrawCalls = effectiveTileCount > 0 ? 1 : 0
+        lock.unlock()
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return commandBuffer.status == .completed
+    }
+
+    @discardableResult
+    private func render(
+        retained: RetainedFrame,
+        frameId: UInt32,
+        isStaticRedraw: Bool,
+        to layer: CAMetalLayer,
+        overrideRect: CGRect?,
+        contentsScale: CGFloat
+    ) -> Bool {
+        guard isCurrentGeneration(retained.generation) else {
+            return false
+        }
+        guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
+              let drawable = layer.nextDrawable(),
+              let commandBuffer = commandQueue.makeCommandBuffer()
+        else {
+            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
+                emitFrameOverwritten(
+                    frameId: frameId,
+                    sessionGeneration: retained.sessionGeneration
+                )
+            }
+            return false
+        }
+
+        lock.lock()
+        let overlays = snapshotOverlaysLocked(for: retained)
+        lock.unlock()
+
+        let blitResult = encodePendingTileBlits(
+            commandBuffer: commandBuffer,
+            atlas: overlays.overlayTexture,
+            uploads: overlays.pendingUploads
+        )
+        let heldTileStagingBuffers = blitResult.stagingBuffers
+        let effectiveTileCount = blitResult.failedAny ? 0 : overlays.tileCount
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = drawable.texture
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].storeAction = .store
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
+            if !overlays.pendingUploads.isEmpty {
+                lock.lock()
+                if sessionGeneration == retained.generation && !pendingTileUploads.isEmpty {
+                    staticRedrawPending = true
+                }
+                lock.unlock()
+            }
+            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
+                emitFrameOverwritten(
+                    frameId: frameId,
+                    sessionGeneration: retained.sessionGeneration
+                )
+            }
+            return !overlays.pendingUploads.isEmpty
+        }
+
+        let scaleRatio = encodeSingleRenderPass(
+            encoder: encoder,
+            retained: retained,
+            portalRect: overlays.portalRect,
+            portalFrame: overlays.portalFrame,
+            overlayTexture: overlays.overlayTexture,
+            tileVertexBuffer: overlays.tileVertexBuffer,
+            tileCount: effectiveTileCount,
+            drawableWidth: Double(drawable.texture.width),
+            drawableHeight: Double(drawable.texture.height),
+            overrideRect: overrideRect,
+            contentsScale: contentsScale
+        )
+        encoder.endEncoding()
 
         let frameGen = retained.generation
         let expectedSessionGen = retained.sessionGeneration
 
+        // Re-check generation and tile frame identity right before committing so a cleared session
+        // never presents, a delayed tile pass never paints over a newer queued frame, and pending
+        // tile uploads are only retired once command-buffer submission is guaranteed.
         lock.lock()
+        let stillCurrent = (sessionGeneration == frameGen)
+        let tileFenceOk = (effectiveTileCount == 0 && blitResult.completedUploadIds.isEmpty)
+            || (latestSubmittedPrimaryFrameId == 0)
+            || (retained.frameId == latestSubmittedPrimaryFrameId
+                && retained.streamGen == latestSubmittedPrimaryStreamGen)
+        guard stillCurrent && tileFenceOk else {
+            lock.unlock()
+            return false
+        }
+        if !blitResult.completedUploadIds.isEmpty {
+            pendingTileUploads.removeAll { blitResult.completedUploadIds.contains($0.uploadId) }
+        }
+        let needsRetry = blitResult.failedAny && !pendingTileUploads.isEmpty
+        if needsRetry {
+            staticRedrawPending = true
+        }
         lastSampleScaleRatio = scaleRatio
+        lastRenderCompositedPortal = (overlays.portalFrame != nil)
+        lastRenderTileCount = effectiveTileCount
+        lastRenderTileDrawCalls = effectiveTileCount > 0 ? 1 : 0
         let drawCompletedForTesting = self.onDrawCompletedForTesting
         let beforeScheduledPresentForTesting = self.onBeforeScheduledPresentForTesting
         let presentSkippedForTesting = self.onPresentSkippedForTesting
@@ -843,10 +2274,17 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let presentingForTesting = self.onPresentingForTesting
         lock.unlock()
 
-        // Keep the use-counted IOSurface alive until the GPU finishes reading it.
+        // Keep primary/portal use-counted IOSurfaces, overlay atlas, and vertex buffer alive until GPU completion.
         let heldSurface = retained.surface
+        let heldPortalSurface = overlays.portalFrame?.surface
+        let heldOverlayTexture = overlays.overlayTexture
+        let heldTileVertexBuffer = overlays.tileVertexBuffer
         commandBuffer.addCompletedHandler { _ in
             withExtendedLifetime(heldSurface) {}
+            withExtendedLifetime(heldPortalSurface) {}
+            withExtendedLifetime(heldOverlayTexture) {}
+            withExtendedLifetime(heldTileVertexBuffer) {}
+            withExtendedLifetime(heldTileStagingBuffers) {}
             drawCompletedForTesting?(isStaticRedraw)
         }
 
@@ -889,5 +2327,6 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             }
         }
         commandBuffer.commit()
+        return needsRetry
     }
 }

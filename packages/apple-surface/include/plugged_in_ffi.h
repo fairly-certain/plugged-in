@@ -1,6 +1,7 @@
 #ifndef PLUGGED_IN_FFI_H
 #define PLUGGED_IN_FFI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -43,6 +44,18 @@ typedef void (*plugged_in_ios_frame_cb)(
     void *iosurface_retained
 );
 
+/// Zero-copy frame callback carrying the active primary `stream_gen` for static tile fencing.
+///
+/// Ownership contract matches `plugged_in_ios_frame_cb`.
+typedef void (*plugged_in_ios_frame_with_gen_cb)(
+    void *ctx,
+    uint32_t frame_id,
+    uint32_t stream_gen,
+    uint32_t width,
+    uint32_t height,
+    void *iosurface_retained
+);
+
 /// Separated 120 Hz `PICR` cursor callback delivered from `VO` control leg.
 typedef void (*plugged_in_ios_cursor_cb)(
     void *ctx,
@@ -65,6 +78,59 @@ typedef void (*plugged_in_ios_display_geometry_cb)(
     uint32_t scale_milli,
     uint32_t encoded_w,
     uint32_t encoded_h
+);
+
+/// Secondary Portal layout update callback delivered from `VO` control leg (`MAGIC_PRCT`).
+///
+/// Returns non-zero (`1`) iff a live handler accepted the update; the viewer only transmits
+/// `MAGIC_PRCA` after acceptance.
+typedef int32_t (*plugged_in_ios_portal_rect_cb)(
+    void *ctx,
+    uint8_t stream_id,
+    float norm_x,
+    float norm_y,
+    float norm_w,
+    float norm_h,
+    int32_t z_order,
+    uint8_t visible,
+    uint32_t generation
+);
+
+/// Zero-reencode 1st-generation Portal HEVC access unit callback delivered from `VI` (`MAGIC_PVID`).
+///
+/// Buffer pointers are borrowed strictly for the duration of the callback. Non-keyframe frames
+/// pass NULL pointers and 0 lengths for parameter sets.
+typedef void (*plugged_in_ios_portal_frame_cb)(
+    void *ctx,
+    uint8_t stream_id,
+    uint32_t frame_id,
+    uint32_t width,
+    uint32_t height,
+    uint8_t is_keyframe,
+    const uint8_t *vps_ptr,
+    uintptr_t vps_len,
+    const uint8_t *sps_ptr,
+    uintptr_t sps_len,
+    const uint8_t *pps_ptr,
+    uintptr_t pps_len,
+    const uint8_t *hvcc_ptr,
+    uintptr_t hvcc_len
+);
+
+/// Lossless RGBA8 static dirty-tile callback delivered from `VI` (`MAGIC_RTIL`).
+///
+/// `rgba_ptr` is borrowed strictly for the duration of the callback; callers must copy any bytes
+/// retained past return.
+typedef void (*plugged_in_ios_static_tile_cb)(
+    void *ctx,
+    uint32_t frame_id,
+    uint32_t stream_gen,
+    uint16_t tile_x,
+    uint16_t tile_y,
+    uint16_t tile_w,
+    uint16_t tile_h,
+    const uint8_t *rgba_ptr,
+    size_t rgba_len
 );
 
 void *plugged_in_ios_prepare_pinned_viewer_for_direction(
@@ -93,6 +159,12 @@ void *plugged_in_ios_start_viewer(
     void *cb_ctx
 );
 
+void plugged_in_ios_set_frame_with_gen_callback(
+    void *handle,
+    plugged_in_ios_frame_with_gen_cb cb,
+    void *cb_ctx
+);
+
 void plugged_in_ios_set_cursor_callback(
     void *handle,
     plugged_in_ios_cursor_cb cursor_cb,
@@ -102,6 +174,24 @@ void plugged_in_ios_set_cursor_callback(
 void plugged_in_ios_set_display_geometry_callback(
     void *handle,
     plugged_in_ios_display_geometry_cb cb,
+    void *cb_ctx
+);
+
+void plugged_in_ios_set_portal_rect_callback(
+    void *handle,
+    plugged_in_ios_portal_rect_cb cb,
+    void *cb_ctx
+);
+
+void plugged_in_ios_set_portal_frame_callback(
+    void *handle,
+    plugged_in_ios_portal_frame_cb cb,
+    void *cb_ctx
+);
+
+void plugged_in_ios_set_static_tile_callback(
+    void *handle,
+    plugged_in_ios_static_tile_cb cb,
     void *cb_ctx
 );
 
@@ -169,6 +259,18 @@ uint8_t plugged_in_ios_send_text_commit(
 void plugged_in_ios_cancel_text_commits(void *handle);
 
 void plugged_in_ios_force_keyframe(void *handle);
+
+int32_t plugged_in_ios_request_portal_keyframe(
+    void *handle,
+    uint8_t stream_id,
+    uint32_t stream_gen
+);
+
+void plugged_in_ios_notify_portal_decode_state(
+    void *handle,
+    uint8_t stream_id,
+    uint8_t state
+);
 
 void plugged_in_ios_release_all_keys(void *handle);
 
@@ -451,6 +553,11 @@ void plugged_in_ios_viewport_get(
     void *vp,
     PluggedInViewportState *out
 );
+
+/* Probe hardware-accelerated Apple VideoToolbox HEVC decode chroma capabilities (`P010` /
+ * `P444_8`) without permitting CPU fallback. Returns a NUL-terminated JSON string matching
+ * `VideoChromaCapabilities` (free with `plugged_in_ios_free_string`), or NULL on error. */
+char *plugged_in_ios_probe_hevc_decode_chroma_json(void);
 
 void plugged_in_ios_stop_viewer(void *handle);
 

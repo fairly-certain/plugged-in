@@ -16,16 +16,19 @@ use plugged_in_core::{
 use plugged_in_media::apple::{AppleAvcEncoder, ca_media_time_to_monotonic_us};
 use plugged_in_media::camera::CameraEncodeConfig;
 use plugged_in_media::{
-    DecoderFactory, FrameBacking, NativeDecoderFactory, ReceiverVideoCapability, VideoFrame,
-    now_monotonic_us,
+    DecoderFactory, EncodedFrame, FrameBacking, NativeDecoderFactory, ReceiverVideoCapability,
+    VideoFrame, now_monotonic_us,
 };
-use plugged_in_protocol::{DisplayGeometryData, ScreenDialDirection, ViewerSessionGrant};
+use plugged_in_protocol::{
+    DisplayGeometryData, PortalRect, ScreenDialDirection, ViewerSessionGrant,
+};
 use plugged_in_session::camera::AppleAvcCameraEncoder;
 use plugged_in_session::telemetry::TraceRole;
 use plugged_in_session::{
-    CursorUpdate, FramePresentation, PeerDirectory, PinnedViewerConfig, PinnedViewerTransport,
-    ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats,
-    SessionTransportKind, StaticPeerDirectory, TelemetryHub, audio, camera,
+    CursorUpdate, DecodedStaticTile, FramePresentation, PeerDirectory, PinnedViewerConfig,
+    PinnedViewerTransport, PortalReceiverSink, PortalStateNotify, ScreenShareHandle,
+    ScreenShareHost, SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
+    StaticPeerDirectory, StaticTileReceiverSink, TelemetryHub, audio, camera,
     spawn_pinned_viewer_with_camera,
 };
 
@@ -58,6 +61,20 @@ pub type IosFrameCallback = extern "C" fn(
     iosurface_retained: *mut c_void,
 );
 
+/// C callback variant of [`IosFrameCallback`] carrying the active primary `stream_gen` so the
+/// Metal renderer can fence lossless `MAGIC_RTIL` static tile patches by `(frame_id, stream_gen)`.
+///
+/// Ownership contract matches [`IosFrameCallback`]: `iosurface_retained` carries a `+1`
+/// CoreFoundation retain count that the receiver MUST balance with `CFRelease`.
+pub type IosFrameWithGenCallback = extern "C" fn(
+    ctx: *mut c_void,
+    frame_id: u32,
+    stream_gen: u32,
+    width: u32,
+    height: u32,
+    iosurface_retained: *mut c_void,
+);
+
 /// C callback invoked from the `VO` control leg whenever a separated `PICR` cursor update arrives.
 /// Respects `CursorOwner::picr_renders_overlay()`: `visible` is `0` when the cursor is embedded
 /// in video or hidden.
@@ -82,6 +99,60 @@ pub type IosDisplayGeometryCallback = extern "C" fn(
     scale_milli: u32,
     encoded_w: u32,
     encoded_h: u32,
+);
+
+/// C callback invoked from the `VO` control leg whenever a validated `MAGIC_PRCT` portal layout
+/// update arrives. Returns non-zero (`1`) iff a live handler accepted the update.
+pub type IosPortalRectCallback = extern "C" fn(
+    ctx: *mut c_void,
+    stream_id: u8,
+    norm_x: f32,
+    norm_y: f32,
+    norm_w: f32,
+    norm_h: f32,
+    z_order: i32,
+    visible: u8,
+    generation: u32,
+) -> i32;
+
+/// C callback invoked from the `VI` media leg whenever a 1st-generation portal HEVC access unit
+/// completes reassembly (`MAGIC_PVID`).
+///
+/// Buffer pointers are borrowed strictly for the duration of the callback; callers must copy any
+/// bytes retained past return. Non-keyframes pass null pointers and `0` lengths for parameter sets.
+#[allow(clippy::too_many_arguments)]
+pub type IosPortalFrameCallback = extern "C" fn(
+    ctx: *mut c_void,
+    stream_id: u8,
+    frame_id: u32,
+    width: u32,
+    height: u32,
+    is_keyframe: u8,
+    vps_ptr: *const u8,
+    vps_len: usize,
+    sps_ptr: *const u8,
+    sps_len: usize,
+    pps_ptr: *const u8,
+    pps_len: usize,
+    hvcc_ptr: *const u8,
+    hvcc_len: usize,
+);
+
+/// C callback invoked from the `VI` bulk lane whenever a validated lossless RGBA `MAGIC_RTIL`
+/// dirty tile finishes decoding.
+///
+/// `rgba_ptr` is borrowed strictly for the duration of the callback; callers must copy any bytes
+/// retained past return.
+pub type IosStaticTileCallback = extern "C" fn(
+    ctx: *mut c_void,
+    frame_id: u32,
+    stream_gen: u32,
+    tile_x: u16,
+    tile_y: u16,
+    tile_w: u16,
+    tile_h: u16,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
 );
 
 /// Opaque callback context pointer passed by Swift/C caller.
@@ -123,6 +194,13 @@ impl CallbackGate {
 }
 
 #[derive(Clone)]
+struct RegisteredFrameWithGenCallback {
+    cb: IosFrameWithGenCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
+
+#[derive(Clone)]
 struct RegisteredCursorCallback {
     cb: IosCursorCallback,
     ctx: SendCtx,
@@ -134,6 +212,356 @@ struct RegisteredDisplayGeometryCallback {
     cb: IosDisplayGeometryCallback,
     ctx: SendCtx,
     gate: Arc<CallbackGate>,
+}
+
+#[derive(Clone)]
+struct RegisteredPortalRectCallback {
+    cb: IosPortalRectCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
+
+#[derive(Clone)]
+struct RegisteredPortalFrameCallback {
+    cb: IosPortalFrameCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
+
+#[derive(Clone)]
+struct RegisteredStaticTileCallback {
+    cb: IosStaticTileCallback,
+    ctx: SendCtx,
+    gate: Arc<CallbackGate>,
+}
+
+struct AppleStaticTileSink {
+    active: Arc<AtomicBool>,
+    tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>>,
+}
+
+impl StaticTileReceiverSink for AppleStaticTileSink {
+    fn on_static_tile(&self, tile: DecodedStaticTile) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let registered = self.tile_cb.lock().ok().and_then(|guard| guard.clone());
+        if let Some(reg) = registered {
+            reg.gate.with_active(|| {
+                if !self.active.load(Ordering::Acquire) {
+                    return;
+                }
+                let (rgba_ptr, rgba_len) = if tile.rgba.is_empty() {
+                    (ptr::null(), 0)
+                } else {
+                    (tile.rgba.as_ptr(), tile.rgba.len())
+                };
+                (reg.cb)(
+                    reg.ctx.0,
+                    tile.frame_id,
+                    tile.stream_gen,
+                    tile.x,
+                    tile.y,
+                    tile.width,
+                    tile.height,
+                    rgba_ptr,
+                    rgba_len,
+                );
+            });
+        }
+    }
+}
+
+const PORTAL_DECODE_STATE_PENDING: u8 = 0;
+const PORTAL_DECODE_STATE_READY: u8 = 1;
+const PORTAL_DECODE_STATE_FAILED_REVOKE: u8 = 2;
+
+/// Tracks Apple per-stream portal hardware decode state bound to the single active Metal portal
+/// surface and its layout `generation`, so displacing stream 1 with stream 2 or re-showing stream 1
+/// at a newer generation never leaves stale readiness active before a fresh frame decodes (R48 H4).
+#[derive(Default)]
+struct PortalDecodeTracker {
+    states: [u8; 16],
+    visible_generations: [u32; 16],
+    ready_generations: [u32; 16],
+    active_visible_stream: u8,
+}
+
+impl PortalDecodeTracker {
+    fn reset_all(&mut self) {
+        self.states = [PORTAL_DECODE_STATE_PENDING; 16];
+        self.visible_generations = [0; 16];
+        self.ready_generations = [0; 16];
+        self.active_visible_stream = 0;
+    }
+
+    fn begin_visible_rect(&mut self, stream_id: u8, generation: u32) -> Option<(u32, u8)> {
+        let idx = usize::from(stream_id);
+        if idx >= self.states.len() {
+            return None;
+        }
+        let prev = (self.visible_generations[idx], self.states[idx]);
+        if self.active_visible_stream != stream_id {
+            self.visible_generations[idx] = generation;
+            self.ready_generations[idx] = 0;
+            if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                self.states[idx] = PORTAL_DECODE_STATE_PENDING;
+            }
+        }
+        Some(prev)
+    }
+
+    fn commit_rect(
+        &mut self,
+        rect: PortalRect,
+        generation: u32,
+        accepted: bool,
+        prev: Option<(u32, u8)>,
+    ) {
+        let idx = usize::from(rect.stream_id);
+        if idx >= self.states.len() {
+            return;
+        }
+        if !accepted {
+            if rect.visible
+                && self.active_visible_stream != rect.stream_id
+                && let Some((prev_vis_gen, prev_state)) = prev
+            {
+                self.visible_generations[idx] = prev_vis_gen;
+                if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                    self.states[idx] = prev_state;
+                }
+            }
+            return;
+        }
+        if rect.visible {
+            let prev_active = self.active_visible_stream;
+            if prev_active != 0 && prev_active != rect.stream_id {
+                let prev_idx = usize::from(prev_active);
+                if prev_idx < self.states.len() {
+                    self.visible_generations[prev_idx] = 0;
+                    self.ready_generations[prev_idx] = 0;
+                    if self.states[prev_idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                        self.states[prev_idx] = PORTAL_DECODE_STATE_PENDING;
+                    }
+                }
+            }
+            let same_active_stream = prev_active == rect.stream_id;
+            self.active_visible_stream = rect.stream_id;
+            self.visible_generations[idx] = generation;
+            if same_active_stream
+                && self.states[idx] == PORTAL_DECODE_STATE_READY
+                && self.ready_generations[idx] != 0
+            {
+                // Same stream remained continuously visible on screen (moved/resized): carry
+                // readiness forward to the new layout generation.
+                self.ready_generations[idx] = generation;
+            } else if self.ready_generations[idx] != generation {
+                // Newly shown or re-shown after displacement/hide: require a fresh decode unless
+                // Swift already reported READY synchronously for this exact generation.
+                self.ready_generations[idx] = 0;
+                if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                    self.states[idx] = PORTAL_DECODE_STATE_PENDING;
+                }
+            }
+        } else {
+            self.visible_generations[idx] = 0;
+            self.ready_generations[idx] = 0;
+            if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                self.states[idx] = PORTAL_DECODE_STATE_PENDING;
+            }
+            if self.active_visible_stream == rect.stream_id {
+                self.active_visible_stream = 0;
+            }
+        }
+    }
+
+    fn notify_decode_state(&mut self, stream_id: u8, state: u8) {
+        let idx = usize::from(stream_id);
+        if idx >= self.states.len() {
+            return;
+        }
+        match state {
+            PORTAL_DECODE_STATE_FAILED_REVOKE => {
+                self.states[idx] = PORTAL_DECODE_STATE_FAILED_REVOKE;
+                self.ready_generations[idx] = 0;
+                self.visible_generations[idx] = 0;
+                if self.active_visible_stream == stream_id {
+                    self.active_visible_stream = 0;
+                }
+            }
+            PORTAL_DECODE_STATE_READY => {
+                if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                    let vis_gen = self.visible_generations[idx];
+                    if vis_gen != 0
+                        && (self.active_visible_stream == stream_id
+                            || self.active_visible_stream == 0)
+                    {
+                        self.states[idx] = PORTAL_DECODE_STATE_READY;
+                        self.ready_generations[idx] = vis_gen;
+                    }
+                }
+            }
+            _ => {
+                if self.states[idx] != PORTAL_DECODE_STATE_FAILED_REVOKE {
+                    self.states[idx] = PORTAL_DECODE_STATE_PENDING;
+                    self.ready_generations[idx] = 0;
+                }
+            }
+        }
+    }
+
+    fn is_input_ready(&self, stream_id: u8, generation: u32) -> bool {
+        let idx = usize::from(stream_id);
+        idx < self.states.len()
+            && generation != 0
+            && self.active_visible_stream == stream_id
+            && self.states[idx] == PORTAL_DECODE_STATE_READY
+            && self.ready_generations[idx] == generation
+    }
+
+    fn is_stream_failed(&self, stream_id: u8) -> bool {
+        let idx = usize::from(stream_id);
+        idx < self.states.len() && self.states[idx] == PORTAL_DECODE_STATE_FAILED_REVOKE
+    }
+}
+
+fn new_portal_decode_states() -> Arc<Mutex<PortalDecodeTracker>> {
+    Arc::new(Mutex::new(PortalDecodeTracker::default()))
+}
+
+struct ApplePortalSink {
+    active: Arc<AtomicBool>,
+    rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>>,
+    frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>>,
+    decode_states: Arc<Mutex<PortalDecodeTracker>>,
+    state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>>,
+}
+
+impl ApplePortalSink {
+    fn can_dispatch_rect(&self, visible: bool) -> bool {
+        if visible {
+            self.is_ready()
+        } else {
+            self.active.load(Ordering::Acquire) && self.rect_cb.lock().is_ok_and(|g| g.is_some())
+        }
+    }
+}
+
+impl PortalReceiverSink for ApplePortalSink {
+    fn is_ready(&self) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let has_rect = self.rect_cb.lock().is_ok_and(|g| g.is_some());
+        let has_frame = self.frame_cb.lock().is_ok_and(|g| g.is_some());
+        has_rect && has_frame
+    }
+
+    fn portal_input_ready(&self, stream_id: u8, generation: u32) -> bool {
+        self.decode_states
+            .lock()
+            .is_ok_and(|tracker| tracker.is_input_ready(stream_id, generation))
+    }
+
+    fn portal_stream_failed(&self, stream_id: u8) -> bool {
+        self.decode_states
+            .lock()
+            .is_ok_and(|tracker| tracker.is_stream_failed(stream_id))
+    }
+
+    fn set_portal_state_wakeup(&self, wakeup: Arc<PortalStateNotify>) {
+        if let Ok(mut slot) = self.state_wakeup.lock() {
+            *slot = Some(wakeup);
+        }
+    }
+
+    fn on_portal_rect(&self, rect: PortalRect, generation: u32) -> bool {
+        if !self.can_dispatch_rect(rect.visible) {
+            return false;
+        }
+        let registered = self.rect_cb.lock().ok().and_then(|guard| guard.clone());
+        let Some(reg) = registered else {
+            return false;
+        };
+        let prev = if rect.visible {
+            self.decode_states
+                .lock()
+                .ok()
+                .and_then(|mut t| t.begin_visible_rect(rect.stream_id, generation))
+        } else {
+            None
+        };
+        let mut accepted = false;
+        reg.gate.with_active(|| {
+            if !self.can_dispatch_rect(rect.visible) {
+                return;
+            }
+            accepted = (reg.cb)(
+                reg.ctx.0,
+                rect.stream_id,
+                rect.norm_x,
+                rect.norm_y,
+                rect.norm_w,
+                rect.norm_h,
+                rect.z_order,
+                u8::from(rect.visible),
+                generation,
+            ) != 0;
+        });
+        if let Ok(mut tracker) = self.decode_states.lock() {
+            tracker.commit_rect(rect, generation, accepted, prev);
+        }
+        accepted
+    }
+
+    fn on_portal_encoded_frame(&self, stream_id: u8, frame: EncodedFrame) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let registered = self.frame_cb.lock().ok().and_then(|guard| guard.clone());
+        if let Some(reg) = registered {
+            reg.gate.with_active(|| {
+                if !self.active.load(Ordering::Acquire) {
+                    return;
+                }
+                let slice_ptr_len = |bytes: &[u8]| -> (*const u8, usize) {
+                    if bytes.is_empty() {
+                        (ptr::null(), 0)
+                    } else {
+                        (bytes.as_ptr(), bytes.len())
+                    }
+                };
+                let (vps_ptr, vps_len, sps_ptr, sps_len, pps_ptr, pps_len) =
+                    match frame.param_sets.as_ref() {
+                        Some(ps) => {
+                            let (vp, vl) = slice_ptr_len(&ps.vps);
+                            let (sp, sl) = slice_ptr_len(&ps.sps);
+                            let (pp, pl) = slice_ptr_len(&ps.pps);
+                            (vp, vl, sp, sl, pp, pl)
+                        }
+                        None => (ptr::null(), 0, ptr::null(), 0, ptr::null(), 0),
+                    };
+                let (hvcc_ptr, hvcc_len) = slice_ptr_len(&frame.hvcc_payload);
+                (reg.cb)(
+                    reg.ctx.0,
+                    stream_id,
+                    frame.frame_id,
+                    frame.width,
+                    frame.height,
+                    u8::from(frame.is_keyframe),
+                    vps_ptr,
+                    vps_len,
+                    sps_ptr,
+                    sps_len,
+                    pps_ptr,
+                    pps_len,
+                    hvcc_ptr,
+                    hvcc_len,
+                );
+            });
+        }
+    }
 }
 
 struct AppleProbeState {
@@ -182,6 +610,8 @@ struct AppleProbeHost {
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
     frame_cb: Option<IosFrameCallback>,
+    frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>>,
+    decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>>,
     frame_gate: Arc<CallbackGate>,
     cb_ctx: SendCtx,
     cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
@@ -201,6 +631,90 @@ impl ScreenShareHost for AppleProbeHost {
 
         match &frame.backing {
             FrameBacking::MacPixelBuffer(pb) => {
+                let gen_reg = self
+                    .frame_with_gen_cb
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(reg) = gen_reg {
+                    let mut invoked = false;
+                    let mut had_iosurface = false;
+                    let stream_gen = self
+                        .decoded_frame_gen
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Acquire)))
+                        .map(|packed| {
+                            if (packed >> 32) as u32 == frame.frame_id {
+                                (packed & 0xFFFF_FFFF) as u32
+                            } else {
+                                0
+                            }
+                        })
+                        .unwrap_or(0);
+                    reg.gate.with_active(|| {
+                        if !self.active.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // Retain inside the gate so closing the gate never leaks a +1 IOSurfaceRef.
+                        let iosurface = pb.iosurface_retained_ptr();
+                        if !iosurface.is_null() {
+                            had_iosurface = true;
+                            invoked = true;
+                            let _ = self.first_frame_us.compare_exchange(
+                                0,
+                                now_monotonic_us(),
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                            (reg.cb)(
+                                reg.ctx.0,
+                                frame.frame_id,
+                                stream_gen,
+                                frame.width,
+                                frame.height,
+                                iosurface,
+                            );
+                        }
+                    });
+                    if invoked {
+                        if let Ok(mut st) = self.state.lock() {
+                            st.snapshot.last_frame_id = frame.frame_id;
+                            st.snapshot.width = frame.width;
+                            st.snapshot.height = frame.height;
+                            st.snapshot.zero_copy = true;
+                            st.snapshot.surface_attached = true;
+                            st.snapshot.backend = "videotoolbox-hevc (zero-copy)".to_owned();
+                        }
+                        return FramePresentation {
+                            presented: true,
+                            zero_copy: true,
+                            used_nv12_renderer: true,
+                            gpu_ms: 0.0,
+                        };
+                    }
+                    if !self.active.load(Ordering::Acquire) {
+                        return FramePresentation {
+                            presented: false,
+                            zero_copy: frame.is_gpu_backed(),
+                            used_nv12_renderer: true,
+                            gpu_ms: 0.0,
+                        };
+                    }
+                    if !had_iosurface && let Ok(mut st) = self.state.lock() {
+                        st.snapshot.last_frame_id = frame.frame_id;
+                        st.snapshot.width = frame.width;
+                        st.snapshot.height = frame.height;
+                        st.snapshot.zero_copy = false;
+                        st.snapshot.backend = "videotoolbox-hevc (no-iosurface)".to_owned();
+                    }
+                    return FramePresentation {
+                        presented: false,
+                        zero_copy: false,
+                        used_nv12_renderer: false,
+                        gpu_ms: 0.0,
+                    };
+                }
                 if let Some(cb) = self.frame_cb {
                     let mut invoked = false;
                     let mut had_iosurface = false;
@@ -443,8 +957,14 @@ struct IosViewerHandle {
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
     frame_gate: Arc<CallbackGate>,
+    frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>>,
     cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
     display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>>,
+    portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>>,
+    portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>>,
+    portal_decode_states: Arc<Mutex<PortalDecodeTracker>>,
+    portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>>,
+    static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>>,
     input_seq: AtomicU64,
     meta_ctx: Option<MobileSessionMetaContext>,
     default_flight_path: Option<PathBuf>,
@@ -510,7 +1030,17 @@ pub unsafe extern "C" fn plugged_in_ios_prepare_pinned_viewer_for_direction(
         return ptr::null_mut();
     };
     let payload = PinnedReadyPayload::viewer_from_advertisement(&advert);
-    let Ok(ready_json) = serde_json::to_string(&payload) else {
+    let Ok(mut payload_val) = serde_json::to_value(&payload) else {
+        return ptr::null_mut();
+    };
+    let chroma_caps = plugged_in_media::apple::probe_apple_hevc_decode_chroma();
+    if let (Some(obj), Ok(chroma_val)) = (
+        payload_val.as_object_mut(),
+        serde_json::to_value(chroma_caps),
+    ) {
+        obj.insert("video_chroma".to_owned(), chroma_val);
+    }
+    let Ok(ready_json) = serde_json::to_string(&payload_val) else {
         return ptr::null_mut();
     };
     if !ready_json_out.is_null() {
@@ -628,9 +1158,32 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
+    let frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>> =
+        Arc::new(Mutex::new(None));
+    let decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>> = Arc::new(Mutex::new(None));
     let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
     let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
         Arc::new(Mutex::new(None));
+    let portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>> =
+        Arc::new(Mutex::new(None));
+    let portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>> =
+        Arc::new(Mutex::new(None));
+    let portal_decode_states = new_portal_decode_states();
+    let portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>> =
+        Arc::new(Mutex::new(None));
+    let static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>> =
+        Arc::new(Mutex::new(None));
+    cfg = cfg.with_portal_receiver(Arc::new(ApplePortalSink {
+        active: Arc::clone(&active),
+        rect_cb: Arc::clone(&portal_rect_cb),
+        frame_cb: Arc::clone(&portal_frame_cb),
+        decode_states: Arc::clone(&portal_decode_states),
+        state_wakeup: Arc::clone(&portal_state_wakeup),
+    }));
+    cfg = cfg.with_static_tile_receiver(Arc::new(AppleStaticTileSink {
+        active: Arc::clone(&active),
+        tile_cb: Arc::clone(&static_tile_cb),
+    }));
 
     let host = Arc::new(AppleProbeHost {
         state: Arc::clone(&state),
@@ -639,6 +1192,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
         frame_cb,
+        frame_with_gen_cb: Arc::clone(&frame_with_gen_cb),
+        decoded_frame_gen: Arc::clone(&decoded_frame_gen),
         frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
@@ -692,6 +1247,9 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
 
     let pinned_handle =
         spawn_pinned_viewer_with_camera(cfg, host, playback, mic_grant_opt, Some(camera_grant));
+    if let Ok(mut slot) = decoded_frame_gen.lock() {
+        *slot = Some(pinned_handle.decoded_frame_stream_gen_handle());
+    }
 
     let handle = Box::new(IosViewerHandle {
         session: Some(ViewerSessionBackend::Pinned {
@@ -707,8 +1265,14 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
         connected_us,
         first_frame_us,
         frame_gate,
+        frame_with_gen_cb,
         cursor_cb,
         display_geometry_cb,
+        portal_rect_cb,
+        portal_frame_cb,
+        portal_decode_states,
+        portal_state_wakeup,
+        static_tile_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: Some(meta_ctx),
         default_flight_path: flight_str.map(PathBuf::from),
@@ -754,8 +1318,20 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
+    let frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>> =
+        Arc::new(Mutex::new(None));
+    let decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>> = Arc::new(Mutex::new(None));
     let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
     let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
+        Arc::new(Mutex::new(None));
+    let portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>> =
+        Arc::new(Mutex::new(None));
+    let portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>> =
+        Arc::new(Mutex::new(None));
+    let portal_decode_states = new_portal_decode_states();
+    let portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>> =
+        Arc::new(Mutex::new(None));
+    let static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>> =
         Arc::new(Mutex::new(None));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -789,6 +1365,8 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         connected_us: Arc::clone(&connected_us),
         first_frame_us: Arc::clone(&first_frame_us),
         frame_cb,
+        frame_with_gen_cb: Arc::clone(&frame_with_gen_cb),
+        decoded_frame_gen: Arc::clone(&decoded_frame_gen),
         frame_gate: Arc::clone(&frame_gate),
         cb_ctx: SendCtx(cb_ctx),
         cursor_cb: Arc::clone(&cursor_cb),
@@ -808,8 +1386,14 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
         connected_us,
         first_frame_us,
         frame_gate,
+        frame_with_gen_cb,
         cursor_cb,
         display_geometry_cb,
+        portal_rect_cb,
+        portal_frame_cb,
+        portal_decode_states,
+        portal_state_wakeup,
+        static_tile_cb,
         input_seq: AtomicU64::new(0),
         meta_ctx: None,
         default_flight_path: None,
@@ -904,6 +1488,239 @@ pub unsafe extern "C" fn plugged_in_ios_set_display_geometry_callback(
     };
     let old = viewer
         .display_geometry_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
+    }
+}
+
+/// Register or clear the secondary Portal layout callback (`MAGIC_PRCT`).
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_portal_rect_callback(
+    handle: *mut c_void,
+    cb: Option<IosPortalRectCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cb.map(|cb| RegisteredPortalRectCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .portal_rect_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
+    }
+    notify_apple_portal_ready_if_complete(viewer);
+    wake_apple_portal_state(viewer);
+}
+
+fn wake_apple_portal_state(viewer: &IosViewerHandle) {
+    let wakeup = viewer
+        .portal_state_wakeup
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(wakeup) = wakeup {
+        wakeup.notify_one();
+    }
+}
+
+fn notify_apple_portal_ready_if_complete(viewer: &IosViewerHandle) {
+    if !viewer.active.load(Ordering::Acquire) {
+        return;
+    }
+    let has_rect = viewer.portal_rect_cb.lock().is_ok_and(|g| g.is_some());
+    let has_frame = viewer.portal_frame_cb.lock().is_ok_and(|g| g.is_some());
+    if has_rect
+        && has_frame
+        && let Some(ViewerSessionBackend::Pinned { handle, .. }) = viewer.session.as_ref()
+    {
+        handle.notify_portal_ready();
+    }
+}
+
+/// Register or clear the zero-reencode 1st-generation Portal HEVC access unit callback
+/// (`MAGIC_PVID`).
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_portal_frame_callback(
+    handle: *mut c_void,
+    cb: Option<IosPortalFrameCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cb.map(|cb| RegisteredPortalFrameCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .portal_frame_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
+    }
+    notify_apple_portal_ready_if_complete(viewer);
+    wake_apple_portal_state(viewer);
+}
+
+/// Register or clear the zero-copy frame callback carrying the active primary `stream_gen`.
+///
+/// When registered, `on_video_frame` delivers frames exclusively through this callback (instead
+/// of the legacy `IosFrameCallback` passed at viewer start).
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_frame_with_gen_callback(
+    handle: *mut c_void,
+    cb: Option<IosFrameWithGenCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cb.map(|cb| RegisteredFrameWithGenCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .frame_with_gen_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.gate.disable_and_drain();
+    }
+}
+
+/// Request an immediate recovery IDR keyframe for a portal stream (`MAGIC_PKFR` on `VO`).
+///
+/// Returns `1` when queued on an active pinned viewer session, or `0` otherwise.
+///
+/// # Safety
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_request_portal_keyframe(
+    handle: *mut c_void,
+    stream_id: u8,
+    stream_gen: u32,
+) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if !viewer.active.load(Ordering::Acquire) {
+        return 0;
+    }
+    if let Some(ViewerSessionBackend::Pinned { handle, .. }) = viewer.session.as_ref() {
+        return i32::from(handle.request_portal_keyframe(stream_id, stream_gen));
+    }
+    0
+}
+
+/// Update the per-stream portal hardware decode state (`0 = pending`, `1 = decoded_ready`,
+/// `2 = failed_revoke`) and wake the viewer loop immediately so `MAGIC_PRCA` or host input
+/// routing revocation (`MAGIC_PRSP(true)`) is transmitted without delay.
+///
+/// # Safety
+/// `handle` must be null or a live handle returned by [`plugged_in_ios_start_viewer`] or
+/// [`plugged_in_ios_start_pinned_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_notify_portal_decode_state(
+    handle: *mut c_void,
+    stream_id: u8,
+    state: u8,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let idx = usize::from(stream_id);
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    if !viewer.active.load(Ordering::Acquire) || idx >= 16 {
+        return;
+    }
+    let normalized = match state {
+        PORTAL_DECODE_STATE_READY => PORTAL_DECODE_STATE_READY,
+        PORTAL_DECODE_STATE_FAILED_REVOKE => PORTAL_DECODE_STATE_FAILED_REVOKE,
+        _ => PORTAL_DECODE_STATE_PENDING,
+    };
+    if let Ok(mut tracker) = viewer.portal_decode_states.lock() {
+        tracker.notify_decode_state(stream_id, normalized);
+    }
+    wake_apple_portal_state(viewer);
+}
+
+/// Register or clear the Phase 4A `MAGIC_RTIL` lossless RGBA static dirty-tile callback.
+///
+/// # Safety
+/// - `handle` must be null or a live handle.
+/// - `cb_ctx` must remain valid and thread-safe until cleared or [`plugged_in_ios_stop_viewer`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plugged_in_ios_set_static_tile_callback(
+    handle: *mut c_void,
+    cb: Option<IosStaticTileCallback>,
+    cb_ctx: *mut c_void,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
+    let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
+    let next = if viewer.active.load(Ordering::Acquire) {
+        cb.map(|cb| RegisteredStaticTileCallback {
+            cb,
+            ctx: SendCtx(cb_ctx),
+            gate: Arc::new(CallbackGate::new(true)),
+        })
+    } else {
+        None
+    };
+    let old = viewer
+        .static_tile_cb
         .lock()
         .ok()
         .and_then(|mut slot| std::mem::replace(&mut *slot, next));
@@ -1400,6 +2217,19 @@ fn ios_camera_state_and_facing(viewer: &IosViewerHandle) -> (u8, u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn plugged_in_ios_monotonic_us() -> u64 {
     now_monotonic_us()
+}
+
+/// Probe and return hardware-accelerated HEVC decode chroma capabilities for this Apple device
+/// as a JSON string matching `VideoChromaCapabilities` (e.g. `{"hevc_p010_10":true}`,
+/// `{"hevc_444_8":true,"hevc_p010_10":true}`, or `{}` for NV12-only).
+///
+/// Definitive results are cached per process while transient VideoToolbox resource errors retry
+/// cleanly. Never reports CPU decode as supported.
+/// Free the returned string with [`plugged_in_ios_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn plugged_in_ios_probe_hevc_decode_chroma_json() -> *mut c_char {
+    let caps = plugged_in_media::apple::probe_apple_hevc_decode_chroma();
+    alloc_c_string(&serde_json::to_string(&caps).unwrap_or_else(|_| "{}".to_owned()))
 }
 
 /// Return the viewer's current quality preset code (`PLUGGED_IN_QUALITY_PRESET_*`).
@@ -2202,7 +3032,16 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     // joins the viewer thread, flushes telemetry, and frees it.
     let mut viewer = unsafe { Box::from_raw(handle.cast::<IosViewerHandle>()) };
     viewer.active.store(false, Ordering::Release);
+    wake_apple_portal_state(&viewer);
     viewer.frame_gate.disable_and_drain();
+    let old_frame_with_gen = viewer
+        .frame_with_gen_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_frame_with_gen {
+        old.gate.disable_and_drain();
+    }
     let old_cursor = viewer
         .cursor_cb
         .lock()
@@ -2217,6 +3056,38 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
         .ok()
         .and_then(|mut slot| slot.take());
     if let Some(old) = old_display_geometry {
+        old.gate.disable_and_drain();
+    }
+    let old_portal_rect = viewer
+        .portal_rect_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_portal_rect {
+        old.gate.disable_and_drain();
+    }
+    let old_portal_frame = viewer
+        .portal_frame_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_portal_frame {
+        old.gate.disable_and_drain();
+    }
+    if let Ok(mut tracker) = viewer.portal_decode_states.lock() {
+        tracker.reset_all();
+    }
+    if let Ok(mut wakeup) = viewer.portal_state_wakeup.lock()
+        && let Some(w) = wakeup.take()
+    {
+        w.notify_one();
+    }
+    let old_static_tile = viewer
+        .static_tile_cb
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(old) = old_static_tile {
         old.gate.disable_and_drain();
     }
 
@@ -2342,5 +3213,246 @@ mod tests {
         let ran_after = AtomicBool::new(false);
         gate.with_active(|| ran_after.store(true, Ordering::SeqCst));
         assert!(!ran_after.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn r41_m7_prepare_pinned_viewer_always_emits_video_chroma_field() {
+        use std::ffi::CStr;
+        let mut ready_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        // SAFETY: `ready_ptr` points to valid writable storage and is freed below.
+        let handle = unsafe { super::plugged_in_ios_prepare_pinned_viewer(&mut ready_ptr) };
+        assert!(!handle.is_null());
+        assert!(!ready_ptr.is_null());
+        // SAFETY: `ready_ptr` is a valid NUL-terminated UTF-8 string allocated by `alloc_c_string`.
+        let json_str = unsafe { CStr::from_ptr(ready_ptr) }
+            .to_str()
+            .expect("valid utf8")
+            .to_owned();
+        // SAFETY: Free both handles returned by `plugged_in_ios_prepare_pinned_viewer`.
+        unsafe {
+            super::plugged_in_ios_free_string(ready_ptr);
+            super::plugged_in_ios_cancel_prepared_pinned_viewer(handle);
+        }
+        let val: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert!(
+            val.get("video_chroma").is_some(),
+            "R41 M7: PINNED_READY must always include video_chroma (even for NV12-only viewers): {json_str}"
+        );
+    }
+
+    #[test]
+    fn r46_h2_apple_portal_sink_delivers_hidden_rect_after_frame_cb_removed() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        use plugged_in_protocol::PortalRect;
+        use plugged_in_session::PortalReceiverSink;
+
+        #[allow(clippy::too_many_arguments)]
+        extern "C" fn record_rect_cb(
+            ctx: *mut c_void,
+            stream_id: u8,
+            _norm_x: f32,
+            _norm_y: f32,
+            _norm_w: f32,
+            _norm_h: f32,
+            _z_order: i32,
+            visible: u8,
+            generation: u32,
+        ) -> i32 {
+            // SAFETY: `ctx` points to a live `Mutex<Vec<(u8, u8, u32)>>` for this test.
+            let log = unsafe { &*ctx.cast::<Mutex<Vec<(u8, u8, u32)>>>() };
+            log.lock()
+                .expect("log lock")
+                .push((stream_id, visible, generation));
+            1
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        extern "C" fn noop_frame_cb(
+            _ctx: *mut c_void,
+            _stream_id: u8,
+            _frame_id: u32,
+            _width: u32,
+            _height: u32,
+            _is_keyframe: u8,
+            _vps_ptr: *const u8,
+            _vps_len: usize,
+            _sps_ptr: *const u8,
+            _sps_len: usize,
+            _pps_ptr: *const u8,
+            _pps_len: usize,
+            _hvcc_ptr: *const u8,
+            _hvcc_len: usize,
+        ) {
+        }
+
+        let log: Mutex<Vec<(u8, u8, u32)>> = Mutex::new(Vec::new());
+        let active = Arc::new(AtomicBool::new(true));
+        let rect_cb = Arc::new(Mutex::new(Some(super::RegisteredPortalRectCallback {
+            cb: record_rect_cb,
+            ctx: super::SendCtx(std::ptr::from_ref(&log).cast_mut().cast()),
+            gate: Arc::new(CallbackGate::new(true)),
+        })));
+        let frame_cb = Arc::new(Mutex::new(Some(super::RegisteredPortalFrameCallback {
+            cb: noop_frame_cb,
+            ctx: super::SendCtx(std::ptr::null_mut()),
+            gate: Arc::new(CallbackGate::new(true)),
+        })));
+        let sink = super::ApplePortalSink {
+            active: Arc::clone(&active),
+            rect_cb: Arc::clone(&rect_cb),
+            frame_cb: Arc::clone(&frame_cb),
+            decode_states: super::new_portal_decode_states(),
+            state_wakeup: Arc::new(Mutex::new(None)),
+        };
+
+        let visible_rect = PortalRect {
+            stream_id: 1,
+            norm_x: 0.25,
+            norm_y: 0.25,
+            norm_w: 0.5,
+            norm_h: 0.5,
+            z_order: 1,
+            visible: true,
+            generation: 7,
+        };
+        let hidden_rect = PortalRect {
+            stream_id: 1,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            norm_w: 0.0,
+            norm_h: 0.0,
+            z_order: 0,
+            visible: false,
+            generation: 7,
+        };
+
+        assert!(sink.is_ready());
+        assert!(sink.on_portal_rect(visible_rect, 7));
+
+        // Removing `frame_cb` while `rect_cb` stays installed must keep blocking visible layouts
+        // while still delivering local hide rects (`visible == false`) through `rect_cb`.
+        *frame_cb.lock().expect("frame_cb lock") = None;
+        assert!(!sink.is_ready());
+        assert!(!sink.on_portal_rect(visible_rect, 8));
+        assert!(sink.on_portal_rect(hidden_rect, 7));
+
+        // Inactive sinks must not dispatch even hidden rects.
+        active.store(false, Ordering::Release);
+        assert!(!sink.on_portal_rect(hidden_rect, 8));
+
+        let recorded = log.lock().expect("log lock").clone();
+        assert_eq!(recorded, vec![(1, 1, 7), (1, 0, 7)]);
+    }
+
+    #[test]
+    fn r48_h4_apple_portal_readiness_invalidated_on_stream_replacement_and_gen_change() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        use plugged_in_protocol::PortalRect;
+        use plugged_in_session::PortalReceiverSink;
+
+        #[allow(clippy::too_many_arguments)]
+        extern "C" fn accept_rect_cb(
+            _ctx: *mut c_void,
+            _stream_id: u8,
+            _norm_x: f32,
+            _norm_y: f32,
+            _norm_w: f32,
+            _norm_h: f32,
+            _z_order: i32,
+            _visible: u8,
+            _generation: u32,
+        ) -> i32 {
+            1
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        extern "C" fn noop_frame_cb(
+            _ctx: *mut c_void,
+            _stream_id: u8,
+            _frame_id: u32,
+            _width: u32,
+            _height: u32,
+            _is_keyframe: u8,
+            _vps_ptr: *const u8,
+            _vps_len: usize,
+            _sps_ptr: *const u8,
+            _sps_len: usize,
+            _pps_ptr: *const u8,
+            _pps_len: usize,
+            _hvcc_ptr: *const u8,
+            _hvcc_len: usize,
+        ) {
+        }
+
+        let decode_states = super::new_portal_decode_states();
+        let sink = super::ApplePortalSink {
+            active: Arc::new(AtomicBool::new(true)),
+            rect_cb: Arc::new(Mutex::new(Some(super::RegisteredPortalRectCallback {
+                cb: accept_rect_cb,
+                ctx: super::SendCtx(std::ptr::null_mut()),
+                gate: Arc::new(CallbackGate::new(true)),
+            }))),
+            frame_cb: Arc::new(Mutex::new(Some(super::RegisteredPortalFrameCallback {
+                cb: noop_frame_cb,
+                ctx: super::SendCtx(std::ptr::null_mut()),
+                gate: Arc::new(CallbackGate::new(true)),
+            }))),
+            decode_states: Arc::clone(&decode_states),
+            state_wakeup: Arc::new(Mutex::new(None)),
+        };
+
+        let rect_for = |stream_id: u8, generation: u32| PortalRect {
+            stream_id,
+            norm_x: 0.25,
+            norm_y: 0.25,
+            norm_w: 0.5,
+            norm_h: 0.5,
+            z_order: 1,
+            visible: true,
+            generation,
+        };
+
+        // 1. Show stream 1 (gen 1) and mark decoded ready.
+        assert!(sink.on_portal_rect(rect_for(1, 1), 1));
+        assert!(!sink.portal_input_ready(1, 1));
+        decode_states
+            .lock()
+            .unwrap()
+            .notify_decode_state(1, super::PORTAL_DECODE_STATE_READY);
+        assert!(sink.portal_input_ready(1, 1));
+        assert!(!sink.portal_input_ready(1, 2));
+
+        // 2. Show stream 2 (gen 1) without hiding stream 1 -> displaces stream 1 surface.
+        assert!(sink.on_portal_rect(rect_for(2, 1), 1));
+        assert!(
+            !sink.portal_input_ready(1, 1),
+            "R48 H4: displacing stream 1 with stream 2 must revoke stream 1 readiness"
+        );
+        assert!(!sink.portal_input_ready(2, 1));
+
+        // 3. Show stream 1 again at generation 2 BEFORE decoding another frame -> NOT ready!
+        assert!(sink.on_portal_rect(rect_for(1, 2), 2));
+        assert!(
+            !sink.portal_input_ready(1, 2),
+            "R48 H4: re-shown stream 1 at gen 2 must not be ready before decoding a fresh frame"
+        );
+        assert!(!sink.portal_input_ready(1, 1));
+
+        // 4. Decode succeeds on stream 1 gen 2 -> ready for gen 2 only.
+        decode_states
+            .lock()
+            .unwrap()
+            .notify_decode_state(1, super::PORTAL_DECODE_STATE_READY);
+        assert!(sink.portal_input_ready(1, 2));
+        assert!(!sink.portal_input_ready(1, 1));
+
+        // 5. Moving/resizing the SAME active stream 1 to gen 3 preserves readiness.
+        assert!(sink.on_portal_rect(rect_for(1, 3), 3));
+        assert!(sink.portal_input_ready(1, 3));
+        assert!(!sink.portal_input_ready(1, 2));
     }
 }
