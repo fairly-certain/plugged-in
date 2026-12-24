@@ -1383,10 +1383,11 @@ fn prepare_reused_injector(
     if require_explicit_virtual_bounds {
         injector.set_require_explicit_display_bounds(true);
         injector.invalidate_display_bounds();
-        if let Some(stamped) = ctrl_display_bounds
-            .current_valid()
-            .or_else(|| ctrl_display_bounds.current_stamped())
-        {
+        if let Some(stamped) = ctrl_display_bounds.current_valid().or_else(|| {
+            ctrl_display_bounds
+                .current_stamped()
+                .filter(|s| s.publication_gen.is_some())
+        }) {
             let b = stamped.bounds;
             injector.set_display_bounds_with_generation(
                 b.x,
