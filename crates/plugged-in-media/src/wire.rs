@@ -25,6 +25,12 @@ pub const VIDEO_SLICE_MAGIC: [u8; 4] = *b"PIVD";
 /// datagrams and continue relying strictly on FEC / IDR recovery.
 pub const MAGIC_NACK: [u8; 4] = *b"NACK";
 
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
+/// negotiated Gradual Decoder Refresh (`FLAG_GDR_RECOVERY`) wave recovery instead of suppressing
+/// all dependent P-frames until a full IDR after packet loss. Legacy peers ignore unknown 4-byte
+/// datagrams and retain strict IDR-gated suppression.
+pub const MAGIC_GDR1: [u8; 4] = *b"GDR1";
+
 /// 4-byte wire magic for Direct-LAN selective slice NACK requests (`VO`, viewer -> host).
 ///
 /// Layout (all integers little-endian, `16..=46` bytes exact):
@@ -630,6 +636,27 @@ pub const FLAG_HAS_EXT_META: u16 = 1 << 3;
 /// Indicates parity groups use modulo-stride membership (`idx % fec_slices == g`) instead of
 /// contiguous blocks, with sequential data slices followed by rotated parity slices.
 pub const FLAG_FEC_STRIDED: u16 = 1 << 4;
+/// Indicates this frame belongs to an active Gradual Decoder Refresh (GDR) / Rolling Intra-Refresh
+/// recovery wave. Only negotiated viewers with [`FrameReassembler::set_gdr_enabled`]`(true)`
+/// admit these recovery P-frames after a loss event; legacy peers ignore this flag and keep
+/// suppressing dependent P-frames until a full `FLAG_KEYFRAME` IDR arrives.
+///
+/// Note: bit `1 << 4` is already occupied by [`FLAG_FEC_STRIDED`], so GDR uses `1 << 5`.
+pub const FLAG_GDR_RECOVERY: u16 = 1 << 5;
+/// Marks the first frame of a negotiated GDR recovery wave. Combined with [`FLAG_GDR_RECOVERY`],
+/// this explicitly delimits wave boundaries so receivers reject a mid-wave frame arriving after a
+/// lost wave-start frame.
+///
+/// Note: bit `1 << 5` is occupied by [`FLAG_GDR_RECOVERY`], so wave-start uses `1 << 6`.
+pub const FLAG_GDR_WAVE_START: u16 = 1 << 6;
+
+/// Default number of strictly contiguous `FLAG_GDR_RECOVERY` frames required to heal a loss event
+/// when the caller does not configure an explicit wave length.
+pub const DEFAULT_GDR_WAVE_FRAMES: u16 = 3;
+
+/// Default maximum wall-clock duration (microseconds) to wait for a negotiated GDR recovery wave
+/// to complete before escalating back to a forced IDR keyframe (`500 ms` = 30 frames at 60 fps).
+pub const DEFAULT_GDR_RECOVERY_TIMEOUT_US: u64 = 500_000;
 
 /// Default brief reorder grace window (4 ms) when enabled on live viewers so a single
 /// slightly delayed slice of frame `N` does not trigger immediate eviction when `N+1` completes.
@@ -777,6 +804,22 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
     max_datagram_size: usize,
     cfg: SliceConfig,
     include_ext_meta: bool,
+    emit: F,
+) where
+    F: FnMut(Bytes),
+{
+    slice_encoded_frame_cb_with_flags(frame, max_datagram_size, cfg, include_ext_meta, 0, emit);
+}
+
+/// Stream MTU-clamped QUIC datagrams with explicit extended-metadata control and additive
+/// low-byte slice flags (e.g. [`FLAG_GDR_RECOVERY`]). Upper bits (`0xFF00`) are masked off
+/// because [`pack_fec_group_flag`] owns them for the XOR parity group size.
+pub fn slice_encoded_frame_cb_with_flags<F>(
+    frame: &EncodedFrame,
+    max_datagram_size: usize,
+    cfg: SliceConfig,
+    include_ext_meta: bool,
+    extra_flags: u16,
     mut emit: F,
 ) where
     F: FnMut(Bytes),
@@ -795,7 +838,7 @@ pub fn slice_encoded_frame_cb_with_ext<F>(
     let group = cfg.fec_group_size.min(255);
     let data_slices = wire.len().div_ceil(max_payload).max(1);
 
-    let mut base_flags = 0u16;
+    let mut base_flags = extra_flags & 0x00FF;
     if frame.is_keyframe {
         base_flags |= FLAG_KEYFRAME;
     }
@@ -1083,6 +1126,26 @@ pub fn slice_encoded_frame(
     out
 }
 
+/// Slice an [`EncodedFrame`] with additive low-byte slice flags (e.g. [`FLAG_GDR_RECOVERY`]).
+pub fn slice_encoded_frame_with_flags(
+    frame: &EncodedFrame,
+    max_datagram_size: usize,
+    cfg: SliceConfig,
+    include_ext_meta: bool,
+    extra_flags: u16,
+) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    slice_encoded_frame_cb_with_flags(
+        frame,
+        max_datagram_size,
+        cfg,
+        include_ext_meta,
+        extra_flags,
+        |pkt| out.push(pkt),
+    );
+    out
+}
+
 /// Reason why a frame was dropped or suppressed inside [`FrameReassembler`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReassemblerDropReason {
@@ -1112,6 +1175,7 @@ pub struct ReassemblerStats {
     pub frames_dropped_incomplete: u64,
     pub frames_lost_whole: u64,
     pub frames_suppressed_awaiting_keyframe: u64,
+    pub frames_gdr_recovery_admitted: u64,
     pub duplicate_slices: u64,
 }
 
@@ -1318,8 +1382,9 @@ impl InFlightFrame {
     }
 }
 
-/// Bounded low-latency video frame reassembler with proactive FEC recovery and
-/// persistent IDR/keyframe recovery latching on post-FEC reference loss.
+/// Bounded low-latency video frame reassembler with proactive FEC recovery,
+/// persistent IDR/keyframe recovery latching on post-FEC reference loss, and
+/// opt-in negotiated GDR (`MAGIC_GDR1` / `FLAG_GDR_RECOVERY` + `FLAG_GDR_WAVE_START`) recovery.
 pub struct FrameReassembler {
     in_flight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
@@ -1327,6 +1392,15 @@ pub struct FrameReassembler {
     max_in_flight: usize,
     reorder_grace_us: u64,
     needs_keyframe: bool,
+    gdr_enabled: bool,
+    gdr_recovery_timeout_us: u64,
+    gdr_wave_expected_frames: u16,
+    gdr_wave_active: bool,
+    gdr_wave_started_us: Option<u64>,
+    gdr_wave_last_frame_id: Option<u32>,
+    gdr_wave_contiguous_count: u16,
+    gdr_fallback_to_idr: bool,
+    gdr_decoder_failed: bool,
     stats: ReassemblerStats,
     pending_drops: Vec<ReassemblerDrop>,
 }
@@ -1350,9 +1424,161 @@ impl FrameReassembler {
             max_in_flight: max_in_flight.max(2),
             reorder_grace_us: 0,
             needs_keyframe: false,
+            gdr_enabled: false,
+            gdr_recovery_timeout_us: DEFAULT_GDR_RECOVERY_TIMEOUT_US,
+            gdr_wave_expected_frames: DEFAULT_GDR_WAVE_FRAMES,
+            gdr_wave_active: false,
+            gdr_wave_started_us: None,
+            gdr_wave_last_frame_id: None,
+            gdr_wave_contiguous_count: 0,
+            gdr_fallback_to_idr: false,
+            gdr_decoder_failed: false,
             stats: ReassemblerStats::default(),
             pending_drops: Vec::new(),
         }
+    }
+
+    /// Enable or disable negotiated GDR (`MAGIC_GDR1`) recovery wave admission.
+    /// Defaults to `false` (fail-closed to standard IDR) so legacy or unverified decoders never
+    /// rely on GDR.
+    pub fn set_gdr_enabled(&mut self, enabled: bool) {
+        if enabled && self.gdr_decoder_failed {
+            self.gdr_enabled = false;
+            return;
+        }
+        self.gdr_enabled = enabled;
+        if !enabled {
+            self.clear_gdr_recovery_state();
+        }
+    }
+
+    /// Builder variant of [`Self::set_gdr_enabled`].
+    #[must_use]
+    pub fn with_gdr_enabled(mut self, enabled: bool) -> Self {
+        self.set_gdr_enabled(enabled);
+        self
+    }
+
+    #[must_use]
+    pub fn gdr_enabled(&self) -> bool {
+        self.gdr_enabled
+    }
+
+    /// Configure the exact number of strictly contiguous `FLAG_GDR_RECOVERY` frames required
+    /// before clearing `needs_keyframe = false`. Clamped to at least `1`.
+    pub fn set_gdr_wave_expected_frames(&mut self, frames: u16) {
+        self.gdr_wave_expected_frames = frames.max(1);
+    }
+
+    /// Builder variant of [`Self::set_gdr_wave_expected_frames`].
+    #[must_use]
+    pub fn with_gdr_wave_expected_frames(mut self, frames: u16) -> Self {
+        self.set_gdr_wave_expected_frames(frames);
+        self
+    }
+
+    #[must_use]
+    pub fn gdr_wave_expected_frames(&self) -> u16 {
+        self.gdr_wave_expected_frames
+    }
+
+    /// Configure the maximum wall-clock duration (microseconds) a negotiated GDR recovery wave
+    /// may stay open before timing out and latching `needs_keyframe = true` for a forced IDR.
+    pub fn set_gdr_recovery_timeout_us(&mut self, timeout_us: u64) {
+        self.gdr_recovery_timeout_us = timeout_us;
+    }
+
+    /// Builder variant of [`Self::set_gdr_recovery_timeout_us`].
+    #[must_use]
+    pub fn with_gdr_recovery_timeout_us(mut self, timeout_us: u64) -> Self {
+        self.gdr_recovery_timeout_us = timeout_us;
+        self
+    }
+
+    #[must_use]
+    pub fn gdr_recovery_timeout_us(&self) -> u64 {
+        self.gdr_recovery_timeout_us
+    }
+
+    /// True while a negotiated `FLAG_GDR_RECOVERY` wave is actively healing a prior loss event.
+    #[must_use]
+    pub fn gdr_wave_active(&self) -> bool {
+        self.gdr_wave_active
+    }
+
+    /// Compatibility alias for [`Self::gdr_wave_active`].
+    #[must_use]
+    pub fn gdr_recovery_active(&self) -> bool {
+        self.gdr_wave_active
+    }
+
+    /// Last frame ID accepted into the active contiguous GDR recovery wave.
+    #[must_use]
+    pub fn gdr_wave_last_frame_id(&self) -> Option<u32> {
+        self.gdr_wave_last_frame_id
+    }
+
+    /// Count of uninterrupted contiguous `FLAG_GDR_RECOVERY` frames accepted in the current wave.
+    #[must_use]
+    pub fn gdr_wave_contiguous_count(&self) -> u16 {
+        self.gdr_wave_contiguous_count
+    }
+
+    /// Number of `FLAG_GDR_RECOVERY` frames admitted during the current recovery wave.
+    #[must_use]
+    pub fn gdr_recovery_frames_seen(&self) -> u32 {
+        u32::from(self.gdr_wave_contiguous_count)
+    }
+
+    /// True after a GDR wave aborted (gap, eviction, premature P-frame, timeout, or decoder
+    /// failure) and recovery is latched to full IDR until a real keyframe completes.
+    #[must_use]
+    pub fn gdr_fallback_to_idr(&self) -> bool {
+        self.gdr_fallback_to_idr
+    }
+
+    #[inline]
+    fn clear_gdr_recovery_state(&mut self) {
+        self.gdr_wave_active = false;
+        self.gdr_wave_started_us = None;
+        self.gdr_wave_last_frame_id = None;
+        self.gdr_wave_contiguous_count = 0;
+        self.gdr_fallback_to_idr = false;
+    }
+
+    #[inline]
+    fn abort_gdr_wave_to_idr(&mut self) {
+        self.gdr_wave_active = false;
+        self.gdr_wave_started_us = None;
+        self.gdr_wave_last_frame_id = None;
+        self.gdr_wave_contiguous_count = 0;
+        self.gdr_fallback_to_idr = true;
+        self.needs_keyframe = true;
+    }
+
+    /// Abort any active GDR wave, disable GDR for the remainder of the session, and latch
+    /// `needs_keyframe = true` so any decoder that fails to reconstruct missing references
+    /// immediately falls back to full IDR recovery.
+    pub fn notify_decoder_gdr_failure(&mut self) {
+        self.gdr_decoder_failed = true;
+        self.gdr_enabled = false;
+        self.abort_gdr_wave_to_idr();
+    }
+
+    /// Check whether an active GDR recovery wave has exceeded [`Self::gdr_recovery_timeout_us`].
+    /// When expired, aborts the wave, latches `gdr_fallback_to_idr = true` and
+    /// `needs_keyframe = true`, and blocks further `FLAG_GDR_RECOVERY` admissions until a real
+    /// keyframe arrives.
+    pub fn poll_gdr_timeout_at(&mut self, now_us: u64) -> bool {
+        if self.gdr_wave_active
+            && self.needs_keyframe
+            && let Some(started_us) = self.gdr_wave_started_us
+            && now_us.saturating_sub(started_us) >= self.gdr_recovery_timeout_us
+        {
+            self.abort_gdr_wave_to_idr();
+            return true;
+        }
+        false
     }
 
     /// Enable a brief reorder grace window (microseconds) before evicting an older incomplete
@@ -1396,7 +1622,12 @@ impl FrameReassembler {
         self.in_flight.remove(&oldest);
         self.evicted_through = Some(self.evicted_through.map_or(oldest, |p| p.max(oldest)));
         self.stats.frames_dropped_incomplete += 1;
-        self.needs_keyframe = true;
+        if self.gdr_wave_active {
+            // Any mid-wave slice drop/eviction breaks contiguity: abort the wave and latch IDR.
+            self.abort_gdr_wave_to_idr();
+        } else {
+            self.needs_keyframe = true;
+        }
         self.pending_drops.push(ReassemblerDrop {
             frame_id: oldest,
             reason: ReassemblerDropReason::IncompleteEvicted,
@@ -1724,7 +1955,7 @@ impl FrameReassembler {
 
     /// Latch `needs_keyframe` when downstream hardware decode fails on a corrupted reference.
     pub fn mark_decode_error(&mut self) {
-        self.needs_keyframe = true;
+        self.abort_gdr_wave_to_idr();
     }
 
     /// Finalize a completed frame `frame_id` currently in `self.in_flight`, evicting any older
@@ -1732,8 +1963,12 @@ impl FrameReassembler {
     fn finalize_completed_frame(
         &mut self,
         frame_id: u32,
+        now_us: u64,
     ) -> Result<Option<EncodedFrame>, MediaError> {
+        let _ = self.poll_gdr_timeout_at(now_us);
         let finished = self.in_flight.remove(&frame_id).expect("entry exists");
+        let is_gdr_recovery = (finished.header.flags & FLAG_GDR_RECOVERY) != 0;
+        let is_gdr_wave_start = (finished.header.flags & FLAG_GDR_WAVE_START) != 0;
         let assembled = finished.assemble()?;
         self.stats.frames_completed += 1;
         if finished.fec_recovered {
@@ -1794,13 +2029,121 @@ impl FrameReassembler {
         }
 
         self.last_completed_frame = Some(frame_id);
+        let loss_event = had_gap || had_incomplete_evictions;
 
         if assembled.is_keyframe {
             self.needs_keyframe = false;
+            self.clear_gdr_recovery_state();
             Ok(Some(assembled))
-        } else if self.needs_keyframe || had_gap || had_incomplete_evictions {
-            // Reference chain broken: latch IDR request and suppress dependent P-frames
-            // until a fresh keyframe arrives.
+        } else if self.gdr_enabled && !self.gdr_fallback_to_idr {
+            if is_gdr_recovery {
+                if self.gdr_wave_active {
+                    let is_contiguous = !loss_event
+                        && self
+                            .gdr_wave_last_frame_id
+                            .is_some_and(|prev| frame_id == prev.wrapping_add(1));
+                    if !is_contiguous {
+                        // Missing frame or eviction mid-wave: abort immediately and latch IDR.
+                        self.abort_gdr_wave_to_idr();
+                        self.stats.frames_suppressed_awaiting_keyframe += 1;
+                        self.pending_drops.push(ReassemblerDrop {
+                            frame_id,
+                            reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                        });
+                        Ok(None)
+                    } else if is_gdr_wave_start {
+                        // Encoder restarted the GDR wave from block 0 while a wave was active:
+                        // restart the contiguous window so a full new wave must arrive before
+                        // clearing `needs_keyframe`.
+                        self.gdr_wave_started_us = Some(now_us);
+                        self.gdr_wave_last_frame_id = Some(frame_id);
+                        self.gdr_wave_contiguous_count = 1;
+                        self.stats.frames_gdr_recovery_admitted += 1;
+                        if self.gdr_wave_contiguous_count >= self.gdr_wave_expected_frames {
+                            self.needs_keyframe = false;
+                            self.clear_gdr_recovery_state();
+                        } else {
+                            self.needs_keyframe = true;
+                        }
+                        Ok(Some(assembled))
+                    } else {
+                        self.gdr_wave_last_frame_id = Some(frame_id);
+                        self.gdr_wave_contiguous_count =
+                            self.gdr_wave_contiguous_count.saturating_add(1);
+                        self.stats.frames_gdr_recovery_admitted += 1;
+                        // Keep `needs_keyframe = true` until an uninterrupted contiguous wave
+                        // reaches `gdr_wave_expected_frames`. Once reached, clear all wave fields.
+                        if self.gdr_wave_contiguous_count >= self.gdr_wave_expected_frames {
+                            self.needs_keyframe = false;
+                            self.clear_gdr_recovery_state();
+                        } else {
+                            self.needs_keyframe = true;
+                        }
+                        Ok(Some(assembled))
+                    }
+                } else if self.needs_keyframe || loss_event {
+                    if is_gdr_wave_start && !had_incomplete_evictions {
+                        self.gdr_wave_active = true;
+                        self.gdr_wave_started_us = Some(now_us);
+                        self.gdr_wave_last_frame_id = Some(frame_id);
+                        self.gdr_wave_contiguous_count = 1;
+                        self.stats.frames_gdr_recovery_admitted += 1;
+                        if self.gdr_wave_contiguous_count >= self.gdr_wave_expected_frames {
+                            self.needs_keyframe = false;
+                            self.clear_gdr_recovery_state();
+                        } else {
+                            self.needs_keyframe = true;
+                        }
+                        Ok(Some(assembled))
+                    } else {
+                        // Mid-wave GDR frame without wave-start (or with an incomplete eviction
+                        // during handoff): reject and latch full IDR recovery.
+                        self.abort_gdr_wave_to_idr();
+                        self.stats.frames_suppressed_awaiting_keyframe += 1;
+                        self.pending_drops.push(ReassemblerDrop {
+                            frame_id,
+                            reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                        });
+                        Ok(None)
+                    }
+                } else {
+                    Ok(Some(assembled))
+                }
+            } else if self.gdr_wave_active
+                && !loss_event
+                && self.gdr_wave_contiguous_count >= self.gdr_wave_expected_frames
+            {
+                // First clean non-GDR P-frame after an uninterrupted full GDR wave clears state.
+                self.clear_gdr_recovery_state();
+                self.needs_keyframe = false;
+                Ok(Some(assembled))
+            } else if self.gdr_wave_active {
+                // Ordinary P-frame arrived before the GDR wave completed contiguously (or with a
+                // loss event): abort wave and latch full IDR recovery.
+                self.abort_gdr_wave_to_idr();
+                self.stats.frames_suppressed_awaiting_keyframe += 1;
+                self.pending_drops.push(ReassemblerDrop {
+                    frame_id,
+                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                });
+                Ok(None)
+            } else if self.needs_keyframe || loss_event {
+                // Ordinary P-frame arrived on an initial loss before the host started a GDR wave:
+                // suppress it and keep `needs_keyframe = true`, while still allowing a subsequent
+                // `FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START` frame to start recovery.
+                self.needs_keyframe = true;
+                self.stats.frames_suppressed_awaiting_keyframe += 1;
+                self.pending_drops.push(ReassemblerDrop {
+                    frame_id,
+                    reason: ReassemblerDropReason::SuppressedAwaitingKeyframe,
+                });
+                Ok(None)
+            } else {
+                Ok(Some(assembled))
+            }
+        } else if self.needs_keyframe || loss_event {
+            // Legacy IDR-gated recovery (or post-timeout GDR fallback): suppress dependent
+            // P-frames until a fresh keyframe arrives.
             self.needs_keyframe = true;
             self.stats.frames_suppressed_awaiting_keyframe += 1;
             self.pending_drops.push(ReassemblerDrop {
@@ -1816,6 +2159,7 @@ impl FrameReassembler {
     /// Emit the next ready frame from `self.in_flight` at timestamp `now_us`, honoring
     /// `reorder_grace_us` for older FEC-recoverable frames and in-flight keyframes.
     fn try_emit_ready(&mut self, now_us: u64) -> Result<Option<EncodedFrame>, MediaError> {
+        let _ = self.poll_gdr_timeout_at(now_us);
         loop {
             // A completed keyframe resets the reference chain and never waits for older P-frames.
             if let Some(&kf_id) = self
@@ -1825,7 +2169,7 @@ impl FrameReassembler {
                 .find(|(_, f)| f.is_complete() && (f.header.flags & FLAG_KEYFRAME) != 0)
                 .map(|(id, _)| id)
             {
-                return self.finalize_completed_frame(kf_id);
+                return self.finalize_completed_frame(kf_id, now_us);
             }
 
             let Some(&ready_id) = self
@@ -1867,10 +2211,16 @@ impl FrameReassembler {
                 }
             }
 
-            if let Some(frame) = self.finalize_completed_frame(ready_id)? {
+            if let Some(frame) = self.finalize_completed_frame(ready_id, now_us)? {
                 return Ok(Some(frame));
             }
         }
+    }
+
+    /// Returns `true` when at least one partial (incomplete) frame is buffered in flight.
+    #[must_use]
+    pub fn has_incomplete_frames(&self) -> bool {
+        self.in_flight.values().any(|f| !f.is_complete())
     }
 
     /// Poll for any buffered completed frame that is now unblocked (after an older frame
@@ -4757,5 +5107,679 @@ mod tests {
         rx3.fence_nack_state();
         assert!(rx3.next_nack_check_us(1_020, 2_000, 6, true).is_none());
         assert!(rx3.poll_nacks(1_020, 2_000, 6, true).is_empty());
+    }
+
+    #[test]
+    fn gdr_flag_has_no_collision_and_magic_is_gdr1() {
+        assert_eq!(MAGIC_GDR1, *b"GDR1");
+        let existing_flags = FLAG_KEYFRAME
+            | FLAG_HAS_PARAM_SETS
+            | FLAG_IDLE_HEARTBEAT
+            | FLAG_HAS_EXT_META
+            | FLAG_FEC_STRIDED;
+        assert_eq!(FLAG_GDR_RECOVERY & existing_flags, 0);
+        assert_eq!(
+            FLAG_GDR_WAVE_START & (existing_flags | FLAG_GDR_RECOVERY),
+            0
+        );
+        assert_eq!(FLAG_GDR_RECOVERY & 0xFF00, 0);
+        assert_eq!(FLAG_GDR_WAVE_START & 0xFF00, 0);
+
+        let frame = sample_frame(1, 2_000, false);
+        let slices = slice_encoded_frame_with_flags(
+            &frame,
+            1_200,
+            SliceConfig::default(),
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        );
+        assert!(!slices.is_empty());
+        for s in &slices {
+            let hdr = VideoSliceHeader::decode(s).expect("valid slice header");
+            assert_ne!(hdr.flags & FLAG_GDR_RECOVERY, 0);
+            assert_ne!(hdr.flags & FLAG_GDR_WAVE_START, 0);
+            assert_eq!(hdr.flags & FLAG_KEYFRAME, 0);
+        }
+    }
+
+    #[test]
+    fn gdr_legacy_mode_suppresses_p_frames_until_idr() {
+        let mut rx = FrameReassembler::new(4);
+        assert!(!rx.gdr_enabled());
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Deliver initial keyframe (id=1).
+        let kf = sample_frame(1, 2_000, true);
+        for s in slice_encoded_frame(&kf, 1_200, cfg) {
+            let _ = rx.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        assert!(!rx.needs_keyframe());
+
+        // Drop frame 2 completely, then send frame 3 flagged with FLAG_GDR_RECOVERY | WAVE_START.
+        let p3 = sample_frame(3, 1_000, false);
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &p3,
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            if let Some(f) = rx.push_datagram_bytes_at(s, 2_000).unwrap() {
+                out3 = Some(f);
+            }
+        }
+        assert!(out3.is_none(), "legacy peer must suppress GDR wave P-frame");
+        assert!(rx.needs_keyframe());
+        assert_eq!(rx.stats().frames_suppressed_awaiting_keyframe, 1);
+        assert_eq!(rx.stats().frames_gdr_recovery_admitted, 0);
+
+        // Fresh IDR clears suppression.
+        let kf4 = sample_frame(4, 2_000, true);
+        let mut out4 = None;
+        for s in slice_encoded_frame(&kf4, 1_200, cfg) {
+            if let Some(f) = rx.push_datagram_bytes_at(s, 3_000).unwrap() {
+                out4 = Some(f);
+            }
+        }
+        assert_eq!(out4.expect("IDR admitted").frame_id, 4);
+        assert!(!rx.needs_keyframe());
+    }
+
+    #[test]
+    fn gdr_negotiated_mode_admits_wave_and_clears_on_completion() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3)
+            .with_gdr_recovery_timeout_us(200_000);
+        assert!(rx.gdr_enabled());
+        assert_eq!(rx.gdr_wave_expected_frames(), 3);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Initial IDR (id=1).
+        let kf = sample_frame(1, 2_000, true);
+        let mut got = None;
+        for s in slice_encoded_frame(&kf, 1_200, cfg) {
+            got = rx.push_datagram_bytes_at(s, 1_000).unwrap().or(got);
+        }
+        assert_eq!(got.unwrap().frame_id, 1);
+
+        // Drop frame 2 entirely; frame 3 arrives as an unflagged P-frame before host learns of loss.
+        let p3 = sample_frame(3, 1_000, false);
+        let mut out3 = None;
+        for s in slice_encoded_frame(&p3, 1_200, cfg) {
+            out3 = rx.push_datagram_bytes_at(s, 17_000).unwrap().or(out3);
+        }
+        assert!(out3.is_none(), "unflagged P-frame after loss is suppressed");
+        assert!(rx.needs_keyframe());
+        assert!(!rx.gdr_wave_active());
+        assert!(!rx.gdr_fallback_to_idr());
+
+        // Host starts a 3-frame contiguous GDR recovery wave (ids 4, 5, 6).
+        for (idx, fid) in [4u32, 5, 6].into_iter().enumerate() {
+            let p = sample_frame(fid, 1_200, false);
+            let ts = 33_000 + idx as u64 * 16_000;
+            let flags = if idx == 0 {
+                FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START
+            } else {
+                FLAG_GDR_RECOVERY
+            };
+            let mut out = None;
+            for s in slice_encoded_frame_with_flags(&p, 1_200, cfg, false, flags) {
+                out = rx.push_datagram_bytes_at(s, ts).unwrap().or(out);
+            }
+            assert_eq!(
+                out.expect("GDR recovery frame must be admitted").frame_id,
+                fid
+            );
+            if idx < 2 {
+                assert!(rx.gdr_wave_active());
+                assert_eq!(rx.gdr_wave_last_frame_id(), Some(fid));
+                assert_eq!(rx.gdr_wave_contiguous_count(), (idx + 1) as u16);
+                assert_eq!(rx.gdr_recovery_frames_seen(), (idx + 1) as u32);
+                assert!(rx.needs_keyframe());
+            } else {
+                // Completing the 3rd contiguous frame clears wave state and `needs_keyframe`.
+                assert!(!rx.gdr_wave_active());
+                assert_eq!(rx.gdr_wave_last_frame_id(), None);
+                assert_eq!(rx.gdr_wave_contiguous_count(), 0);
+                assert_eq!(rx.gdr_recovery_frames_seen(), 0);
+                assert!(!rx.needs_keyframe());
+            }
+        }
+        assert_eq!(rx.stats().frames_gdr_recovery_admitted, 3);
+        assert_eq!(rx.stats().frames_suppressed_awaiting_keyframe, 1);
+
+        // First clean non-GDR P-frame (id=7) completes the wave and clears recovery state.
+        let p7 = sample_frame(7, 1_000, false);
+        let mut out7 = None;
+        for s in slice_encoded_frame(&p7, 1_200, cfg) {
+            out7 = rx.push_datagram_bytes_at(s, 82_000).unwrap().or(out7);
+        }
+        assert_eq!(out7.expect("post-wave P-frame admitted").frame_id, 7);
+        assert!(!rx.gdr_wave_active());
+        assert!(!rx.needs_keyframe());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 0);
+        assert_eq!(rx.gdr_wave_last_frame_id(), None);
+    }
+
+    #[test]
+    fn gdr_missing_frame_mid_wave_aborts_and_latches_idr() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3)
+            .with_gdr_recovery_timeout_us(200_000);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Deliver IDR (id=1) and clean P-frame (id=2).
+        for (fid, ts) in [(1u32, 1_000u64), (2, 17_000)] {
+            let mut out = None;
+            for s in slice_encoded_frame(&sample_frame(fid, 1_500, fid == 1), 1_200, cfg) {
+                out = rx.push_datagram_bytes_at(s, ts).unwrap().or(out);
+            }
+            assert_eq!(out.expect("baseline frame").frame_id, fid);
+        }
+        assert!(!rx.needs_keyframe());
+
+        // Lose frame 3 -> receive GDR wave-start frame 4.
+        let mut out4 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(4, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out4 = rx.push_datagram_bytes_at(s, 49_000).unwrap().or(out4);
+        }
+        assert_eq!(out4.expect("wave start frame 4 admitted").frame_id, 4);
+        assert!(rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 1);
+        assert!(
+            rx.needs_keyframe(),
+            "incomplete wave must keep needs_keyframe latched"
+        );
+
+        // Drop frame 5 -> receive GDR frame 6 (gap mid-wave).
+        let mut out6 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(6, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY,
+        ) {
+            out6 = rx.push_datagram_bytes_at(s, 81_000).unwrap().or(out6);
+        }
+        assert!(out6.is_none(), "mid-wave gap must reject frame 6");
+        assert!(!rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 0);
+        assert_eq!(rx.gdr_wave_last_frame_id(), None);
+        assert!(rx.gdr_fallback_to_idr());
+        assert!(rx.needs_keyframe());
+
+        // Receive ordinary P-frame 7 -> MUST be rejected and keep needs_keyframe latched.
+        let mut out7 = None;
+        for s in slice_encoded_frame(&sample_frame(7, 1_200, false), 1_200, cfg) {
+            out7 = rx.push_datagram_bytes_at(s, 97_000).unwrap().or(out7);
+        }
+        assert!(
+            out7.is_none(),
+            "ordinary frame 7 must be rejected after wave abort"
+        );
+        assert!(rx.needs_keyframe());
+        assert!(rx.gdr_fallback_to_idr());
+
+        // Even a fresh GDR wave-start (id=8) stays blocked until a real IDR arrives.
+        let mut out8 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(8, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out8 = rx.push_datagram_bytes_at(s, 113_000).unwrap().or(out8);
+        }
+        assert!(
+            out8.is_none(),
+            "post-abort GDR frame must remain suppressed until IDR"
+        );
+        assert!(rx.needs_keyframe());
+
+        // Only a subsequent IDR (id=9) clears needs_keyframe and fallback latch.
+        let mut out9 = None;
+        for s in slice_encoded_frame(&sample_frame(9, 2_000, true), 1_200, cfg) {
+            out9 = rx.push_datagram_bytes_at(s, 129_000).unwrap().or(out9);
+        }
+        assert_eq!(out9.expect("IDR clears latch").frame_id, 9);
+        assert!(!rx.needs_keyframe());
+        assert!(!rx.gdr_fallback_to_idr());
+    }
+
+    #[test]
+    fn gdr_rejects_premature_p_frame_missing_wave_start_and_eviction() {
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Case 1: GDR frame without FLAG_GDR_WAVE_START after loss cannot start a wave.
+        let mut rx1 = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        for s in slice_encoded_frame(&sample_frame(1, 1_500, true), 1_200, cfg) {
+            let _ = rx1.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY,
+        ) {
+            out3 = rx1.push_datagram_bytes_at(s, 17_000).unwrap().or(out3);
+        }
+        assert!(out3.is_none());
+        assert!(rx1.needs_keyframe());
+        assert!(rx1.gdr_fallback_to_idr());
+
+        // Case 2: Ordinary P-frame before wave reaches expected length aborts and latches IDR.
+        let mut rx2 = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        for s in slice_encoded_frame(&sample_frame(1, 1_500, true), 1_200, cfg) {
+            let _ = rx2.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out3 = rx2.push_datagram_bytes_at(s, 17_000).unwrap().or(out3);
+        }
+        assert_eq!(out3.unwrap().frame_id, 3);
+        let mut out4 = None;
+        for s in slice_encoded_frame(&sample_frame(4, 1_200, false), 1_200, cfg) {
+            out4 = rx2.push_datagram_bytes_at(s, 33_000).unwrap().or(out4);
+        }
+        assert!(out4.is_none());
+        assert!(!rx2.gdr_wave_active());
+        assert!(rx2.gdr_fallback_to_idr());
+        assert!(rx2.needs_keyframe());
+
+        // Case 3: Capacity eviction mid-wave aborts wave and latches IDR.
+        let mut rx3 = FrameReassembler::new(2)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        for s in slice_encoded_frame(&sample_frame(1, 1_500, true), 1_200, cfg) {
+            let _ = rx3.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            let _ = rx3.push_datagram_bytes_at(s, 17_000).unwrap();
+        }
+        assert!(rx3.gdr_wave_active());
+        // Inject 1 slice each of frames 4, 5, 6 (multi-slice) so frame 4 is evicted incomplete.
+        for fid in [4u32, 5, 6] {
+            let slices = slice_encoded_frame_with_flags(
+                &sample_frame(fid, 3_000, false),
+                1_200,
+                cfg,
+                false,
+                FLAG_GDR_RECOVERY,
+            );
+            let _ = rx3
+                .push_datagram_bytes_at(slices[0].clone(), 33_000 + u64::from(fid) * 1_000)
+                .unwrap();
+        }
+        assert!(!rx3.gdr_wave_active());
+        assert!(rx3.gdr_fallback_to_idr());
+        assert!(rx3.needs_keyframe());
+    }
+
+    #[test]
+    fn gdr_notify_decoder_failure_disables_gdr_and_latches_idr() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        for s in slice_encoded_frame(&sample_frame(1, 1_500, true), 1_200, cfg) {
+            let _ = rx.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            let _ = rx.push_datagram_bytes_at(s, 17_000).unwrap();
+        }
+        assert!(rx.gdr_wave_active());
+
+        rx.notify_decoder_gdr_failure();
+        assert!(!rx.gdr_enabled());
+        assert!(!rx.gdr_wave_active());
+        assert!(rx.gdr_fallback_to_idr());
+        assert!(rx.needs_keyframe());
+
+        // IDR clears needs_keyframe, but GDR MUST remain disabled for the session.
+        let mut out4 = None;
+        for s in slice_encoded_frame(&sample_frame(4, 2_000, true), 1_200, cfg) {
+            out4 = rx.push_datagram_bytes_at(s, 33_000).unwrap().or(out4);
+        }
+        assert_eq!(out4.unwrap().frame_id, 4);
+        assert!(!rx.needs_keyframe());
+        assert!(!rx.gdr_enabled());
+
+        // Subsequent loss (drop frame 5) must reject GDR wave-start frame 6 until another IDR.
+        let mut out6 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(6, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out6 = rx.push_datagram_bytes_at(s, 49_000).unwrap().or(out6);
+        }
+        assert!(out6.is_none());
+        assert!(rx.needs_keyframe());
+    }
+
+    #[test]
+    fn gdr_negotiated_mode_falls_back_to_idr_on_stall_or_timeout() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3)
+            .with_gdr_recovery_timeout_us(100_000);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Initial IDR (id=1).
+        for s in slice_encoded_frame(&sample_frame(1, 2_000, true), 1_200, cfg) {
+            let _ = rx.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+
+        // Frame 2 lost; frame 3 starts GDR wave at t=17_000 us.
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out3 = rx.push_datagram_bytes_at(s, 17_000).unwrap().or(out3);
+        }
+        assert_eq!(out3.expect("wave start admitted").frame_id, 3);
+        assert!(rx.gdr_wave_active());
+        assert!(rx.needs_keyframe());
+
+        // Wave stalls past timeout (100 ms elapsed from 17_000 us -> 117_000 us).
+        assert!(!rx.poll_gdr_timeout_at(116_999));
+        assert!(rx.poll_gdr_timeout_at(117_000));
+        assert!(!rx.gdr_wave_active());
+        assert!(rx.gdr_fallback_to_idr());
+        assert!(rx.needs_keyframe());
+
+        // Late FLAG_GDR_RECOVERY frame after timeout MUST be suppressed until a real IDR arrives.
+        let mut out4 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(4, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out4 = rx.push_datagram_bytes_at(s, 120_000).unwrap().or(out4);
+        }
+        assert!(out4.is_none(), "post-timeout GDR frame must be suppressed");
+        assert!(rx.needs_keyframe());
+
+        // Full IDR resets timeout latch and restores normal operation (and future GDR waves).
+        let mut out5 = None;
+        for s in slice_encoded_frame(&sample_frame(5, 2_000, true), 1_200, cfg) {
+            out5 = rx.push_datagram_bytes_at(s, 130_000).unwrap().or(out5);
+        }
+        assert_eq!(out5.expect("IDR recovers").frame_id, 5);
+        assert!(!rx.needs_keyframe());
+        assert!(!rx.gdr_fallback_to_idr());
+
+        // Drop frame 6; frame 7 starts a fresh GDR wave cleanly.
+        let mut out7 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(7, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out7 = rx.push_datagram_bytes_at(s, 146_000).unwrap().or(out7);
+        }
+        assert_eq!(out7.expect("post-IDR GDR wave admitted").frame_id, 7);
+        assert!(rx.gdr_wave_active());
+    }
+
+    #[test]
+    fn gdr_restarted_wave_requires_full_contiguous_window_before_clearing_latch() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // IDR(1), then drop frame 2.
+        let mut out1 = None;
+        for s in slice_encoded_frame(&sample_frame(1, 2_000, true), 1_200, cfg) {
+            out1 = rx.push_datagram_bytes_at(s, 1_000).unwrap().or(out1);
+        }
+        assert_eq!(out1.unwrap().frame_id, 1);
+
+        // START(3) begins wave 1 (count=1, needs_keyframe=true).
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out3 = rx.push_datagram_bytes_at(s, 33_000).unwrap().or(out3);
+        }
+        assert_eq!(out3.unwrap().frame_id, 3);
+        assert!(rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 1);
+        assert!(rx.needs_keyframe());
+
+        // START(4) restarts wave from block 0 (count resets to 1, needs_keyframe=true).
+        let mut out4 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(4, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out4 = rx.push_datagram_bytes_at(s, 49_000).unwrap().or(out4);
+        }
+        assert_eq!(out4.unwrap().frame_id, 4);
+        assert!(rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 1);
+        assert_eq!(rx.gdr_wave_last_frame_id(), Some(4));
+        assert!(rx.needs_keyframe());
+
+        // RECOVERY(5) is only frame 2 of the restarted wave: needs_keyframe MUST stay true.
+        let mut out5 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(5, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY,
+        ) {
+            out5 = rx.push_datagram_bytes_at(s, 65_000).unwrap().or(out5);
+        }
+        assert_eq!(out5.unwrap().frame_id, 5);
+        assert!(rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 2);
+        assert!(rx.needs_keyframe());
+
+        // RECOVERY(6) completes all 3 contiguous frames of the restarted wave.
+        let mut out6 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(6, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY,
+        ) {
+            out6 = rx.push_datagram_bytes_at(s, 81_000).unwrap().or(out6);
+        }
+        assert_eq!(out6.unwrap().frame_id, 6);
+        assert!(!rx.gdr_wave_active());
+        assert_eq!(rx.gdr_wave_contiguous_count(), 0);
+        assert_eq!(rx.gdr_wave_last_frame_id(), None);
+        assert!(!rx.needs_keyframe());
+    }
+
+    #[test]
+    fn gdr_completed_wave_never_times_out_during_subsequent_idle() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        // Initial IDR (id=1).
+        for s in slice_encoded_frame(&sample_frame(1, 2_000, true), 1_200, cfg) {
+            let _ = rx.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+
+        // Lose frame 2, then complete a 3-frame contiguous GDR wave (ids 3, 4, 5).
+        for (idx, fid) in [3u32, 4, 5].into_iter().enumerate() {
+            let ts = 17_000 + idx as u64 * 16_000;
+            let flags = if idx == 0 {
+                FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START
+            } else {
+                FLAG_GDR_RECOVERY
+            };
+            let mut out = None;
+            for s in slice_encoded_frame_with_flags(
+                &sample_frame(fid, 1_200, false),
+                1_200,
+                cfg,
+                false,
+                flags,
+            ) {
+                out = rx.push_datagram_bytes_at(s, ts).unwrap().or(out);
+            }
+            assert_eq!(out.expect("GDR frame admitted").frame_id, fid);
+        }
+        assert!(!rx.needs_keyframe());
+        assert!(!rx.gdr_wave_active());
+        assert!(!rx.gdr_fallback_to_idr());
+        assert_eq!(rx.gdr_wave_last_frame_id(), None);
+        assert_eq!(rx.gdr_wave_contiguous_count(), 0);
+
+        // Idle past 2x DEFAULT_GDR_RECOVERY_TIMEOUT_US and poll readiness.
+        let idle_now_us = 49_000 + DEFAULT_GDR_RECOVERY_TIMEOUT_US.saturating_mul(2);
+        assert!(!rx.poll_gdr_timeout_at(idle_now_us));
+        assert!(rx.poll_ready_at(idle_now_us).unwrap().is_none());
+        assert!(!rx.needs_keyframe());
+        assert!(!rx.gdr_fallback_to_idr());
+        assert!(!rx.gdr_wave_active());
+    }
+
+    #[test]
+    fn gdr_decoder_failure_permanently_blocks_re_enabling_via_set_gdr_enabled() {
+        let mut rx = FrameReassembler::new(4)
+            .with_gdr_enabled(true)
+            .with_gdr_wave_expected_frames(3);
+        let cfg = SliceConfig {
+            fec_group_size: 0,
+            ..SliceConfig::default()
+        };
+
+        for s in slice_encoded_frame(&sample_frame(1, 2_000, true), 1_200, cfg) {
+            let _ = rx.push_datagram_bytes_at(s, 1_000).unwrap();
+        }
+        rx.notify_decoder_gdr_failure();
+        assert!(!rx.gdr_enabled());
+        assert!(rx.gdr_fallback_to_idr());
+        assert!(rx.needs_keyframe());
+
+        // Delayed MAGIC_GDR1 echo must NOT re-enable GDR after decoder failure.
+        rx.set_gdr_enabled(true);
+        assert!(!rx.gdr_enabled());
+        assert!(rx.gdr_fallback_to_idr());
+        assert!(rx.needs_keyframe());
+
+        // GDR wave-start frame stays suppressed before IDR.
+        let mut out3 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(3, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out3 = rx.push_datagram_bytes_at(s, 17_000).unwrap().or(out3);
+        }
+        assert!(out3.is_none());
+        assert!(rx.needs_keyframe());
+
+        // IDR clears needs_keyframe, but GDR remains permanently disabled even on another echo.
+        let mut out4 = None;
+        for s in slice_encoded_frame(&sample_frame(4, 2_000, true), 1_200, cfg) {
+            out4 = rx.push_datagram_bytes_at(s, 33_000).unwrap().or(out4);
+        }
+        assert_eq!(out4.unwrap().frame_id, 4);
+        assert!(!rx.needs_keyframe());
+        rx.set_gdr_enabled(true);
+        assert!(!rx.gdr_enabled());
+
+        // Drop frame 5: GDR frame 6 must stay suppressed until another IDR arrives.
+        let mut out6 = None;
+        for s in slice_encoded_frame_with_flags(
+            &sample_frame(6, 1_200, false),
+            1_200,
+            cfg,
+            false,
+            FLAG_GDR_RECOVERY | FLAG_GDR_WAVE_START,
+        ) {
+            out6 = rx.push_datagram_bytes_at(s, 49_000).unwrap().or(out6);
+        }
+        assert!(out6.is_none());
+        assert!(rx.needs_keyframe());
     }
 }

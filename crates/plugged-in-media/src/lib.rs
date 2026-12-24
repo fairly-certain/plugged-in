@@ -53,6 +53,22 @@ pub fn probe_platform_p010_support() -> bool {
     }
 }
 
+/// Runtime probe for hardware-accelerated HEVC decode chroma capabilities on the current platform.
+///
+/// On macOS/iOS, runs [`apple::probe_apple_hevc_decode_chroma`] (requiring hardware decode of a
+/// real IDR frame and `IOSurface` output). Returns `nv12_only()` on other platforms.
+#[must_use]
+pub fn probe_platform_hevc_decode_chroma() -> plugged_in_protocol::VideoChromaCapabilities {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        apple::probe_apple_hevc_decode_chroma()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        plugged_in_protocol::VideoChromaCapabilities::nv12_only()
+    }
+}
+
 /// Process-global monotonic microsecond clock for zero-alloc pipeline stage timing.
 #[inline]
 pub fn now_monotonic_us() -> u64 {
@@ -115,11 +131,18 @@ pub use types::{
 pub use wire::{
     CURSOR_DATAGRAM_LEGACY_LEN, CURSOR_DATAGRAM_LEN, CURSOR_DATAGRAM_MAGIC,
     CURSOR_FLAG_EMBEDDED_IN_VIDEO, CURSOR_FLAG_EXTENDED_META, CURSOR_FLAG_VISIBLE, CursorDatagram,
-    CursorDatagramFilter, DEFAULT_REORDER_GRACE_US, FLAG_FEC_STRIDED, FLAG_HAS_EXT_META,
-    FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler, MAGIC_NACK,
-    MAGIC_SNK1, NACK_DEBOUNCE_US, NACK_MAX_DEADLINE_US, NACK_MAX_PER_FRAME, NACK_MAX_RTT_US,
-    NACK_MIN_SPACING_US, ReassemblerDrop, ReassemblerDropReason, ReassemblerStats,
+    CursorDatagramFilter, DEFAULT_GDR_RECOVERY_TIMEOUT_US, DEFAULT_GDR_WAVE_FRAMES,
+    DEFAULT_REORDER_GRACE_US, FLAG_FEC_STRIDED, FLAG_GDR_RECOVERY, FLAG_GDR_WAVE_START,
+    FLAG_HAS_EXT_META, FLAG_HAS_PARAM_SETS, FLAG_IDLE_HEARTBEAT, FLAG_KEYFRAME, FrameReassembler,
+    MAGIC_GDR1, MAGIC_NACK, MAGIC_SNK1, NACK_DEBOUNCE_US, NACK_MAX_DEADLINE_US, NACK_MAX_PER_FRAME,
+    NACK_MAX_RTT_US, NACK_MIN_SPACING_US, ReassemblerDrop, ReassemblerDropReason, ReassemblerStats,
     SNK1_MAX_INDICES, SNK1_MAX_LEN, SNK1_MIN_LEN, SliceConfig, SliceNackRequest,
     VIDEO_SLICE_HDR_LEN, VIDEO_SLICE_MAGIC, VideoSliceHeader, slice_encoded_frame,
-    slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext, uses_deferred_parity,
+    slice_encoded_frame_cb, slice_encoded_frame_cb_with_ext, slice_encoded_frame_cb_with_flags,
+    slice_encoded_frame_with_flags, uses_deferred_parity,
 };
+
+#[cfg(target_os = "linux")]
+pub use linux::encode::probe_vaapi_gdr_capabilities;
+#[cfg(target_os = "linux")]
+pub use linux::va_gdr::{GdrRecoverySupport, VaGdrCapabilities};

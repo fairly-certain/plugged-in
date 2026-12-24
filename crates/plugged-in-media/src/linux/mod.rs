@@ -14,6 +14,7 @@ pub mod gst_ffi;
 pub mod mic_capture;
 pub mod opus;
 mod range;
+pub mod va_gdr;
 pub mod virtual_cam;
 pub mod virtual_mic;
 

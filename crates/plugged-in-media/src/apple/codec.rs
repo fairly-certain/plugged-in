@@ -807,14 +807,53 @@ impl MacHevcDecoder {
             decompression_output_ref_con: ptr::without_provenance_mut(self.callback_token),
         };
 
+        // For upgraded chroma (`P010` / `P444_8`), require hardware-accelerated decode so
+        // A-series devices (e.g. A13 iPad) never silently fall back to CPU software decode.
+        let decoder_spec_guard = if self.pixel_format != PixelFormat::Nv12 {
+            let Some(keys) = HwDecoderSpecKeys::resolve() else {
+                // SAFETY: Release `format_desc` on failure.
+                unsafe { ffi::CFRelease(format_desc.cast()) };
+                return Err(MediaError::Unavailable(
+                    "hardware HEVC decoder specification unavailable for upgraded chroma".into(),
+                ));
+            };
+            let decoder_spec = new_cf_dict(2);
+            if decoder_spec.is_null() {
+                // SAFETY: Release `format_desc` on failure.
+                unsafe { ffi::CFRelease(format_desc.cast()) };
+                return Err(MediaError::Unavailable(
+                    "failed to allocate VideoToolbox hardware decoder specification".into(),
+                ));
+            }
+            // SAFETY: Valid mutable CFDictionary and VideoToolbox SDK CFStringRef keys.
+            unsafe {
+                ffi::CFDictionarySetValue(
+                    decoder_spec,
+                    keys.enable.cast(),
+                    ffi::kCFBooleanTrue.cast(),
+                );
+                ffi::CFDictionarySetValue(
+                    decoder_spec,
+                    keys.require.cast(),
+                    ffi::kCFBooleanTrue.cast(),
+                );
+            }
+            Some(CfGuard(decoder_spec.cast()))
+        } else {
+            None
+        };
+        let decoder_spec_ref: ffi::CFDictionaryRef = decoder_spec_guard
+            .as_ref()
+            .map_or(ptr::null(), |guard| guard.0.cast());
+
         let mut session: ffi::VTDecompressionSessionRef = ptr::null_mut();
-        // SAFETY: Valid format description and destination attributes; the callback refcon is an
-        // opaque registry token that is never dereferenced.
+        // SAFETY: Valid format description, optional hardware decoder spec, and destination
+        // attributes; callback refcon is an opaque registry token that is never dereferenced.
         let status = unsafe {
             ffi::VTDecompressionSessionCreate(
                 ptr::null(),
                 format_desc,
-                ptr::null(),
+                decoder_spec_ref,
                 dst_attrs.cast(),
                 &raw const cb_rec,
                 &mut session,
@@ -1510,6 +1549,546 @@ pub fn prewarm_hevc_decoder_service() {
     }
 }
 
+/// Minimal 256×256 HEVC Main 10 (`profile_idc = 2`, Level 2.0, `yuv420p10le`) parameter sets
+/// and HVCC length-prefixed IDR generated with `ffmpeg` (`libx265`, `profile=main10`,
+/// `keyint=250`) and verified with `ffprobe`, `ffmpeg -bsf:v trace_headers`, and full decode.
+const PROBE_MAIN10_VPS: &[u8] = &[
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x03, 0x00, 0x3c, 0x92, 0x80, 0x90,
+];
+const PROBE_MAIN10_SPS: &[u8] = &[
+    0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x3c, 0xa0, 0x08, 0x08, 0x04, 0x04, 0xd9, 0x64, 0xa9, 0x24, 0xc2, 0xf0, 0x16, 0x80, 0x80,
+    0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0c, 0x84,
+];
+const PROBE_MAIN10_PPS: &[u8] = &[0x44, 0x01, 0xc0, 0x72, 0xb4, 0x74, 0x90];
+const PROBE_MAIN10_IDR: &[u8] = &[
+    0x00, 0x00, 0x00, 0x29, 0x28, 0x01, 0xac, 0x71, 0x09, 0x8e, 0xd0, 0x98, 0x33, 0xff, 0xa1, 0xc7,
+    0xeb, 0xb4, 0x42, 0xe1, 0xe8, 0x00, 0x26, 0xa0, 0x12, 0x50, 0x00, 0x00, 0x03, 0x00, 0x11, 0x10,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x66, 0x40, 0x00, 0x00, 0x03, 0x00, 0x1c, 0x30,
+];
+
+/// Minimal 256×256 HEVC Main 4:4:4 8-bit (`profile_idc = 4`, RExt, Level 2.0, `yuv444p`)
+/// parameter sets and HVCC length-prefixed IDR generated with `ffmpeg` (`libx265`,
+/// `profile=main444-8`, `keyint=250`) and verified with `ffprobe`, `ffmpeg -bsf:v trace_headers`,
+/// and full decode.
+const PROBE_MAIN444_VPS: &[u8] = &[
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x08, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x3c, 0x92, 0x80, 0x90,
+];
+const PROBE_MAIN444_SPS: &[u8] = &[
+    0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x3c, 0x90, 0x01, 0x01, 0x00, 0x80, 0xb2, 0xc9, 0x52, 0x49, 0x85, 0xe0, 0x2d, 0x01, 0x00, 0x00,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x19, 0x08,
+];
+const PROBE_MAIN444_PPS: &[u8] = &[0x44, 0x01, 0xc0, 0x72, 0x86, 0x0c, 0x47, 0x49];
+const PROBE_MAIN444_IDR: &[u8] = &[
+    0x00, 0x00, 0x00, 0x29, 0x28, 0x01, 0xac, 0x71, 0x09, 0x8e, 0xd0, 0x98, 0x33, 0xff, 0xa1, 0xc7,
+    0xeb, 0xb4, 0x42, 0xe1, 0xe8, 0x00, 0x26, 0xa0, 0x12, 0x50, 0x00, 0x00, 0x03, 0x00, 0x11, 0x10,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x66, 0x40, 0x00, 0x00, 0x03, 0x00, 0x1c, 0x30,
+];
+
+/// Outcome of a single VideoToolbox hardware HEVC decode probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwProbeOutcome {
+    Supported,
+    UnsupportedPermanent,
+    TransientError(i32),
+}
+
+/// Official Apple VideoToolbox transient decoder errors that must NOT poison the probe cache.
+/// `kVTVideoDecoderBadDataErr` (`-12909`) and unsupported-profile errors remain permanent.
+#[must_use]
+pub const fn is_transient_vt_error(status: i32) -> bool {
+    matches!(
+        status,
+        -12913 // kVTVideoDecoderNotAvailableNowErr
+        | -12911 // kVTVideoDecoderMalfunctionErr
+        | -12903 // kVTInvalidSessionErr
+    )
+}
+
+/// Classify a decoded probe frame against all five hardware zero-copy requirements:
+/// `status == 0`, non-null `image_buffer`, exact `expected_fourcc`, 2 biplanar planes, and a
+/// non-null `IOSurface` backing.
+#[must_use]
+pub const fn validate_probe_output(
+    status: i32,
+    has_image_buffer: bool,
+    actual_fourcc: u32,
+    expected_fourcc: u32,
+    plane_count: usize,
+    has_iosurface: bool,
+) -> HwProbeOutcome {
+    if status != 0 {
+        return if is_transient_vt_error(status) {
+            HwProbeOutcome::TransientError(status)
+        } else {
+            HwProbeOutcome::UnsupportedPermanent
+        };
+    }
+    if has_image_buffer && actual_fourcc == expected_fourcc && plane_count == 2 && has_iosurface {
+        HwProbeOutcome::Supported
+    } else {
+        HwProbeOutcome::UnsupportedPermanent
+    }
+}
+
+/// Combine two profile probe outcomes into a cached capability decision.
+/// Returns `(caps, cacheable)`: transient errors fail closed to `nv12_only()` WITHOUT caching.
+#[must_use]
+pub const fn resolve_hw_probe_cache_decision(
+    hevc_hw_supported: bool,
+    main444: HwProbeOutcome,
+    main10: HwProbeOutcome,
+) -> (plugged_in_protocol::VideoChromaCapabilities, bool) {
+    if !hevc_hw_supported {
+        return (
+            plugged_in_protocol::VideoChromaCapabilities::nv12_only(),
+            true,
+        );
+    }
+    if matches!(main444, HwProbeOutcome::TransientError(_))
+        || matches!(main10, HwProbeOutcome::TransientError(_))
+    {
+        return (
+            plugged_in_protocol::VideoChromaCapabilities::nv12_only(),
+            false,
+        );
+    }
+    (
+        video_chroma_capabilities_from_hw_probe(
+            true,
+            matches!(main444, HwProbeOutcome::Supported),
+            matches!(main10, HwProbeOutcome::Supported),
+        ),
+        true,
+    )
+}
+
+/// Combine raw Apple hardware-decode probe booleans into [`plugged_in_protocol::VideoChromaCapabilities`].
+///
+/// Fails closed to [`plugged_in_protocol::VideoChromaCapabilities::nv12_only`] when hardware
+/// HEVC decode is unavailable, and never reports a chroma profile that lacked hardware support.
+#[must_use]
+pub const fn video_chroma_capabilities_from_hw_probe(
+    hevc_hw_supported: bool,
+    main444_hw_ok: bool,
+    main10_hw_ok: bool,
+) -> plugged_in_protocol::VideoChromaCapabilities {
+    if !hevc_hw_supported {
+        return plugged_in_protocol::VideoChromaCapabilities::nv12_only();
+    }
+    plugged_in_protocol::VideoChromaCapabilities {
+        hevc_444_8: main444_hw_ok,
+        hevc_p010_10: main10_hw_ok,
+    }
+}
+
+struct HwDecoderSpecKeys {
+    enable: ffi::CFStringRef,
+    require: ffi::CFStringRef,
+    using_hw: ffi::CFStringRef,
+}
+
+#[cfg(target_os = "ios")]
+unsafe fn lookup_cf_string_symbol(name: &std::ffi::CStr) -> Option<ffi::CFStringRef> {
+    let rtld_default: *mut c_void = ptr::without_provenance_mut((-2_isize).cast_unsigned());
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+    // SAFETY: `dlsym` is standard Darwin libSystem C ABI; `name` is a valid NUL-terminated CStr.
+    let addr = unsafe { dlsym(rtld_default, name.as_ptr()) }.cast::<ffi::CFStringRef>();
+    if addr.is_null() {
+        return None;
+    }
+    // SAFETY: `addr` points to a non-null `CFStringRef` global exported by VideoToolbox.
+    let val = unsafe { *addr };
+    (!val.is_null()).then_some(val)
+}
+
+#[link(name = "VideoToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn VTIsHardwareDecodeSupported(codec_type: ffi::CMVideoCodecType) -> u8;
+    #[cfg(target_os = "macos")]
+    #[allow(non_upper_case_globals)]
+    static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: ffi::CFStringRef;
+}
+
+impl HwDecoderSpecKeys {
+    fn resolve() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        // SAFETY: SDK constants linked directly from VideoToolbox.framework on macOS 10.9+.
+        unsafe {
+            let enable = ffi::kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
+            let require = ffi::kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder;
+            let using_hw = kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
+            if enable.is_null() || require.is_null() || using_hw.is_null() {
+                None
+            } else {
+                Some(Self {
+                    enable,
+                    require,
+                    using_hw,
+                })
+            }
+        }
+        #[cfg(target_os = "ios")]
+        // SAFETY: Resolve iOS 17+ VideoToolbox constants dynamically via `dlsym(RTLD_DEFAULT, ...)`
+        // so `IPHONEOS_DEPLOYMENT_TARGET=16.0` links cleanly; returns `None` on iOS < 17 so
+        // probing fails closed rather than falling back to CPU decode.
+        unsafe {
+            let enable = lookup_cf_string_symbol(
+                c"kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder",
+            )?;
+            let require = lookup_cf_string_symbol(
+                c"kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder",
+            )?;
+            let using_hw = lookup_cf_string_symbol(
+                c"kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder",
+            )?;
+            Some(Self {
+                enable,
+                require,
+                using_hw,
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProbeCallbackResult {
+    invoked: bool,
+    status: ffi::OSStatus,
+    has_image_buffer: bool,
+    actual_fourcc: u32,
+    plane_count: usize,
+    has_iosurface: bool,
+}
+
+unsafe extern "C" fn vt_probe_output_callback(
+    decompression_output_ref_con: *mut c_void,
+    _source_frame_ref_con: *mut c_void,
+    status: ffi::OSStatus,
+    _info_flags: ffi::VTDecodeInfoFlags,
+    image_buffer: ffi::CVImageBufferRef,
+    _pts: ffi::CMTime,
+    _duration: ffi::CMTime,
+) {
+    if decompression_output_ref_con.is_null() {
+        return;
+    }
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferGetPixelFormatType(buffer: ffi::CVPixelBufferRef) -> ffi::OSType;
+        fn CVPixelBufferGetPlaneCount(buffer: ffi::CVPixelBufferRef) -> usize;
+    }
+    // SAFETY: `decompression_output_ref_con` points to the live heap-allocated
+    // `ProbeCallbackResult` owned by `probe_single_hevc_hw_decode`, which invalidates and waits
+    // for the probe session before dropping the box.
+    let out = unsafe { &mut *decompression_output_ref_con.cast::<ProbeCallbackResult>() };
+    out.invoked = true;
+    out.status = status;
+    out.has_image_buffer = !image_buffer.is_null();
+    if status == 0 && !image_buffer.is_null() {
+        // SAFETY: Valid non-null `CVPixelBufferRef` supplied by VideoToolbox for this callback.
+        unsafe {
+            out.actual_fourcc = CVPixelBufferGetPixelFormatType(image_buffer);
+            out.plane_count = CVPixelBufferGetPlaneCount(image_buffer);
+            out.has_iosurface = !ffi::CVPixelBufferGetIOSurface(image_buffer).is_null();
+        }
+    }
+}
+
+struct ProbeSessionGuard(ffi::VTDecompressionSessionRef);
+
+impl Drop for ProbeSessionGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Wait for any in-flight decode callback before invalidating and releasing.
+            unsafe {
+                let _ = ffi::VTDecompressionSessionWaitForAsynchronousFrames(self.0);
+                ffi::VTDecompressionSessionInvalidate(self.0);
+                ffi::CFRelease(self.0.cast());
+            }
+        }
+    }
+}
+
+fn probe_single_hevc_hw_decode(
+    keys: &HwDecoderSpecKeys,
+    vps: &[u8],
+    sps: &[u8],
+    pps: &[u8],
+    idr_hvcc: &[u8],
+    expected_fourcc: u32,
+) -> HwProbeOutcome {
+    let ptrs: [*const u8; 3] = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+    let sizes: [usize; 3] = [vps.len(), sps.len(), pps.len()];
+    let mut format_desc: ffi::CMFormatDescriptionRef = ptr::null();
+    // SAFETY: `ptrs` and `sizes` hold 3 valid raw HEVC parameter sets; HVCC NAL header length is 4.
+    let fmt_st = unsafe {
+        ffi::CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            ptr::null(),
+            3,
+            ptrs.as_ptr(),
+            sizes.as_ptr(),
+            4,
+            ptr::null(),
+            &mut format_desc,
+        )
+    };
+    if fmt_st != 0 || format_desc.is_null() {
+        return HwProbeOutcome::UnsupportedPermanent;
+    }
+    let _fmt_guard = CfGuard(format_desc.cast());
+
+    let decoder_spec = new_cf_dict(2);
+    if decoder_spec.is_null() {
+        return HwProbeOutcome::TransientError(-12913);
+    }
+    let _spec_guard = CfGuard(decoder_spec.cast());
+
+    let dst_attrs = new_cf_dict(3);
+    if dst_attrs.is_null() {
+        return HwProbeOutcome::TransientError(-12913);
+    }
+    let _dst_guard = CfGuard(dst_attrs.cast());
+
+    let iosurface_props = new_cf_dict(0);
+    if iosurface_props.is_null() {
+        return HwProbeOutcome::TransientError(-12913);
+    }
+    let _ios_guard = CfGuard(iosurface_props.cast());
+
+    let pix_fmt = cf_number_i32(expected_fourcc as i32);
+    if pix_fmt.is_null() {
+        return HwProbeOutcome::TransientError(-12913);
+    }
+    let _pix_guard = CfGuard(pix_fmt.cast());
+
+    // SAFETY: All dictionaries and CF values are non-null and retained by dictionary callbacks.
+    unsafe {
+        ffi::CFDictionarySetValue(decoder_spec, keys.enable.cast(), ffi::kCFBooleanTrue.cast());
+        ffi::CFDictionarySetValue(
+            decoder_spec,
+            keys.require.cast(),
+            ffi::kCFBooleanTrue.cast(),
+        );
+        ffi::CFDictionarySetValue(
+            dst_attrs,
+            ffi::kCVPixelBufferPixelFormatTypeKey.cast(),
+            pix_fmt.cast(),
+        );
+        ffi::CFDictionarySetValue(
+            dst_attrs,
+            ffi::kCVPixelBufferIOSurfacePropertiesKey.cast(),
+            iosurface_props.cast(),
+        );
+        ffi::CFDictionarySetValue(
+            dst_attrs,
+            ffi::kCVPixelBufferMetalCompatibilityKey.cast(),
+            ffi::kCFBooleanTrue.cast(),
+        );
+    }
+
+    // Declared strictly before `_session_guard` so `ProbeSessionGuard::drop` drains and
+    // invalidates the session before `cb_result` is freed.
+    let mut cb_result = Box::new(ProbeCallbackResult::default());
+    let cb_rec = ffi::VTDecompressionOutputCallbackRecord {
+        decompression_output_callback: Some(vt_probe_output_callback),
+        decompression_output_ref_con: (&raw mut *cb_result).cast::<c_void>(),
+    };
+
+    let mut session: ffi::VTDecompressionSessionRef = ptr::null_mut();
+    // SAFETY: `format_desc`, `decoder_spec`, `dst_attrs`, and `cb_rec` are valid for this call.
+    let status = unsafe {
+        ffi::VTDecompressionSessionCreate(
+            ptr::null(),
+            format_desc,
+            decoder_spec.cast(),
+            dst_attrs.cast(),
+            &raw const cb_rec,
+            &mut session,
+        )
+    };
+    if status != 0 || session.is_null() {
+        return if is_transient_vt_error(status) {
+            HwProbeOutcome::TransientError(status)
+        } else {
+            HwProbeOutcome::UnsupportedPermanent
+        };
+    }
+    let session_guard = ProbeSessionGuard(session);
+
+    let mut hw_val: ffi::CFTypeRef = ptr::null();
+    // SAFETY: `session` is live; verify VideoToolbox selected hardware decode (never CPU fallback).
+    let hw_st = unsafe {
+        ffi::VTSessionCopyProperty(session.cast(), keys.using_hw, ptr::null(), &mut hw_val)
+    };
+    if hw_st != 0 || hw_val.is_null() {
+        return if is_transient_vt_error(hw_st) {
+            HwProbeOutcome::TransientError(hw_st)
+        } else {
+            HwProbeOutcome::UnsupportedPermanent
+        };
+    }
+    let _hw_guard = CfGuard(hw_val);
+    // SAFETY: `hw_val` is a retained `CFBooleanRef` returned by `VTSessionCopyProperty`.
+    if unsafe { hw_val != ffi::kCFBooleanTrue } {
+        return HwProbeOutcome::UnsupportedPermanent;
+    }
+
+    // Decode the embedded 1-frame IDR access unit synchronously and verify the real output frame.
+    let len = idr_hvcc.len();
+    let mut block: ffi::CMBlockBufferRef = ptr::null_mut();
+    // SAFETY: Allocates CoreMedia-owned memory block of exact length `len`.
+    let b_st = unsafe {
+        ffi::CMBlockBufferCreateWithMemoryBlock(
+            ptr::null(),
+            ptr::null_mut(),
+            len,
+            ptr::null(),
+            ptr::null(),
+            0,
+            len,
+            ffi::kCMBlockBufferAssureMemoryNowFlag,
+            &mut block,
+        )
+    };
+    if b_st != 0 || block.is_null() {
+        return HwProbeOutcome::TransientError(-12913);
+    }
+    let _block_guard = CfGuard(block.cast());
+
+    // SAFETY: `block` has assured memory of length `len`, matching `idr_hvcc`.
+    let rep_st = unsafe {
+        ffi::CMBlockBufferReplaceDataBytes(idr_hvcc.as_ptr().cast::<c_void>(), block, 0, len)
+    };
+    if rep_st != 0 {
+        return HwProbeOutcome::UnsupportedPermanent;
+    }
+
+    let timing = ffi::CMSampleTimingInfo {
+        duration: ffi::CMTime::INVALID,
+        presentation_time_stamp: ffi::CMTime::new(0, 1000),
+        decode_time_stamp: ffi::CMTime::INVALID,
+    };
+    let sample_size = len;
+    let mut sample: ffi::CMSampleBufferRef = ptr::null_mut();
+    // SAFETY: All pointers (`block`, `format_desc`, `timing`, `sample_size`) are valid.
+    let s_st = unsafe {
+        ffi::CMSampleBufferCreateReady(
+            ptr::null(),
+            block,
+            format_desc,
+            1,
+            1,
+            &raw const timing,
+            1,
+            &raw const sample_size,
+            &mut sample,
+        )
+    };
+    if s_st != 0 || sample.is_null() {
+        return HwProbeOutcome::UnsupportedPermanent;
+    }
+    let _sample_guard = CfGuard(sample.cast());
+
+    // `decode_flags = 0` performs synchronous decode; wait on async frames as defense in depth.
+    // SAFETY: `session` and `sample` are live and valid.
+    let d_st = unsafe {
+        ffi::VTDecompressionSessionDecodeFrame(session, sample, 0, ptr::null_mut(), ptr::null_mut())
+    };
+    // SAFETY: Wait for callback completion before inspecting `cb_result`.
+    unsafe {
+        let _ = ffi::VTDecompressionSessionWaitForAsynchronousFrames(session);
+    }
+    drop(session_guard);
+
+    if d_st != 0 {
+        return if is_transient_vt_error(d_st) {
+            HwProbeOutcome::TransientError(d_st)
+        } else {
+            HwProbeOutcome::UnsupportedPermanent
+        };
+    }
+    if !cb_result.invoked {
+        return HwProbeOutcome::UnsupportedPermanent;
+    }
+    validate_probe_output(
+        cb_result.status,
+        cb_result.has_image_buffer,
+        cb_result.actual_fourcc,
+        expected_fourcc,
+        cb_result.plane_count,
+        cb_result.has_iosurface,
+    )
+}
+
+/// Cached runtime probe for Apple hardware-accelerated HEVC decode chroma capabilities
+/// (`P010` Main 10 and `P444_8` Main 4:4:4 8-bit).
+///
+/// Requires `VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)`, creates probe sessions with
+/// `EnableHardwareAcceleratedVideoDecoder` and `RequireHardwareAcceleratedVideoDecoder` set to
+/// `kCFBooleanTrue`, verifies `UsingHardwareAcceleratedVideoDecoder == kCFBooleanTrue`, and
+/// decodes a real embedded 1-frame IDR asserting `status == 0`, non-null `CVPixelBuffer`, exact
+/// pixel format FourCC, 2 biplanar planes, and non-null `IOSurface` backing.
+///
+/// Only definitive outcomes are cached in a `Mutex<Option<VideoChromaCapabilities>>`; transient
+/// VideoToolbox errors return `nv12_only()` without poisoning the cache.
+#[must_use]
+pub fn probe_apple_hevc_decode_chroma() -> plugged_in_protocol::VideoChromaCapabilities {
+    static CAPS: std::sync::Mutex<Option<plugged_in_protocol::VideoChromaCapabilities>> =
+        std::sync::Mutex::new(None);
+    if let Some(cached) = *CAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return cached;
+    }
+
+    // SAFETY: Standard read-only VideoToolbox capability query (macOS 10.13+, iOS 11.0+).
+    let hevc_hw_supported =
+        unsafe { VTIsHardwareDecodeSupported(ffi::kCMVideoCodecType_HEVC) != 0 };
+    let (caps, cacheable) = if !hevc_hw_supported {
+        resolve_hw_probe_cache_decision(
+            false,
+            HwProbeOutcome::UnsupportedPermanent,
+            HwProbeOutcome::UnsupportedPermanent,
+        )
+    } else if let Some(keys) = HwDecoderSpecKeys::resolve() {
+        let main10 = probe_single_hevc_hw_decode(
+            &keys,
+            PROBE_MAIN10_VPS,
+            PROBE_MAIN10_SPS,
+            PROBE_MAIN10_PPS,
+            PROBE_MAIN10_IDR,
+            cv_pixel_format_for(PixelFormat::P010, ColorMatrix::Bt709Full),
+        );
+        let main444 = probe_single_hevc_hw_decode(
+            &keys,
+            PROBE_MAIN444_VPS,
+            PROBE_MAIN444_SPS,
+            PROBE_MAIN444_PPS,
+            PROBE_MAIN444_IDR,
+            cv_pixel_format_for(PixelFormat::P444_8, ColorMatrix::Bt709Full),
+        );
+        resolve_hw_probe_cache_decision(true, main444, main10)
+    } else {
+        (
+            plugged_in_protocol::VideoChromaCapabilities::nv12_only(),
+            true,
+        )
+    };
+    if cacheable {
+        *CAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(caps);
+    }
+    caps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1670,6 +2249,129 @@ mod tests {
         assert!(
             take_prewarmed_hevc_decoder(PixelFormat::Nv12, ColorMatrix::Bt709Full).is_none(),
             "prewarm slot must be single-use"
+        );
+    }
+
+    #[test]
+    fn video_chroma_capabilities_from_hw_probe_gates_on_hw_decode() {
+        use plugged_in_protocol::VideoChromaCapabilities;
+
+        assert_eq!(
+            video_chroma_capabilities_from_hw_probe(false, true, true),
+            VideoChromaCapabilities::nv12_only()
+        );
+        assert_eq!(
+            video_chroma_capabilities_from_hw_probe(true, false, false),
+            VideoChromaCapabilities::nv12_only()
+        );
+        // A13 Bionic-class device: hardware Main 10 P010 without hardware 4:4:4.
+        assert_eq!(
+            video_chroma_capabilities_from_hw_probe(true, false, true),
+            VideoChromaCapabilities::hevc_p010_10()
+        );
+        assert_eq!(
+            video_chroma_capabilities_from_hw_probe(true, true, false),
+            VideoChromaCapabilities::apple_hevc_444_8()
+        );
+        assert_eq!(
+            video_chroma_capabilities_from_hw_probe(true, true, true),
+            VideoChromaCapabilities::apple_hevc_444_8_and_p010_10()
+        );
+    }
+
+    #[test]
+    fn hw_probe_validation_and_transient_cache_policy() {
+        use plugged_in_protocol::VideoChromaCapabilities;
+
+        let p010_fourcc = ffi::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+        assert_eq!(
+            validate_probe_output(0, true, p010_fourcc, p010_fourcc, 2, true),
+            HwProbeOutcome::Supported
+        );
+        // Bogus FourCC (e.g. `0x3f3f3f3f`), wrong plane count, null image, or missing IOSurface fail.
+        assert_eq!(
+            validate_probe_output(0, true, 0x3f3f_3f3f, p010_fourcc, 2, true),
+            HwProbeOutcome::UnsupportedPermanent
+        );
+        assert_eq!(
+            validate_probe_output(0, true, p010_fourcc, p010_fourcc, 1, true),
+            HwProbeOutcome::UnsupportedPermanent
+        );
+        assert_eq!(
+            validate_probe_output(0, false, p010_fourcc, p010_fourcc, 2, true),
+            HwProbeOutcome::UnsupportedPermanent
+        );
+        assert_eq!(
+            validate_probe_output(0, true, p010_fourcc, p010_fourcc, 2, false),
+            HwProbeOutcome::UnsupportedPermanent
+        );
+
+        // Transient VT errors must NOT poison the cache; permanent errors DO cache.
+        for code in [-12913, -12911, -12903] {
+            assert!(is_transient_vt_error(code));
+            assert_eq!(
+                validate_probe_output(code, false, 0, p010_fourcc, 0, false),
+                HwProbeOutcome::TransientError(code)
+            );
+            assert_eq!(
+                resolve_hw_probe_cache_decision(
+                    true,
+                    HwProbeOutcome::Supported,
+                    HwProbeOutcome::TransientError(code),
+                ),
+                (VideoChromaCapabilities::nv12_only(), false)
+            );
+        }
+        assert!(!is_transient_vt_error(-12909));
+        assert_eq!(
+            resolve_hw_probe_cache_decision(
+                true,
+                HwProbeOutcome::UnsupportedPermanent,
+                HwProbeOutcome::Supported,
+            ),
+            (VideoChromaCapabilities::hevc_p010_10(), true)
+        );
+        assert_eq!(
+            resolve_hw_probe_cache_decision(
+                false,
+                HwProbeOutcome::TransientError(-12913),
+                HwProbeOutcome::TransientError(-12913),
+            ),
+            (VideoChromaCapabilities::nv12_only(), true)
+        );
+    }
+
+    #[test]
+    fn apple_hevc_decode_chroma_probe_is_cached_and_valid() {
+        let first = probe_apple_hevc_decode_chroma();
+        let second = probe_apple_hevc_decode_chroma();
+        assert_eq!(first, second, "cached probe result must be stable");
+    }
+
+    #[test]
+    #[ignore = "requires Apple Silicon VideoToolbox hardware"]
+    fn apple_hevc_decode_chroma_hardware_probe_apple_silicon() {
+        let caps = probe_apple_hevc_decode_chroma();
+        assert!(
+            caps.hevc_p010_10,
+            "Apple Silicon must decode HEVC Main 10 IDR in hardware into IOSurface xf20"
+        );
+        assert!(
+            caps.hevc_444_8,
+            "Apple Silicon must decode HEVC Main 4:4:4 8-bit IDR in hardware into IOSurface 444f"
+        );
+        let keys = HwDecoderSpecKeys::resolve().expect("VT hardware spec keys");
+        // Replacing FourCC with bogus 0x3f3f3f3f must deterministically fail the real IDR probe.
+        assert_eq!(
+            probe_single_hevc_hw_decode(
+                &keys,
+                PROBE_MAIN10_VPS,
+                PROBE_MAIN10_SPS,
+                PROBE_MAIN10_PPS,
+                PROBE_MAIN10_IDR,
+                0x3f3f_3f3f,
+            ),
+            HwProbeOutcome::UnsupportedPermanent
         );
     }
 }

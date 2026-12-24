@@ -12,7 +12,7 @@ pub mod mic_capture;
 pub use avc_encode::AppleAvcEncoder;
 pub use codec::{
     AppleAvcDecoder, AppleHevcDecoder, ApplePixelBuffer, MacAvcDecoder, MacHevcDecoder,
-    MacPixelBuffer,
+    MacPixelBuffer, probe_apple_hevc_decode_chroma, video_chroma_capabilities_from_hw_probe,
 };
 
 /// Convert an Apple `CACurrentMediaTime()` / `CAMetalDrawable.presentedTime` timestamp (seconds

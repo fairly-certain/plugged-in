@@ -1083,6 +1083,319 @@ unsafe extern "C" fn pipewire_refine_destroy(user_data: *mut c_void) {
     }
 }
 
+/// Shared state for the zero-motion-overhead `pw_tile_tap:src` buffer probe that retains a
+/// single latest PipeWire/live buffer and drops it before `vapostproc` during motion, then
+/// pushes one shallow copy on demand into `vapostproc ! RGBA ! tile_sink` after quiet settle.
+struct PipeWireStaticTileState {
+    api: &'static GstApi,
+    last_buf: Mutex<Option<usize>>,
+    closing: AtomicBool,
+}
+
+impl Drop for PipeWireStaticTileState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.last_buf.lock()
+            && let Some(buf_addr) = guard.take()
+        {
+            // SAFETY: Last owner of `PipeWireStaticTileState`; release any retained buffer.
+            unsafe { (self.api.gst_mini_object_unref)(buf_addr as *mut c_void) };
+        }
+    }
+}
+
+struct PipeWireStaticTileTap {
+    pad: *mut c_void,
+    tile_sink: *mut c_void,
+    buf_probe_id: c_ulong,
+    state: Arc<PipeWireStaticTileState>,
+}
+
+// SAFETY: `pad` and `tile_sink` are owned exclusively by `PipeWireStaticTileTap` and only
+// accessed during `capture_settled_rgba(&mut self)` and `teardown(&mut self)` before `STATE_NULL`.
+unsafe impl Send for PipeWireStaticTileTap {}
+
+impl PipeWireStaticTileTap {
+    fn install(api: &'static GstApi, pipeline: *mut c_void) -> Option<Self> {
+        // SAFETY: `pipeline` is a live `GstPipeline` containing `identity name=pw_tile_tap`.
+        let tap = unsafe { api.bin_get_by_name(pipeline, "pw_tile_tap") }.ok()?;
+        // SAFETY: `tap` is a live `GstElement`; `"src"` is a valid NUL-terminated pad name.
+        let pad = unsafe { (api.gst_element_get_static_pad)(tap, c"src".as_ptr()) };
+        // SAFETY: Release our temporary ref to the `identity` element.
+        unsafe { (api.gst_object_unref)(tap) };
+        if pad.is_null() {
+            return None;
+        }
+        // SAFETY: `pipeline` is a live `GstPipeline` containing `appsink name=tile_sink`.
+        let Ok(tile_sink) = (unsafe { api.bin_get_by_name(pipeline, "tile_sink") }) else {
+            // SAFETY: Release `pad` before returning `None`.
+            unsafe { (api.gst_object_unref)(pad) };
+            return None;
+        };
+        let state = Arc::new(PipeWireStaticTileState {
+            api,
+            last_buf: Mutex::new(None),
+            closing: AtomicBool::new(false),
+        });
+        let probe_ptr = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
+        // SAFETY: Registers a `GST_PAD_PROBE_TYPE_BUFFER` probe on `pw_tile_tap:src`; GStreamer
+        // invokes `pipewire_static_tile_destroy` when removed or when the pad is destroyed.
+        let buf_probe_id = unsafe {
+            (api.gst_pad_add_probe)(
+                pad,
+                GST_PAD_PROBE_TYPE_BUFFER,
+                pipewire_static_tile_buffer_probe,
+                probe_ptr,
+                Some(pipewire_static_tile_destroy),
+            )
+        };
+        if buf_probe_id == 0 {
+            // SAFETY: Registration of a BUFFER probe failed (never executes synchronously), so
+            // reclaim `probe_ptr` and release `pad` + `tile_sink`.
+            unsafe {
+                drop(Arc::from_raw(probe_ptr as *const PipeWireStaticTileState));
+                (api.gst_object_unref)(tile_sink);
+                (api.gst_object_unref)(pad);
+            }
+            return None;
+        }
+        Some(Self {
+            pad,
+            tile_sink,
+            buf_probe_id,
+            state,
+        })
+    }
+
+    fn capture_rgba(&mut self, width: u32, height: u32, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w.checked_mul(4)?;
+        let expected_len = row_bytes.checked_mul(h)?;
+        if h == 0 || self.pad.is_null() || self.tile_sink.is_null() {
+            return None;
+        }
+        let has_buf = self
+            .state
+            .last_buf
+            .lock()
+            .is_ok_and(|g| !self.state.closing.load(Ordering::Acquire) && g.is_some());
+        if !has_buf {
+            return None;
+        }
+        let api = self.state.api;
+        // Drain any stale sample queued in `tile_sink` before triggering a fresh RGBA conversion.
+        loop {
+            // SAFETY: `self.tile_sink` is an owned live `appsink` element.
+            let stale = unsafe { (api.gst_app_sink_try_pull_sample)(self.tile_sink, 0) };
+            if stale.is_null() {
+                break;
+            }
+            // SAFETY: Release drained stale `GstSample`.
+            unsafe { (api.gst_sample_unref)(stale) };
+        }
+        let probe_ptr = Arc::into_raw(Arc::clone(&self.state)) as *mut c_void;
+        // SAFETY: `self.pad` is an owned ref to `pw_tile_tap:src` kept alive until `teardown`
+        // (before `STATE_NULL`). GStreamer calls `pipewire_static_tile_destroy` exactly once when
+        // the one-shot `IDLE` probe finishes or on pad teardown.
+        let _probe_id = unsafe {
+            (api.gst_pad_add_probe)(
+                self.pad,
+                GST_PAD_PROBE_TYPE_IDLE,
+                pipewire_static_tile_idle_probe,
+                probe_ptr,
+                Some(pipewire_static_tile_destroy),
+            )
+        };
+        // Pull the converted RGBA sample with a bounded 50 ms timeout.
+        // SAFETY: `self.tile_sink` is an owned live `appsink` element.
+        let sample_raw = unsafe { (api.gst_app_sink_try_pull_sample)(self.tile_sink, 50_000_000) };
+        if sample_raw.is_null() {
+            return None;
+        }
+        // SAFETY: Map the RGBA sample read-only, unpack tightly packed `w * h * 4` bytes
+        // respecting any `GstVideoMeta` row stride/offset, then unmap and unref the sample.
+        unsafe {
+            let buf = (api.gst_sample_get_buffer)(sample_raw);
+            if buf.is_null() {
+                (api.gst_sample_unref)(sample_raw);
+                return None;
+            }
+            let mut map: GstMapInfo = std::mem::zeroed();
+            if (api.gst_buffer_map)(buf, &mut map, GST_MAP_READ) == 0 {
+                (api.gst_sample_unref)(sample_raw);
+                return None;
+            }
+            let vmeta = (api.gst_buffer_get_video_meta)(buf);
+            let (plane_offset, row_stride) = if !vmeta.is_null() {
+                let vm = &*vmeta;
+                let stride_i = vm.stride[0];
+                if vm.n_planes >= 1 && stride_i > 0 && (stride_i as usize) >= row_bytes {
+                    (vm.offset[0], stride_i as usize)
+                } else {
+                    (0usize, row_bytes)
+                }
+            } else {
+                (0usize, row_bytes)
+            };
+            let Some(required_size) = h
+                .checked_sub(1)
+                .and_then(|rows| rows.checked_mul(row_stride))
+                .and_then(|v| v.checked_add(row_bytes))
+                .and_then(|v| v.checked_add(plane_offset))
+            else {
+                (api.gst_buffer_unmap)(buf, &mut map);
+                (api.gst_sample_unref)(sample_raw);
+                return None;
+            };
+            if map.data.is_null() || map.size < required_size {
+                (api.gst_buffer_unmap)(buf, &mut map);
+                (api.gst_sample_unref)(sample_raw);
+                return None;
+            }
+            let src = std::slice::from_raw_parts(
+                map.data.add(plane_offset),
+                required_size - plane_offset,
+            );
+            out.resize(expected_len, 0);
+            if row_stride == row_bytes {
+                out.copy_from_slice(&src[..expected_len]);
+            } else {
+                for row in 0..h {
+                    let src_start = row * row_stride;
+                    let dst_start = row * row_bytes;
+                    out[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                }
+            }
+            (api.gst_buffer_unmap)(buf, &mut map);
+            (api.gst_sample_unref)(sample_raw);
+        }
+        Some((width, height))
+    }
+
+    fn teardown(&mut self) {
+        // Hold `last_buf` while flipping `closing` and draining the retained buffer so
+        // `pipewire_static_tile_buffer_probe` can never retain a fresh buffer after drain.
+        let retained = if let Ok(mut guard) = self.state.last_buf.lock() {
+            self.state.closing.store(true, Ordering::Release);
+            guard.take()
+        } else {
+            self.state.closing.store(true, Ordering::Release);
+            None
+        };
+        if !self.pad.is_null() {
+            if self.buf_probe_id != 0 {
+                // SAFETY: `self.pad` is owned by `self` and `self.buf_probe_id` is live.
+                unsafe { (self.state.api.gst_pad_remove_probe)(self.pad, self.buf_probe_id) };
+                self.buf_probe_id = 0;
+            }
+            // SAFETY: Release our owned ref to `pw_tile_tap:src` before `STATE_NULL`.
+            unsafe { (self.state.api.gst_object_unref)(self.pad) };
+            self.pad = ptr::null_mut();
+        }
+        if !self.tile_sink.is_null() {
+            // SAFETY: Release our owned ref to `tile_sink` before `STATE_NULL`.
+            unsafe { (self.state.api.gst_object_unref)(self.tile_sink) };
+            self.tile_sink = ptr::null_mut();
+        }
+        if let Some(buf_addr) = retained {
+            // SAFETY: Unref the retained buffer before `STATE_NULL` so upstream pools shut down
+            // cleanly with zero leaked DMA-BUF/VA surfaces.
+            unsafe { (self.state.api.gst_mini_object_unref)(buf_addr as *mut c_void) };
+        }
+    }
+}
+
+impl Drop for PipeWireStaticTileTap {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+unsafe extern "C" fn pipewire_static_tile_buffer_probe(
+    _pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() || info.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    // SAFETY: `user_data` is an `Arc::into_raw` pointer kept alive until
+    // `pipewire_static_tile_destroy`.
+    let state = unsafe { &*(user_data as *const PipeWireStaticTileState) };
+    // SAFETY: BUFFER probe guarantees `info.data` points to a valid `GstBuffer` owned by the pad.
+    let buf = unsafe { (*info).data };
+    if buf.is_null() {
+        return GST_PAD_PROBE_DROP;
+    }
+    let prev = if let Ok(mut guard) = state.last_buf.lock() {
+        if state.closing.load(Ordering::Acquire) {
+            None
+        } else {
+            // SAFETY: `buf` is valid for the duration of this probe callback; retain one ref.
+            let reffed = unsafe { (state.api.gst_mini_object_ref)(buf) } as usize;
+            guard.replace(reffed)
+        }
+    } else {
+        None
+    };
+    if let Some(old) = prev {
+        // SAFETY: Release the superseded buffer ref outside the mutex.
+        unsafe { (state.api.gst_mini_object_unref)(old as *mut c_void) };
+    }
+    // Always drop during normal motion so the tile `vapostproc ! RGBA` branch does zero GPU work.
+    GST_PAD_PROBE_DROP
+}
+
+unsafe extern "C" fn pipewire_static_tile_idle_probe(
+    pad: *mut c_void,
+    _info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    if user_data.is_null() || pad.is_null() {
+        return GST_PAD_PROBE_REMOVE;
+    }
+    // SAFETY: `user_data` is an `Arc::into_raw` pointer kept alive until
+    // `pipewire_static_tile_destroy`.
+    let state = unsafe { &*(user_data as *const PipeWireStaticTileState) };
+    let copy = if let Ok(guard) = state.last_buf.lock() {
+        if state.closing.load(Ordering::Acquire) {
+            ptr::null_mut()
+        } else if let Some(buf_addr) = *guard {
+            // SAFETY: `buf_addr` holds an owned ref while locked; shallow copy creates an
+            // independent `GstBuffer` sharing the refcounted DMA-BUF/system memory.
+            unsafe { (state.api.gst_mini_object_copy)(buf_addr as *const c_void) }
+        } else {
+            ptr::null_mut()
+        }
+    } else {
+        ptr::null_mut()
+    };
+    if !copy.is_null() {
+        // SAFETY: `pad` is a live `GstPad` with `GST_PAD_STREAM_LOCK` held by the IDLE probe.
+        let peer = unsafe { (state.api.gst_pad_get_peer)(pad) };
+        if !peer.is_null() {
+            // SAFETY: `gst_pad_chain` takes ownership of `copy` and feeds `vapostproc:sink`
+            // directly without re-entering `pw_tile_tap:src`'s drop probe.
+            let _flow = unsafe { (state.api.gst_pad_chain)(peer, copy) };
+            // SAFETY: Release our temporary ref to `peer`.
+            unsafe { (state.api.gst_object_unref)(peer) };
+        } else {
+            // SAFETY: No downstream peer; release unchained `copy`.
+            unsafe { (state.api.gst_mini_object_unref)(copy) };
+        }
+    }
+    GST_PAD_PROBE_REMOVE
+}
+
+unsafe extern "C" fn pipewire_static_tile_destroy(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        // SAFETY: Reclaims the `Arc<PipeWireStaticTileState>` reference transferred via
+        // `Arc::into_raw`.
+        unsafe { drop(Arc::from_raw(user_data as *const PipeWireStaticTileState)) };
+    }
+}
+
 /// Build the PipeWire capsfilter placed after `pipewiresrc`, keeping `memory:DMABuf` preferred
 /// ahead of system-memory fallback.
 ///
@@ -1144,6 +1457,7 @@ pub struct LinuxVaapiHevcEncoder {
     pending_fifo: Arc<Mutex<VecDeque<SubmittedEncMeta>>>,
     pw_ingress: Arc<PipeWireIngressState>,
     refine_tap: Option<PipeWireRefineTap>,
+    static_tile_tap: Option<PipeWireStaticTileTap>,
     appsrc_capture_seq: u64,
     width: u32,
     height: u32,
@@ -1310,15 +1624,21 @@ impl LinuxVaapiHevcEncoder {
             // Apply backpressure before encoding. Discarding an encoded P-frame
             // at appsink would invalidate later references until the next IDR.
             format!(
-                "{src}{queue} ! vapostproc qos=false \
+                "{src} ! tee name=pw_tile_tee allow-not-linked=true \
+                 pw_tile_tee.{queue} ! vapostproc qos=false \
                  ! video/x-raw(memory:VAMemory),format={raw_fmt},width={},height={},colorimetry=bt709 \
                  ! queue name=va_vpp_decouple max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
                  ! capssetter name=va_refine_tap join=true replace=false caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" \
                  ! {vaenc_frag} \
                  ! h265parse config-interval=-1 \
                  ! video/x-h265,{h265_profile_prefix}stream-format=byte-stream,alignment=au \
-                 ! appsink name=sink sync=false drop=false max-buffers=2",
-                cfg.width, cfg.height
+                 ! appsink name=sink sync=false drop=false max-buffers=2 \
+                 pw_tile_tee. ! queue name=pw_tile_q max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+                 ! identity name=pw_tile_tap silent=true \
+                 ! vapostproc qos=false \
+                 ! video/x-raw,format=RGBA,width={},height={} \
+                 ! appsink name=tile_sink sync=false async=false drop=true max-buffers=1",
+                cfg.width, cfg.height, cfg.width, cfg.height
             )
         };
         let (desc, has_appsrc, mut pw_fd_opt) = match source {
@@ -1439,6 +1759,7 @@ impl LinuxVaapiHevcEncoder {
             stop_flag,
             pipewire_fd: pw_fd_opt,
             refine_tap: None,
+            static_tile_tap: None,
             send_eos_on_stop: false,
         };
         let pw_ingress_activate = Arc::clone(&pw_ingress);
@@ -1506,6 +1827,7 @@ impl LinuxVaapiHevcEncoder {
                     }
                     native.refine_tap =
                         PipeWireRefineTap::install(api, pipeline, Arc::clone(&pw_ingress_activate));
+                    native.static_tile_tap = PipeWireStaticTileTap::install(api, pipeline);
                 }
                 // SAFETY: Transition newly built pipeline to PLAYING and fail cleanly on state
                 // error.
@@ -1673,6 +1995,7 @@ impl LinuxVaapiHevcEncoder {
             stop_flag,
             pipewire_fd,
             refine_tap,
+            static_tile_tap,
             ..
         } = native;
 
@@ -1689,6 +2012,7 @@ impl LinuxVaapiHevcEncoder {
             pending_fifo,
             pw_ingress,
             refine_tap,
+            static_tile_tap,
             appsrc_capture_seq: 0,
             width,
             height,
@@ -1814,6 +2138,16 @@ impl LinuxVaapiHevcEncoder {
             return Ok(false);
         };
         tap.trigger()
+    }
+
+    /// Capture one tightly packed `RGBA8` (`width * height * 4` bytes) snapshot of the most
+    /// recently settled live PipeWire frame via the zero-motion-overhead `pw_tile_tap` branch.
+    ///
+    /// Returns `None` on `AppSrcNv12` encoders, before the first live frame arrives, or if the
+    /// bounded `tile_sink` readback times out.
+    pub fn capture_settled_rgba(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let tap = self.static_tile_tap.as_mut()?;
+        tap.capture_rgba(self.width, self.height, out)
     }
 
     /// True after a dynamic [`Self::set_bitrate_kbps`] call on an `AppSrcNv12` encoder has armed
@@ -2167,6 +2501,7 @@ struct EncoderPipeline {
     stop_flag: Arc<AtomicBool>,
     pipewire_fd: Option<OwnedFd>,
     refine_tap: Option<PipeWireRefineTap>,
+    static_tile_tap: Option<PipeWireStaticTileTap>,
     send_eos_on_stop: bool,
 }
 
@@ -2177,9 +2512,12 @@ unsafe impl Send for EncoderPipeline {}
 impl OwnedPipeline for EncoderPipeline {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        // Remove the `va_refine_tap:src` buffer probe and release any retained `VAMemory` buffer
-        // BEFORE `GST_STATE_NULL` so `vapostproc`'s pool shuts down with zero leaked VA surfaces.
+        // Remove the `va_refine_tap:src` and `pw_tile_tap:src` buffer probes and release any
+        // retained buffers BEFORE `GST_STATE_NULL` so upstream pools shut down with zero leaks.
         if let Some(mut tap) = self.refine_tap.take() {
+            tap.teardown();
+        }
+        if let Some(mut tap) = self.static_tile_tap.take() {
             tap.teardown();
         }
         // SAFETY: Signal EOS (when activated) and transition the live pipeline to NULL so the
@@ -2228,6 +2566,7 @@ impl Drop for LinuxVaapiHevcEncoder {
             stop_flag: Arc::clone(&self.stop_flag),
             pipewire_fd: self.pipewire_fd.take(),
             refine_tap: self.refine_tap.take(),
+            static_tile_tap: self.static_tile_tap.take(),
             send_eos_on_stop: true,
         };
         // `STATE_NULL` and the reader join can wedge in the VA-API or PipeWire stack. Bound them
@@ -2293,6 +2632,28 @@ pub fn probe_vaapi_p010_support() -> bool {
         }
         ready_ok
     })
+}
+
+/// Cached direct `libva.so.2` probe for HEVC Rolling Intra-Refresh (GDR) capabilities on
+/// `/dev/dri/renderD128`. Leaves the production `vah265enc` pipeline untouched.
+///
+/// Always reports `decode_verified == false` and fail-closed `recovery_support` (on AMD VCN 4.0,
+/// `max_ref_frames_l0 == 1` with `multi_ref == false` causes standard FFmpeg decoding to stop on
+/// any missing reference POC, while mid-wave loss stays corrupted even with `ignore_err` +
+/// `showall`; see `crates/plugged-in-media/src/linux/va_gdr.rs` for measured results). Production
+/// sessions must NOT activate GDR until decoder-side missing-reference concealment is proven.
+#[must_use]
+pub fn probe_vaapi_gdr_capabilities() -> Option<crate::linux::va_gdr::VaGdrCapabilities> {
+    static CAPS: std::sync::OnceLock<Option<crate::linux::va_gdr::VaGdrCapabilities>> =
+        std::sync::OnceLock::new();
+    CAPS.get_or_init(|| {
+        let node = Path::new("/dev/dri/renderD128");
+        if !node.exists() {
+            return None;
+        }
+        crate::linux::va_gdr::probe_va_gdr_capabilities(node).ok()
+    })
+    .clone()
 }
 
 /// Pre-warm GStreamer `dlopen` + VA-API plugin (`vapostproc`, `vah265enc`) registry and
@@ -3957,5 +4318,67 @@ mod tests {
         let cancelled_pts = ingress.record_refine_for_meta(retained_a_meta, 1_300_000);
         ingress.cancel_refine(cancelled_pts);
         assert!(ingress.refine_pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn r43_m12_pipewire_static_tile_tap_captures_rgba_and_tears_down_cleanly() {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return;
+        }
+        let cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            target_bitrate_bps: 8_000_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Video,
+            data_rate_limit_multiplier: None,
+        };
+        let mut enc = match LinuxVaapiHevcEncoder::new_inner(
+            cfg,
+            LinuxEncoderSource::TestPattern,
+            true,
+            false,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[skip] VA-API live_pipeline unavailable: {e}");
+                return;
+            }
+        };
+        let first = enc
+            .recv_timeout_with_kind(Duration::from_secs(3))
+            .expect("first live frame arrives")
+            .expect("first live frame encodes cleanly");
+        assert!(first.frame.is_keyframe, "first frame must be an IDR");
+
+        let mut rgba = Vec::new();
+        let mut captured = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while captured.is_none() && std::time::Instant::now() < deadline {
+            captured = enc.capture_settled_rgba(&mut rgba);
+            if captured.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(captured, Some((640, 360)));
+        assert_eq!(rgba.len(), 640 * 360 * 4);
+        assert!(
+            rgba.iter().any(|&b| b != 0),
+            "captured RGBA frame must contain non-zero pixel data"
+        );
+
+        let mut rgba2 = Vec::new();
+        assert_eq!(enc.capture_settled_rgba(&mut rgba2), Some((640, 360)));
+        assert_eq!(rgba2, rgba);
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(enc);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("encoder with PipeWireStaticTileTap must tear down cleanly");
     }
 }

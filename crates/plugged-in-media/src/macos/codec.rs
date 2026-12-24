@@ -6,7 +6,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-pub use crate::apple::codec::{AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer};
+pub use crate::apple::codec::{
+    AppleHevcDecoder, ApplePixelBuffer, MacHevcDecoder, MacPixelBuffer,
+    probe_apple_hevc_decode_chroma, video_chroma_capabilities_from_hw_probe,
+};
 use crate::apple::codec::{
     CfGuard, cf_number_f64, cf_number_i32, cf_number_i64, cv_pixel_format_for, new_cf_dict,
 };
