@@ -21,13 +21,16 @@ use std::time::{Duration, Instant};
 
 const WATCHER_DROP_TIMEOUT: Duration = Duration::from_millis(200);
 const FALLBACK_OBSERVE_INTERVAL: Duration = Duration::from_secs(2);
+const PASSWORD_HINT_TIMEOUT: Duration = Duration::from_millis(500);
+const PASSWORD_HINT_MAX_BYTES: usize = 1024;
 
 use crate::traits::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST, ClipboardGeneration,
     ClipboardMeta, ClipboardProvider, ClipboardReadError, MAX_CLIPBOARD_PAYLOAD_BYTES,
-    PlatformError, check_payload_size, default_staged_name, file_mime_with_name, is_file_mime,
-    is_image_mime, is_text_mime, materialize_staged_file, mime_essence, payload_too_large_error,
-    read_file_capped, remove_staged_file,
+    PlatformError, check_payload_size, default_staged_name, file_mime_with_name,
+    find_kde_password_manager_hint_mime, is_file_mime, is_image_mime, is_text_mime,
+    is_unconditional_concealed_linux_mime, kde_password_hint_is_secret, materialize_staged_file,
+    mime_essence, payload_too_large_error, read_file_capped, remove_staged_file,
 };
 
 /// Text targets accepted from the selection, in preference order.
@@ -284,14 +287,8 @@ impl LinuxClipboard {
         })
     }
 
-    /// MIME targets currently offered by the CLIPBOARD selection.
-    fn list_types(&self) -> Vec<String> {
-        self.list_types_checked().unwrap_or_default()
-    }
-
-    /// Read the selection converted to `target`, buffering at most `cap + 1` bytes.
-    fn read_target(&self, target: &str) -> Result<Vec<u8>, PlatformError> {
-        let cmd = if self.wayland_display.is_some() {
+    fn read_target_cmd(&self, target: &str) -> Command {
+        if self.wayland_display.is_some() {
             let mut c = self.wayland_cmd("wl-paste");
             c.args(["--no-newline", "--type", target]);
             c
@@ -299,31 +296,29 @@ impl LinuxClipboard {
             let mut c = Command::new("xclip");
             c.args(["-o", "-selection", "clipboard", "-t", target]);
             c
-        };
-        run_capped(cmd)
+        }
     }
 
+    /// Read the selection converted to `target`, buffering at most `cap + 1` bytes.
+    fn read_target(&self, target: &str) -> Result<Vec<u8>, PlatformError> {
+        run_capped(self.read_target_cmd(target))
+    }
+
+    /// Read a small clipboard hint target with a strict timeout and size cap (fail-closed).
+    fn read_target_hint(&self, target: &str) -> Result<Vec<u8>, PlatformError> {
+        run_capped_with_timeout(
+            self.read_target_cmd(target),
+            PASSWORD_HINT_TIMEOUT,
+            PASSWORD_HINT_MAX_BYTES,
+        )
+    }
+
+    #[cfg(test)]
     fn select(&self, types: &[String]) -> (Option<Selected>, bool) {
-        let has = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
-        if has(CLIPBOARD_MIME_PNG) {
-            return (Some(Selected::Png), false);
+        if is_selection_concealed(types, |hint_mime| self.read_target_hint(hint_mime)) {
+            return (None, false);
         }
-        if has(CLIPBOARD_MIME_URI_LIST) {
-            match self.read_target(CLIPBOARD_MIME_URI_LIST) {
-                Ok(list) => {
-                    if let Some(path) = first_local_file(&String::from_utf8_lossy(&list)) {
-                        return (Some(Selected::File(path)), false);
-                    }
-                }
-                Err(_) => return (None, true),
-            }
-        }
-        let sel = TEXT_TARGETS
-            .into_iter()
-            .find(|t| has(t))
-            .map(Selected::Text)
-            .or_else(|| types.is_empty().then_some(Selected::Text("text/plain")));
-        (sel, false)
+        select_unconcealed(types, |t| self.read_target(t))
     }
 
     fn ensure_watcher(&mut self) {
@@ -398,99 +393,27 @@ impl LinuxClipboard {
     }
 
     fn observe_live_inner(&mut self) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>, bool) {
-        let types = match self.list_types_checked() {
-            Ok(types) => types,
-            Err(_) => return (ClipboardGeneration(self.generation), None, true),
-        };
-        let (selected, uri_list_err) = self.select(&types);
-        if uri_list_err {
-            return (ClipboardGeneration(self.generation), None, true);
-        }
-        let mut recoverable_err = false;
-        let payload = selected.and_then(|sel| {
-            let bytes = match &sel {
-                Selected::Png => match self.read_target(CLIPBOARD_MIME_PNG) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        recoverable_err = true;
-                        return None;
-                    }
-                },
-                Selected::Text(t) => match self.read_target(t) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        // Only treat a read failure as recoverable when the selection explicitly
-                        // advertised targets (empty `types` means empty clipboard).
-                        if !types.is_empty() {
-                            recoverable_err = true;
-                        }
-                        return None;
-                    }
-                },
-                // Files: fingerprint by path + size + mtime (never buffer the file to poll).
-                Selected::File(p) => {
-                    let meta = match std::fs::metadata(p) {
-                        Ok(m) => m,
-                        Err(_) => {
-                            recoverable_err = true;
-                            return None;
-                        }
-                    };
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    format!("{}\0{}\0{mtime}", p.display(), meta.len()).into_bytes()
-                }
-            };
-            Some((sel, bytes))
-        });
-        if recoverable_err {
-            return (ClipboardGeneration(self.generation), None, true);
-        }
-        let mut h = DefaultHasher::new();
-        types.hash(&mut h);
-        if let Some((sel, bytes)) = &payload {
-            format!("{sel:?}").hash(&mut h);
-            bytes.hash(&mut h);
-        }
-        let fp = h.finish();
-        if self.last_fingerprint != Some(fp) {
-            self.last_fingerprint = Some(fp);
-            self.generation = self.generation.wrapping_add(1).max(1);
-        }
-        (ClipboardGeneration(self.generation), payload, false)
+        let mut last_fingerprint = self.last_fingerprint;
+        let mut generation = self.generation;
+        let (gen_out, payload, recoverable_err) = observe_live_with(
+            &mut last_fingerprint,
+            &mut generation,
+            || self.list_types_checked(),
+            |hint_mime| self.read_target_hint(hint_mime),
+            |target| self.read_target(target),
+        );
+        self.last_fingerprint = last_fingerprint;
+        self.generation = generation;
+        (gen_out, payload, recoverable_err)
     }
 
     fn read_payload(&self, mime_type: &str) -> Result<Vec<u8>, ClipboardReadError> {
-        let bytes = if mime_essence(mime_type).eq_ignore_ascii_case(CLIPBOARD_MIME_PNG) {
-            self.read_target(CLIPBOARD_MIME_PNG)?
-        } else if is_text_mime(mime_type) {
-            let types = self.list_types();
-            let target = TEXT_TARGETS
-                .into_iter()
-                .find(|t| types.iter().any(|x| x.eq_ignore_ascii_case(t)))
-                .unwrap_or("text/plain");
-            self.read_target(target)?
-        } else if is_file_mime(mime_type) {
-            let list = self.read_target(CLIPBOARD_MIME_URI_LIST)?;
-            if mime_essence(mime_type).eq_ignore_ascii_case(CLIPBOARD_MIME_URI_LIST) {
-                list
-            } else {
-                let path = first_local_file(&String::from_utf8_lossy(&list)).ok_or_else(|| {
-                    PlatformError::Unavailable("no local file URI on clipboard".into())
-                })?;
-                return read_file_capped(&path);
-            }
-        } else {
-            return Err(PlatformError::Unavailable(format!(
-                "unsupported clipboard MIME type {mime_type}"
-            ))
-            .into());
-        };
-        check_payload_size(bytes.len())?;
-        Ok(bytes)
+        read_payload_with(
+            mime_type,
+            || self.list_types_checked(),
+            |hint_mime| self.read_target_hint(hint_mime),
+            |target| self.read_target(target),
+        )
     }
 
     fn copy(&self, target: &str, data: &[u8]) -> Result<(), PlatformError> {
@@ -666,6 +589,282 @@ impl Drop for LinuxClipboard {
         self.watcher.take();
         self.cleanup_staged_files();
     }
+}
+
+/// Returns `true` (skip item) when `types` carries an unconditional concealed marker, or carries
+/// `x-kde-passwordManagerHint` whose value is `"secret"` (case-insensitive / trimmed) or cannot
+/// be read / decoded as UTF-8.
+fn is_selection_concealed<F>(types: &[String], read_hint: F) -> bool
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+{
+    if types
+        .iter()
+        .any(|t| is_unconditional_concealed_linux_mime(t))
+    {
+        return true;
+    }
+    if let Some(hint_mime) = find_kde_password_manager_hint_mime(types) {
+        let hint_bytes = read_hint(hint_mime).ok();
+        return kde_password_hint_is_secret(hint_bytes.as_deref());
+    }
+    false
+}
+
+fn select_unconcealed<F>(types: &[String], read_target: F) -> (Option<Selected>, bool)
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+{
+    let has = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
+    if has(CLIPBOARD_MIME_PNG) {
+        return (Some(Selected::Png), false);
+    }
+    if has(CLIPBOARD_MIME_URI_LIST) {
+        match read_target(CLIPBOARD_MIME_URI_LIST) {
+            Ok(list) => {
+                if let Some(path) = first_local_file(&String::from_utf8_lossy(&list)) {
+                    return (Some(Selected::File(path)), false);
+                }
+            }
+            Err(_) => return (None, true),
+        }
+    }
+    let sel = TEXT_TARGETS
+        .into_iter()
+        .find(|t| has(t))
+        .map(Selected::Text)
+        .or_else(|| types.is_empty().then_some(Selected::Text("text/plain")));
+    (sel, false)
+}
+
+fn observe_live_with<L, H, R>(
+    last_fingerprint: &mut Option<u64>,
+    generation: &mut u64,
+    list_types: L,
+    read_hint: H,
+    read_target: R,
+) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>, bool)
+where
+    L: FnOnce() -> Result<Vec<String>, PlatformError>,
+    H: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+    R: Fn(&str) -> Result<Vec<u8>, PlatformError>,
+{
+    let types = match list_types() {
+        Ok(types) => types,
+        Err(_) => return (ClipboardGeneration(*generation), None, true),
+    };
+    if is_selection_concealed(&types, read_hint) {
+        // Bump generation on transition into a concealed copy without retrying or reading bytes.
+        let mut h = DefaultHasher::new();
+        true.hash(&mut h);
+        types.hash(&mut h);
+        let fp = h.finish();
+        if *last_fingerprint != Some(fp) {
+            *last_fingerprint = Some(fp);
+            *generation = generation.wrapping_add(1).max(1);
+        }
+        return (ClipboardGeneration(*generation), None, false);
+    }
+    let (selected, uri_list_err) = select_unconcealed(&types, |t| read_target(t));
+    if uri_list_err {
+        return (ClipboardGeneration(*generation), None, true);
+    }
+    let mut recoverable_err = false;
+    let payload = selected.and_then(|sel| {
+        let bytes = match &sel {
+            Selected::Png => match read_target(CLIPBOARD_MIME_PNG) {
+                Ok(b) => b,
+                Err(_) => {
+                    recoverable_err = true;
+                    return None;
+                }
+            },
+            Selected::Text(t) => match read_target(t) {
+                Ok(b) => b,
+                Err(_) => {
+                    // Only treat a read failure as recoverable when the selection explicitly
+                    // advertised targets (empty `types` means empty clipboard).
+                    if !types.is_empty() {
+                        recoverable_err = true;
+                    }
+                    return None;
+                }
+            },
+            // Files: fingerprint by path + size + mtime (never buffer the file to poll).
+            Selected::File(p) => {
+                let meta = match std::fs::metadata(p) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        recoverable_err = true;
+                        return None;
+                    }
+                };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("{}\0{}\0{mtime}", p.display(), meta.len()).into_bytes()
+            }
+        };
+        Some((sel, bytes))
+    });
+    if recoverable_err {
+        return (ClipboardGeneration(*generation), None, true);
+    }
+    let mut h = DefaultHasher::new();
+    false.hash(&mut h);
+    types.hash(&mut h);
+    if let Some((sel, bytes)) = &payload {
+        format!("{sel:?}").hash(&mut h);
+        bytes.hash(&mut h);
+    }
+    let fp = h.finish();
+    if *last_fingerprint != Some(fp) {
+        *last_fingerprint = Some(fp);
+        *generation = generation.wrapping_add(1).max(1);
+    }
+    (ClipboardGeneration(*generation), payload, false)
+}
+
+fn read_payload_with<L, H, R>(
+    mime_type: &str,
+    list_types: L,
+    read_hint: H,
+    read_target: R,
+) -> Result<Vec<u8>, ClipboardReadError>
+where
+    L: FnOnce() -> Result<Vec<String>, PlatformError>,
+    H: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+    R: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+{
+    let types = list_types()?;
+    if is_selection_concealed(&types, read_hint) {
+        return Err(PlatformError::Unavailable("skipping concealed clipboard item".into()).into());
+    }
+    let bytes = if mime_essence(mime_type).eq_ignore_ascii_case(CLIPBOARD_MIME_PNG) {
+        read_target(CLIPBOARD_MIME_PNG)?
+    } else if is_text_mime(mime_type) {
+        let target = TEXT_TARGETS
+            .into_iter()
+            .find(|t| types.iter().any(|x| x.eq_ignore_ascii_case(t)))
+            .unwrap_or("text/plain");
+        read_target(target)?
+    } else if is_file_mime(mime_type) {
+        let list = read_target(CLIPBOARD_MIME_URI_LIST)?;
+        if mime_essence(mime_type).eq_ignore_ascii_case(CLIPBOARD_MIME_URI_LIST) {
+            list
+        } else {
+            let path = first_local_file(&String::from_utf8_lossy(&list)).ok_or_else(|| {
+                PlatformError::Unavailable("no local file URI on clipboard".into())
+            })?;
+            return read_file_capped(&path);
+        }
+    } else {
+        return Err(PlatformError::Unavailable(format!(
+            "unsupported clipboard MIME type {mime_type}"
+        ))
+        .into());
+    };
+    check_payload_size(bytes.len())?;
+    Ok(bytes)
+}
+
+/// Run `cmd`, capturing at most `max_bytes` bytes of stdout within `timeout` (kills the child on
+/// timeout or cap overflow so a hung hint provider fails closed cleanly).
+fn run_capped_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
+    use std::os::fd::AsRawFd;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(PlatformError::Unavailable(
+            "clipboard read had no stdout".into(),
+        ));
+    };
+    let fd = stdout.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        if out.len() > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PlatformError::Unavailable(
+                "clipboard hint read exceeded size cap".into(),
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PlatformError::Unavailable(
+                "clipboard hint read timed out".into(),
+            ));
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references one initialized `libc::pollfd` for the open `stdout` fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PlatformError::Io(err));
+        }
+        if rc == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PlatformError::Unavailable(
+                "clipboard hint read timed out".into(),
+            ));
+        }
+        let want = (max_bytes + 1).saturating_sub(out.len()).min(buf.len());
+        match stdout.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Io(e));
+            }
+        }
+    }
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::Unavailable(
+                        "clipboard hint read timed out waiting for exit".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(PlatformError::Unavailable("clipboard read failed".into()));
+    }
+    Ok(out)
 }
 
 /// Run `cmd`, capturing at most `MAX_CLIPBOARD_PAYLOAD_BYTES + 1` bytes of stdout (the child is
@@ -880,5 +1079,264 @@ mod tests {
             started.elapsed()
         );
         assert!(!alive.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn clipboard_linux_allows_normal_plain_text() {
+        let mut last_fp = None;
+        let mut generation = 0;
+        let types = vec![
+            CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+            "text/plain".to_string(),
+        ];
+        let (gen_out, payload, err) = observe_live_with(
+            &mut last_fp,
+            &mut generation,
+            || Ok(types.clone()),
+            |_| panic!("must not query hint when not offered"),
+            |target| {
+                assert_eq!(target, CLIPBOARD_MIME_TEXT_UTF8);
+                Ok(b"hello world".to_vec())
+            },
+        );
+        assert!(!err);
+        assert_eq!(gen_out, ClipboardGeneration(1));
+        assert_eq!(
+            payload,
+            Some((
+                Selected::Text(CLIPBOARD_MIME_TEXT_UTF8),
+                b"hello world".to_vec()
+            ))
+        );
+
+        let bytes = read_payload_with(
+            CLIPBOARD_MIME_TEXT_UTF8,
+            || Ok(types),
+            |_| panic!("must not query hint when not offered"),
+            |target| {
+                assert_eq!(target, CLIPBOARD_MIME_TEXT_UTF8);
+                Ok(b"hello world".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, b"hello world");
+    }
+
+    #[test]
+    fn clipboard_linux_skips_kde_password_manager_hint_secret() {
+        for raw_hint in [
+            b"secret".as_slice(),
+            b"  SECRET\n".as_slice(),
+            b"Secret\0".as_slice(),
+        ] {
+            let mut last_fp = None;
+            let mut generation = 0;
+            let types = vec![
+                CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+                "x-kde-passwordManagerHint".to_string(),
+            ];
+            let (gen_out, payload, err) = observe_live_with(
+                &mut last_fp,
+                &mut generation,
+                || Ok(types.clone()),
+                |hint| {
+                    assert_eq!(hint, "x-kde-passwordManagerHint");
+                    Ok(raw_hint.to_vec())
+                },
+                |target| panic!("must never read payload target {target} for secret"),
+            );
+            assert!(!err, "concealed item must not trigger retry loop");
+            assert_eq!(gen_out, ClipboardGeneration(1));
+            assert!(payload.is_none());
+
+            assert!(
+                read_payload_with(
+                    CLIPBOARD_MIME_TEXT_UTF8,
+                    || Ok(types),
+                    |_| Ok(raw_hint.to_vec()),
+                    |target| panic!("must never read payload target {target} for secret"),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_linux_allows_non_secret_kde_password_manager_hint() {
+        for raw_hint in [b"public".as_slice(), b"none".as_slice(), b"".as_slice()] {
+            let mut last_fp = None;
+            let mut generation = 0;
+            let types = vec![
+                CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+                "x-kde-passwordmanagerhint".to_string(),
+            ];
+            let (gen_out, payload, err) = observe_live_with(
+                &mut last_fp,
+                &mut generation,
+                || Ok(types.clone()),
+                |hint| {
+                    assert_eq!(hint, "x-kde-passwordmanagerhint");
+                    Ok(raw_hint.to_vec())
+                },
+                |_| Ok(b"safe text".to_vec()),
+            );
+            assert!(!err);
+            assert_eq!(gen_out, ClipboardGeneration(1));
+            assert_eq!(
+                payload,
+                Some((
+                    Selected::Text(CLIPBOARD_MIME_TEXT_UTF8),
+                    b"safe text".to_vec()
+                ))
+            );
+
+            let bytes = read_payload_with(
+                CLIPBOARD_MIME_TEXT_UTF8,
+                || Ok(types),
+                |_| Ok(raw_hint.to_vec()),
+                |_| Ok(b"safe text".to_vec()),
+            )
+            .unwrap();
+            assert_eq!(bytes, b"safe text");
+        }
+    }
+
+    #[test]
+    fn clipboard_linux_fails_closed_when_hint_read_fails_or_is_invalid_utf8() {
+        let types = vec![
+            CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+            "x-kde-passwordManagerHint".to_string(),
+        ];
+        let mut last_fp = None;
+        let mut generation = 0;
+        let (gen_out, payload, err) = observe_live_with(
+            &mut last_fp,
+            &mut generation,
+            || Ok(types.clone()),
+            |_| Err(PlatformError::Unavailable("hint timed out".into())),
+            |target| panic!("must never read payload target {target} when hint read fails"),
+        );
+        assert!(!err, "fail-closed skip must not trigger busy retry");
+        assert_eq!(gen_out, ClipboardGeneration(1));
+        assert!(payload.is_none());
+
+        assert!(
+            read_payload_with(
+                CLIPBOARD_MIME_TEXT_UTF8,
+                || Ok(types.clone()),
+                |_| Err(PlatformError::Unavailable("hint failed".into())),
+                |target| panic!("must never read payload target {target} when hint read fails"),
+            )
+            .is_err()
+        );
+
+        assert!(
+            read_payload_with(
+                CLIPBOARD_MIME_TEXT_UTF8,
+                || Ok(types),
+                |_| Ok(vec![0xFF, 0xFE]),
+                |target| panic!("must never read payload target {target} on invalid UTF-8 hint"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn clipboard_linux_skips_unconditional_concealed_markers_and_bumps_generation() {
+        let mut last_fp = None;
+        let mut generation = 0;
+        let normal = vec![CLIPBOARD_MIME_TEXT_UTF8.to_string()];
+        let (g1, p1, err1) = observe_live_with(
+            &mut last_fp,
+            &mut generation,
+            || Ok(normal),
+            |_| panic!("no hint offered"),
+            |_| Ok(b"before".to_vec()),
+        );
+        assert!(!err1);
+        assert_eq!(g1, ClipboardGeneration(1));
+        assert!(p1.is_some());
+
+        for marker in [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+            "org.nspasteboard.AutoGeneratedType",
+            "com.agilebits.onepassword",
+            "de.petermaurer.TransientPasteboardType",
+            "com.typeit4me.clipping",
+            "Pasteboard generator type",
+            "application/x-nspasteboard-concealed",
+            "application/x-nspasteboard-transient",
+            "application/x-keepass-secret",
+        ] {
+            let types = vec![CLIPBOARD_MIME_TEXT_UTF8.to_string(), marker.to_string()];
+            let (g_secret, p_secret, err) = observe_live_with(
+                &mut last_fp,
+                &mut generation,
+                || Ok(types.clone()),
+                |_| panic!("must skip before reading hint"),
+                |target| panic!("must never read payload target {target} for {marker}"),
+            );
+            assert!(!err);
+            assert!(
+                g_secret > g1,
+                "secret marker {marker} must advance generation"
+            );
+            assert!(p_secret.is_none());
+
+            assert!(
+                read_payload_with(
+                    CLIPBOARD_MIME_TEXT_UTF8,
+                    || Ok(types),
+                    |_| panic!("must skip before reading hint"),
+                    |target| panic!("must never read payload target {target} for {marker}"),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_linux_read_payload_fails_closed_when_list_types_fails() {
+        assert!(
+            read_payload_with(
+                CLIPBOARD_MIME_TEXT_UTF8,
+                || Err(PlatformError::Unavailable("list types failed".into())),
+                |_| Ok(Vec::new()),
+                |target| panic!("must never read payload target {target} without type listing"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn clipboard_linux_select_skips_unconditional_concealed_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("plugged-in-linux-clip-sel-{}", std::process::id()));
+        let cb = LinuxClipboard::with_runtime(None, dir);
+        let types = vec![
+            CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+            "org.nspasteboard.ConcealedType".to_string(),
+        ];
+        assert_eq!(cb.select(&types), (None, false));
+        let plain = vec![CLIPBOARD_MIME_TEXT_UTF8.to_string()];
+        assert_eq!(
+            cb.select(&plain),
+            (Some(Selected::Text(CLIPBOARD_MIME_TEXT_UTF8)), false)
+        );
+    }
+
+    #[test]
+    fn clipboard_linux_hint_timeout_kills_hung_command_and_fails_closed() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let res = run_capped_with_timeout(cmd, Duration::from_millis(100), PASSWORD_HINT_MAX_BYTES);
+        assert!(res.is_err(), "hung hint command must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 }
