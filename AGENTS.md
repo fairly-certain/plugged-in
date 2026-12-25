@@ -38,5 +38,7 @@ cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-th
 cargo run --release -p plugged-in-bench -- suite
 cargo run --release -p plugged-in-bench -- diagnose
 ```
-For live hardware traces, verify with `plugged-in-bench analyze-trace <host.jsonl> <viewer.jsonl> --gate <loopback-120|wan-120|wan-60>`. After macOS app bundle installs, run `python3 scripts/check-macos-codesign-contract.py --verify-installed`.
+For live hardware traces, verify with `plugged-in-bench analyze-trace <host.jsonl> <viewer.jsonl> --gate <loopback-120|wan-120|wan-60>`.
+Add `--perfetto-out <file.json>` (and optional `--rune-trace <rune.json>`) to diagnose in `ui.perfetto.dev` or query with PerfettoSQL (see the `perfetto-trace` skill).
+`scripts/hillclimb-session.py --perfetto` exports `<run_dir>/session.perfetto.json` on every run and auto-exports it on failure, `telemetry_gap`, or flight-recorder dumps. After macOS app bundle installs, run `python3 scripts/check-macos-codesign-contract.py --verify-installed`.
 Every hard regression gate (`hot_allocs == 0`, `stuck_keys == 0`, `mouse_drift == (0, 0)`, `roam_rebind_ms < 250ms`, and tightened `diagnose` loss/P99 budgets) must pass with zero warnings.

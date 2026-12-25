@@ -2435,6 +2435,54 @@ def resolve_row_verdict(override: str | None, gate_failed: bool) -> str:
     return override
 
 
+def _is_non_empty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def has_flight_recorder_dump(run_dir: Path) -> bool:
+    """Return True if any non-empty flight-recorder dump file exists in `run_dir`."""
+    if not run_dir.is_dir():
+        return False
+    return any(_is_non_empty_file(p) for p in run_dir.glob("*.flight.jsonl"))
+
+
+def should_export_perfetto(
+    *,
+    perfetto_flag: bool,
+    analyze_returncode: int,
+    scorecard: dict[str, Any] | None,
+    flight_dump_present: bool,
+) -> bool:
+    """Export Perfetto trace when `--perfetto` is set, analysis failed, a telemetry gap occurred, or a flight dump exists."""
+    if perfetto_flag or analyze_returncode != 0 or flight_dump_present:
+        return True
+    return bool(scorecard and scorecard.get("telemetry_gap") is True)
+
+
+def build_perfetto_export_cmd(
+    *,
+    analyzer_bin: Path,
+    host_trace_local: Path,
+    viewer_trace_local: Path,
+    perfetto_out: Path,
+    rune_trace_local: Path | None = None,
+) -> list[str]:
+    cmd = [
+        str(analyzer_bin),
+        "analyze-trace",
+        str(host_trace_local),
+        str(viewer_trace_local),
+        "--perfetto-out",
+        str(perfetto_out),
+    ]
+    if rune_trace_local is not None and _is_non_empty_file(rune_trace_local):
+        cmd.extend(["--rune-trace", str(rune_trace_local)])
+    return cmd
+
+
 def run_legacy_session(
     *,
     args: argparse.Namespace,
@@ -2509,6 +2557,8 @@ def run_legacy_session(
         ]
         if args.compare:
             analyze_preview.extend(["--baseline", args.compare])
+        if args.perfetto:
+            analyze_preview.extend(["--perfetto-out", str(run_dir / "session.perfetto.json")])
         print(f"  ANALYZE: {' '.join(shlex.quote(x) for x in analyze_preview)}")
         return True
 
@@ -2800,6 +2850,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-ratchets",
         action="store_true",
         help="Disable monotonic ratchets.json ceiling check",
+    )
+    p.add_argument(
+        "--perfetto",
+        action="store_true",
+        help=(
+            "Always emit <run_dir>/session.perfetto.json for every run "
+            "(also auto-exported on analyze-trace failure, telemetry_gap, or flight dump). "
+            "Merges <run_dir>/rune.trace.json when present and non-empty."
+        ),
     )
     p.add_argument(
         "--dry-run",
@@ -3116,19 +3175,20 @@ def main(argv: list[str] | None = None) -> int:
                     f"candidates={'host VO/VI' if direction == 'viewer-dials-host' else '[]'}, "
                     "session_binding_token=<secrets.token_hex(16)>}"
                 )
-                print(
-                    "  ANALYZE: "
-                    + " ".join(
-                        shlex.quote(x)
-                        for x in [
-                            str(analyzer_bin),
-                            "analyze-trace",
-                            str(run_dir / "host.trace.jsonl"),
-                            str(run_dir / "viewer.trace.jsonl"),
-                            "--json-out",
-                            str(run_dir / "scorecard.json"),
-                        ]
+                analyze_preview = [
+                    str(analyzer_bin),
+                    "analyze-trace",
+                    str(run_dir / "host.trace.jsonl"),
+                    str(run_dir / "viewer.trace.jsonl"),
+                    "--json-out",
+                    str(run_dir / "scorecard.json"),
+                ]
+                if args.perfetto:
+                    analyze_preview.extend(
+                        ["--perfetto-out", str(run_dir / "session.perfetto.json")]
                     )
+                print(
+                    "  ANALYZE: " + " ".join(shlex.quote(x) for x in analyze_preview)
                 )
                 continue
             print(f"\n--- Run {run_idx}/{args.runs} (pinned {direction}) ---")
@@ -3242,6 +3302,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         scorecard_path = run_dir / "scorecard.json"
+        perfetto_out = run_dir / "session.perfetto.json"
+        rune_trace_local = run_dir / "rune.trace.json"
         analyze_cmd = [
             str(analyzer_bin),
             "analyze-trace",
@@ -3250,6 +3312,10 @@ def main(argv: list[str] | None = None) -> int:
             "--json-out",
             str(scorecard_path),
         ]
+        if args.perfetto:
+            analyze_cmd.extend(["--perfetto-out", str(perfetto_out)])
+            if _is_non_empty_file(rune_trace_local):
+                analyze_cmd.extend(["--rune-trace", str(rune_trace_local)])
         if args.compare and args.runs == 1:
             analyze_cmd.extend(["--baseline", args.compare])
         if args.allow_gap:
@@ -3262,10 +3328,50 @@ def main(argv: list[str] | None = None) -> int:
             print(an_res.stderr.rstrip(), file=sys.stderr)
         if an_res.returncode != 0:
             any_run_failed = True
+        run_scorecard: dict[str, Any] | None = None
         if scorecard_path.exists():
-            scorecards.append(json.loads(scorecard_path.read_text(encoding="utf-8")))
+            run_scorecard = json.loads(scorecard_path.read_text(encoding="utf-8"))
+            scorecards.append(run_scorecard)
         else:
             any_run_failed = True
+
+        flight_dump_present = has_flight_recorder_dump(run_dir)
+        if args.perfetto:
+            if _is_non_empty_file(perfetto_out):
+                print(f"Perfetto trace: {perfetto_out}")
+        elif should_export_perfetto(
+            perfetto_flag=False,
+            analyze_returncode=an_res.returncode,
+            scorecard=run_scorecard,
+            flight_dump_present=flight_dump_present,
+        ):
+            reasons: list[str] = []
+            if an_res.returncode != 0:
+                reasons.append(f"analyze_rc={an_res.returncode}")
+            if run_scorecard and run_scorecard.get("telemetry_gap") is True:
+                reasons.append("telemetry_gap")
+            if flight_dump_present:
+                reasons.append("flight_dump")
+            export_cmd = build_perfetto_export_cmd(
+                analyzer_bin=analyzer_bin,
+                host_trace_local=host_trace_local,
+                viewer_trace_local=viewer_trace_local,
+                perfetto_out=perfetto_out,
+                rune_trace_local=rune_trace_local,
+            )
+            exp_res = run_cmd(export_cmd, timeout=60.0, check=False)
+            if exp_res.stderr:
+                print(exp_res.stderr.rstrip(), file=sys.stderr)
+            if exp_res.returncode in (0, 1) and _is_non_empty_file(perfetto_out):
+                print(
+                    f"Auto-exported Perfetto trace ({', '.join(reasons)}): {perfetto_out}"
+                )
+            else:
+                print(
+                    f"WARNING: Perfetto auto-export failed (rc={exp_res.returncode}) "
+                    f"for {perfetto_out}",
+                    file=sys.stderr,
+                )
 
     if args.dry_run:
         return 0

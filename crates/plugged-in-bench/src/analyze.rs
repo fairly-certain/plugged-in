@@ -2465,7 +2465,21 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
         }
     }
 
+    if let Some(hint) = format_perfetto_failure_hint(failed, perfetto_out_path) {
+        println!("{hint}");
+    }
+
     Ok(i32::from(failed))
+}
+
+fn format_perfetto_failure_hint(failed: bool, perfetto_out: Option<&str>) -> Option<&'static str> {
+    if failed && perfetto_out.is_none() {
+        Some(
+            "TIP: re-run with --perfetto-out <trace.perfetto.json> (and optional --rune-trace <rune.json>) to inspect in ui.perfetto.dev or query with PerfettoSQL",
+        )
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -4163,5 +4177,19 @@ mod tests {
         assert_eq!(parsed["otherData"]["rune_alignment_shift_us"], 2500.0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perfetto_failure_hint_shown_only_on_failure_without_perfetto_out() {
+        let hint = format_perfetto_failure_hint(true, None)
+            .expect("hint must be shown when failed and --perfetto-out is unset");
+        assert!(hint.contains("--perfetto-out"));
+        assert!(hint.contains("--rune-trace"));
+        assert!(hint.contains("ui.perfetto.dev"));
+        assert!(hint.contains("PerfettoSQL"));
+
+        assert!(format_perfetto_failure_hint(false, None).is_none());
+        assert!(format_perfetto_failure_hint(true, Some("trace.perfetto.json")).is_none());
+        assert!(format_perfetto_failure_hint(false, Some("trace.perfetto.json")).is_none());
     }
 }
