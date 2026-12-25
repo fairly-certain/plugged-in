@@ -25,9 +25,9 @@ use objc2::runtime::{AnyClass, AnyObject};
 use crate::traits::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, ClipboardGeneration, ClipboardMeta,
     ClipboardProvider, ClipboardReadError, MAX_CLIPBOARD_PAYLOAD_BYTES, PlatformError,
-    check_payload_size, default_staged_name, file_mime_with_name, is_file_mime, is_image_mime,
-    is_text_mime, materialize_staged_file, mime_essence, payload_too_large_error, read_file_capped,
-    remove_staged_file,
+    check_payload_size, default_staged_name, file_mime_with_name, has_concealed_pasteboard_type,
+    is_file_mime, is_image_mime, is_text_mime, materialize_staged_file, mime_essence,
+    payload_too_large_error, read_file_capped, remove_staged_file,
 };
 
 // Link AppKit (`NSPasteboard`, `NSPasteboardItem`, `NSImage`) and Foundation (`NSString`,
@@ -157,6 +157,9 @@ impl MacClipboard {
     /// Returns `(mime_type, size_bytes)`.
     fn inspect(pb: &AnyObject) -> Option<(String, usize)> {
         let types = pasteboard_types(pb);
+        if has_concealed_pasteboard_type(&types) || pasteboard_items_have_concealed_type(pb) {
+            return None;
+        }
         let has = |t: &str| types.iter().any(|x| x == t);
         if has(UTI_PNG)
             && let Some(len) = data_len_for_type(pb, UTI_PNG)
@@ -189,6 +192,9 @@ impl MacClipboard {
 
     /// Read the current payload for `mime_type` (no generation checks).
     fn read_payload(pb: &AnyObject, mime_type: &str) -> Result<Vec<u8>, ClipboardReadError> {
+        if pasteboard_is_concealed(pb) {
+            return Err(unavailable("skipping concealed clipboard item").into());
+        }
         if is_text_mime(mime_type) {
             let text = string_for_type(pb, UTI_UTF8_TEXT)
                 .ok_or_else(|| unavailable("no public.utf8-plain-text on pasteboard"))?;
@@ -446,6 +452,9 @@ impl ClipboardProvider for MacClipboard {
                     observed: gen_before,
                 });
             }
+            if pasteboard_is_concealed(&pb) {
+                return Err(unavailable("skipping concealed clipboard item").into());
+            }
             let bytes = Self::read_payload(&pb, mime_type)?;
             check_payload_size(bytes.len())?;
             let gen_after = Self::generation_of(&pb);
@@ -554,22 +563,54 @@ fn ns_data_to_vec(data: &AnyObject) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec()
 }
 
+fn ns_string_array_to_vec(arr: &AnyObject) -> Vec<String> {
+    // SAFETY: `-[NSArray count]` takes no arguments and returns `NSUInteger`.
+    let count: usize = unsafe { msg_send![arr, count] };
+    (0..count)
+        .filter_map(|i| {
+            // SAFETY: `i < count`, so `-[NSArray objectAtIndex:]` returns a valid element.
+            let t: Option<Retained<AnyObject>> = unsafe { msg_send![arr, objectAtIndex: i] };
+            ns_string_to_string(&*t?)
+        })
+        .collect()
+}
+
 fn pasteboard_types(pb: &AnyObject) -> Vec<String> {
     // SAFETY: `-[NSPasteboard types]` takes no arguments and returns an `NSArray<NSString *> *`
     // (or nil) that `msg_send!` retains.
     let types: Option<Retained<AnyObject>> = unsafe { msg_send![pb, types] };
-    let Some(types) = types else {
-        return Vec::new();
+    types.map_or_else(Vec::new, |arr| ns_string_array_to_vec(&arr))
+}
+
+fn pasteboard_items_have_concealed_type(pb: &AnyObject) -> bool {
+    // SAFETY: `-[NSPasteboard pasteboardItems]` takes no arguments and returns an
+    // `NSArray<NSPasteboardItem *> *` (or nil) that `msg_send!` retains.
+    let items: Option<Retained<AnyObject>> = unsafe { msg_send![pb, pasteboardItems] };
+    let Some(items) = items else {
+        return false;
     };
     // SAFETY: `-[NSArray count]` takes no arguments and returns `NSUInteger`.
-    let count: usize = unsafe { msg_send![&*types, count] };
-    (0..count)
-        .filter_map(|i| {
-            // SAFETY: `i < count`, so `-[NSArray objectAtIndex:]` returns a valid element.
-            let t: Option<Retained<AnyObject>> = unsafe { msg_send![&*types, objectAtIndex: i] };
-            ns_string_to_string(&*t?)
-        })
-        .collect()
+    let count: usize = unsafe { msg_send![&*items, count] };
+    for i in 0..count {
+        // SAFETY: `i < count`, so `-[NSArray objectAtIndex:]` returns a valid element.
+        let item: Option<Retained<AnyObject>> = unsafe { msg_send![&*items, objectAtIndex: i] };
+        let Some(item) = item else {
+            continue;
+        };
+        // SAFETY: `-[NSPasteboardItem types]` takes no arguments and returns an
+        // `NSArray<NSPasteboardType> *` (or nil) that `msg_send!` retains.
+        let item_types: Option<Retained<AnyObject>> = unsafe { msg_send![&*item, types] };
+        if let Some(item_types) = item_types
+            && has_concealed_pasteboard_type(&ns_string_array_to_vec(&item_types))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pasteboard_is_concealed(pb: &AnyObject) -> bool {
+    has_concealed_pasteboard_type(&pasteboard_types(pb)) || pasteboard_items_have_concealed_type(pb)
 }
 
 fn data_for_type(pb: &AnyObject, uti: &str) -> Option<Vec<u8>> {
@@ -937,5 +978,136 @@ mod tests {
             cb.read_bytes_for_generation(&mime, generation),
             Err(ClipboardReadError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn clipboard_macos_skips_all_concealed_and_transient_markers() {
+        use crate::traits::CONCEALED_PASTEBOARD_UTIS;
+
+        let (_dir, mut cb) = unique("concealed");
+        for marker in CONCEALED_PASTEBOARD_UTIS {
+            autoreleasepool(|_| {
+                let pb = cb.pasteboard().unwrap();
+                let item = new_object(c"NSPasteboardItem").unwrap();
+                let ns_text = ns_string("super-secret").unwrap();
+                let ns_text_type = ns_string(UTI_UTF8_TEXT).unwrap();
+                // SAFETY: see `write_item`.
+                let ok: bool =
+                    unsafe { msg_send![&*item, setString: &*ns_text, forType: &*ns_text_type] };
+                assert!(ok);
+                let ns_empty = ns_data(&[]).unwrap();
+                let ns_marker = ns_string(marker).unwrap();
+                // SAFETY: see `write_item`.
+                let ok: bool =
+                    unsafe { msg_send![&*item, setData: &*ns_empty, forType: &*ns_marker] };
+                assert!(ok);
+                let array_cls = class(c"NSArray").unwrap();
+                // SAFETY: see `write_item`.
+                let items: Retained<AnyObject> =
+                    unsafe { msg_send![array_cls, arrayWithObject: &*item] };
+                // SAFETY: see `write_item`.
+                let _: isize = unsafe { msg_send![&*pb, clearContents] };
+                // SAFETY: see `write_item`.
+                let ok: bool = unsafe { msg_send![&*pb, writeObjects: &*items] };
+                assert!(ok);
+            });
+            assert!(
+                cb.poll_change().is_none(),
+                "concealed marker {marker} must not be offered"
+            );
+            let generation = cb.current_generation();
+            assert!(
+                cb.read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, generation)
+                    .is_err(),
+                "concealed marker {marker} must be refused on generation-bound read"
+            );
+            assert!(
+                cb.read_bytes(CLIPBOARD_MIME_TEXT_UTF8).is_err(),
+                "concealed marker {marker} must be refused on direct read"
+            );
+        }
+
+        // Subsequent ordinary copy without markers is offered and readable again.
+        external_copy_text(&cb, "ordinary-text");
+        let meta = cb.poll_change().expect("ordinary copy after secret");
+        assert_eq!(
+            cb.read_bytes_for_generation(&meta.mime_type, meta.generation)
+                .unwrap(),
+            b"ordinary-text"
+        );
+    }
+
+    #[test]
+    fn clipboard_macos_skips_secondary_item_carrying_concealed_marker() {
+        let (_dir, mut cb) = unique("concealed-multi");
+        autoreleasepool(|_| {
+            let pb = cb.pasteboard().unwrap();
+            let text_item = new_object(c"NSPasteboardItem").unwrap();
+            let ns_text = ns_string("multi-item-secret").unwrap();
+            let ns_text_type = ns_string(UTI_UTF8_TEXT).unwrap();
+            // SAFETY: see `write_item`.
+            let ok: bool =
+                unsafe { msg_send![&*text_item, setString: &*ns_text, forType: &*ns_text_type] };
+            assert!(ok);
+
+            let marker_item = new_object(c"NSPasteboardItem").unwrap();
+            let ns_empty = ns_data(&[]).unwrap();
+            let ns_marker = ns_string("org.nspasteboard.ConcealedType").unwrap();
+            // SAFETY: see `write_item`.
+            let ok: bool =
+                unsafe { msg_send![&*marker_item, setData: &*ns_empty, forType: &*ns_marker] };
+            assert!(ok);
+
+            let arr = new_object(c"NSMutableArray").unwrap();
+            // SAFETY: `-[NSMutableArray addObject:]` takes one live non-nil object.
+            let _: () = unsafe { msg_send![&*arr, addObject: &*text_item] };
+            // SAFETY: `-[NSMutableArray addObject:]` takes one live non-nil object.
+            let _: () = unsafe { msg_send![&*arr, addObject: &*marker_item] };
+            // SAFETY: see `write_item`.
+            let _: isize = unsafe { msg_send![&*pb, clearContents] };
+            // SAFETY: see `write_item`.
+            let ok: bool = unsafe { msg_send![&*pb, writeObjects: &*arr] };
+            assert!(ok);
+        });
+        assert!(cb.poll_change().is_none());
+        let generation = cb.current_generation();
+        assert!(
+            cb.read_bytes_for_generation(CLIPBOARD_MIME_TEXT_UTF8, generation)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn clipboard_macos_skips_concealed_png_payload() {
+        let (_dir, mut cb) = unique("concealed-png");
+        autoreleasepool(|_| {
+            let pb = cb.pasteboard().unwrap();
+            let item = new_object(c"NSPasteboardItem").unwrap();
+            let ns_png = ns_data(PNG_1X1).unwrap();
+            let ns_png_type = ns_string(UTI_PNG).unwrap();
+            // SAFETY: see `write_item`.
+            let ok: bool = unsafe { msg_send![&*item, setData: &*ns_png, forType: &*ns_png_type] };
+            assert!(ok);
+            let ns_empty = ns_data(&[]).unwrap();
+            let ns_marker = ns_string("org.nspasteboard.AutoGeneratedType").unwrap();
+            // SAFETY: see `write_item`.
+            let ok: bool = unsafe { msg_send![&*item, setData: &*ns_empty, forType: &*ns_marker] };
+            assert!(ok);
+            let array_cls = class(c"NSArray").unwrap();
+            // SAFETY: see `write_item`.
+            let items: Retained<AnyObject> =
+                unsafe { msg_send![array_cls, arrayWithObject: &*item] };
+            // SAFETY: see `write_item`.
+            let _: isize = unsafe { msg_send![&*pb, clearContents] };
+            // SAFETY: see `write_item`.
+            let ok: bool = unsafe { msg_send![&*pb, writeObjects: &*items] };
+            assert!(ok);
+        });
+        assert!(cb.poll_change().is_none());
+        let generation = cb.current_generation();
+        assert!(
+            cb.read_bytes_for_generation(CLIPBOARD_MIME_PNG, generation)
+                .is_err()
+        );
     }
 }
