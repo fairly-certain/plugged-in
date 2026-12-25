@@ -15,6 +15,7 @@ mod kvm;
 mod kvm_e2e;
 mod netem;
 mod oracles;
+mod perfetto_export;
 mod pifs_bench;
 mod session_e2e;
 mod sim_gen;

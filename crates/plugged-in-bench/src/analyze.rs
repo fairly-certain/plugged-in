@@ -2286,7 +2286,7 @@ impl GateProfile {
 /// CLI entrypoint for `plugged-in-bench analyze-trace`.
 ///
 /// Usage:
-/// `analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]`
+/// `analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--perfetto-out <path.json>] [--rune-trace <path.json>] [--rune-offset-us <i64>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]`
 ///
 /// Returns `Ok(0)` on pass, `Ok(1)` on regression / telemetry gap / stuck keys / hover-oracle or
 /// profile gate failure, or `Err(msg)` on usage/IO errors.
@@ -2294,6 +2294,9 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut baseline_path: Option<&str> = None;
     let mut json_out_path: Option<&str> = None;
+    let mut perfetto_out_path: Option<&str> = None;
+    let mut rune_trace_path: Option<&str> = None;
+    let mut rune_offset_us: Option<i64> = None;
     let mut gate_profile: Option<GateProfile> = None;
     let mut allow_gap = false;
 
@@ -2316,6 +2319,32 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
                         .as_str(),
                 );
             }
+            "--perfetto-out" => {
+                i += 1;
+                perfetto_out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--perfetto-out requires an output JSON path".to_owned())?
+                        .as_str(),
+                );
+            }
+            "--rune-trace" => {
+                i += 1;
+                rune_trace_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--rune-trace requires a Chrome Trace JSON path".to_owned())?
+                        .as_str(),
+                );
+            }
+            "--rune-offset-us" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    "--rune-offset-us requires a signed integer offset".to_owned()
+                })?;
+                rune_offset_us = Some(
+                    raw.parse::<i64>()
+                        .map_err(|e| format!("invalid --rune-offset-us '{raw}': {e}"))?,
+                );
+            }
             "--gate" => {
                 i += 1;
                 let raw = args.get(i).ok_or_else(|| {
@@ -2336,12 +2365,50 @@ pub fn run_analyze_cli(args: &[String]) -> Result<i32, String> {
 
     if positional.len() != 2 {
         return Err(
-            "usage: analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]".to_owned(),
+            "usage: analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> [--baseline <prev.json>] [--json-out <scorecard.json>] [--perfetto-out <path.json>] [--rune-trace <path.json>] [--rune-offset-us <i64>] [--gate <loopback-120|wan-120|wan-60>] [--allow-gap]".to_owned(),
         );
     }
 
-    let scorecard = analyze_trace_files(Path::new(positional[0]), Path::new(positional[1]))?;
+    if rune_trace_path.is_some() && perfetto_out_path.is_none() {
+        return Err("--rune-trace requires --perfetto-out".to_owned());
+    }
+    if rune_offset_us.is_some() && rune_trace_path.is_none() {
+        return Err("--rune-offset-us requires --rune-trace".to_owned());
+    }
+
+    let host_events = load_trace_jsonl(Path::new(positional[0]))?;
+    let viewer_events = load_trace_jsonl(Path::new(positional[1]))?;
+    let scorecard = analyze_traces(&host_events, &viewer_events);
     print!("{}", format_scorecard_report(&scorecard));
+
+    if let Some(out) = perfetto_out_path {
+        let opts = crate::perfetto_export::PerfettoExportOptions {
+            rune_trace_path: rune_trace_path.map(std::path::PathBuf::from),
+            rune_offset_us,
+        };
+        let summary = crate::perfetto_export::write_perfetto_trace(
+            Path::new(out),
+            &host_events,
+            &viewer_events,
+            &scorecard.clock_fit,
+            &opts,
+        )?;
+        if summary.rune_merged_events > 0 {
+            println!(
+                "PERFETTO_TRACE: {} (events={} flows={} counters={} rune_events={})",
+                out,
+                summary.total_events,
+                summary.wire_flow_arrows,
+                summary.counter_samples,
+                summary.rune_merged_events
+            );
+        } else {
+            println!(
+                "PERFETTO_TRACE: {} (events={} flows={} counters={})",
+                out, summary.total_events, summary.wire_flow_arrows, summary.counter_samples
+            );
+        }
+    }
 
     if let Some(out) = json_out_path {
         let out_path = Path::new(out);
@@ -4006,5 +4073,95 @@ mod tests {
         let reasons = GateProfile::Wan120.evaluate(&regressed);
         assert!(reasons.iter().any(|r| r.contains("max_freeze")));
         assert!(reasons.iter().any(|r| r.contains("zero_copy_pct")));
+    }
+
+    #[test]
+    fn cli_rejects_rune_trace_without_perfetto_out() {
+        let args: Vec<String> = vec![
+            "host.jsonl".to_owned(),
+            "viewer.jsonl".to_owned(),
+            "--rune-trace".to_owned(),
+            "rune.json".to_owned(),
+        ];
+        let err = run_analyze_cli(&args).unwrap_err();
+        assert!(
+            err.contains("--perfetto-out"),
+            "unexpected error message: {err}"
+        );
+
+        let offset_args: Vec<String> = vec![
+            "host.jsonl".to_owned(),
+            "viewer.jsonl".to_owned(),
+            "--perfetto-out".to_owned(),
+            "out.json".to_owned(),
+            "--rune-offset-us".to_owned(),
+            "1000".to_owned(),
+        ];
+        let err = run_analyze_cli(&offset_args).unwrap_err();
+        assert!(
+            err.contains("--rune-trace"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn cli_writes_perfetto_trace_and_merges_rune() {
+        let (host, viewer) = make_clean_pair(3, 0.0, 50_000.0, false, None);
+        let dir = std::env::temp_dir().join(format!(
+            "plugged_in_perfetto_cli_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let host_path = dir.join("host.trace.jsonl");
+        let viewer_path = dir.join("viewer.trace.jsonl");
+        let rune_path = dir.join("rune.json");
+        let perfetto_path = dir.join("trace.perfetto.json");
+
+        let write_jsonl = |p: &Path, evs: &[TraceEvent]| {
+            let mut body = String::new();
+            for ev in evs {
+                body.push_str(&serde_json::to_string(ev).unwrap());
+                body.push('\n');
+            }
+            fs::write(p, body).unwrap();
+        };
+        write_jsonl(&host_path, &host);
+        write_jsonl(&viewer_path, &viewer);
+        fs::write(
+            &rune_path,
+            serde_json::json!({
+                "traceEvents": [
+                    {"name":"process_name","ph":"M","pid":1,"tid":1,"args":{"name":"viewer"}},
+                    {"name":"thread_name","ph":"M","pid":1,"tid":1,"args":{"name":"UI"}},
+                    {"name":"update","cat":"stage","ph":"X","pid":1,"tid":1,"ts":100.0,"dur":250.0}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let args = vec![
+            host_path.to_str().unwrap().to_owned(),
+            viewer_path.to_str().unwrap().to_owned(),
+            "--perfetto-out".to_owned(),
+            perfetto_path.to_str().unwrap().to_owned(),
+            "--rune-trace".to_owned(),
+            rune_path.to_str().unwrap().to_owned(),
+            "--rune-offset-us".to_owned(),
+            "2500".to_owned(),
+            "--allow-gap".to_owned(),
+        ];
+        let code = run_analyze_cli(&args).expect("analyze-trace CLI succeeded");
+        assert_eq!(code, 0);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&perfetto_path).unwrap())
+                .expect("valid perfetto JSON");
+        assert_eq!(parsed["otherData"]["rune_merged_events"], 1);
+        assert_eq!(parsed["otherData"]["rune_alignment_shift_us"], 2500.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
