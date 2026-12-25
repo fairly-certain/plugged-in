@@ -28,7 +28,7 @@ use crate::traits::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST, ClipboardGeneration,
     ClipboardMeta, ClipboardProvider, ClipboardReadError, MAX_CLIPBOARD_PAYLOAD_BYTES,
     PlatformError, check_payload_size, default_staged_name, file_mime_with_name,
-    find_kde_password_manager_hint_mime, is_file_mime, is_image_mime, is_text_mime,
+    find_kde_password_manager_hint_mimes, is_file_mime, is_image_mime, is_text_mime,
     is_unconditional_concealed_linux_mime, kde_password_hint_is_secret, materialize_staged_file,
     mime_essence, payload_too_large_error, read_file_capped, remove_staged_file,
 };
@@ -507,7 +507,11 @@ impl ClipboardProvider for LinuxClipboard {
     }
 
     fn read_bytes(&mut self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
-        self.read_payload(mime_type).map_err(PlatformError::from)
+        let gen_before = self
+            .current_generation_checked()
+            .map_err(PlatformError::from)?;
+        self.read_bytes_for_generation(mime_type, gen_before)
+            .map_err(PlatformError::from)
     }
 
     fn write_bytes(&mut self, mime_type: &str, data: &[u8]) -> Result<(), PlatformError> {
@@ -592,11 +596,11 @@ impl Drop for LinuxClipboard {
 }
 
 /// Returns `true` (skip item) when `types` carries an unconditional concealed marker, or carries
-/// `x-kde-passwordManagerHint` whose value is `"secret"` (case-insensitive / trimmed) or cannot
-/// be read / decoded as UTF-8.
-fn is_selection_concealed<F>(types: &[String], read_hint: F) -> bool
+/// any `x-kde-passwordManagerHint` target whose value is `"secret"` (case-insensitive / trimmed)
+/// or cannot be read / decoded as UTF-8.
+fn is_selection_concealed<F>(types: &[String], mut read_hint: F) -> bool
 where
-    F: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+    F: FnMut(&str) -> Result<Vec<u8>, PlatformError>,
 {
     if types
         .iter()
@@ -604,9 +608,11 @@ where
     {
         return true;
     }
-    if let Some(hint_mime) = find_kde_password_manager_hint_mime(types) {
+    for hint_mime in find_kde_password_manager_hint_mimes(types) {
         let hint_bytes = read_hint(hint_mime).ok();
-        return kde_password_hint_is_secret(hint_bytes.as_deref());
+        if kde_password_hint_is_secret(hint_bytes.as_deref()) {
+            return true;
+        }
     }
     false
 }
@@ -646,7 +652,7 @@ fn observe_live_with<L, H, R>(
 ) -> (ClipboardGeneration, Option<(Selected, Vec<u8>)>, bool)
 where
     L: FnOnce() -> Result<Vec<String>, PlatformError>,
-    H: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+    H: FnMut(&str) -> Result<Vec<u8>, PlatformError>,
     R: Fn(&str) -> Result<Vec<u8>, PlatformError>,
 {
     let types = match list_types() {
@@ -735,7 +741,7 @@ fn read_payload_with<L, H, R>(
 ) -> Result<Vec<u8>, ClipboardReadError>
 where
     L: FnOnce() -> Result<Vec<String>, PlatformError>,
-    H: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
+    H: FnMut(&str) -> Result<Vec<u8>, PlatformError>,
     R: FnOnce(&str) -> Result<Vec<u8>, PlatformError>,
 {
     let types = list_types()?;
@@ -792,6 +798,13 @@ fn run_capped_with_timeout(
         ));
     };
     let fd = stdout.as_raw_fd();
+    // Set `O_NONBLOCK` so a spurious `poll(POLLIN)` wakeup can never block past `deadline`.
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by `stdout`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: `fd` is valid and `flags | O_NONBLOCK` preserves existing status flags.
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 256];
@@ -834,11 +847,19 @@ fn run_capped_with_timeout(
                 "clipboard hint read timed out".into(),
             ));
         }
-        let want = (max_bytes + 1).saturating_sub(out.len()).min(buf.len());
+        let want = max_bytes
+            .saturating_add(1)
+            .saturating_sub(out.len())
+            .min(buf.len());
         match stdout.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -847,9 +868,9 @@ fn run_capped_with_timeout(
         }
     }
     let status = loop {
-        match child.try_wait()? {
-            Some(s) => break s,
-            None => {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -858,6 +879,11 @@ fn run_capped_with_timeout(
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Io(e));
             }
         }
     };
@@ -1338,5 +1364,35 @@ mod tests {
             "timeout took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn clipboard_linux_checks_all_parameterised_kde_hints_and_rejects_oversized_hint() {
+        let types = vec![
+            CLIPBOARD_MIME_TEXT_UTF8.to_string(),
+            "x-kde-passwordManagerHint;charset=utf-8".to_string(),
+            "X-KDE-PasswordManagerHint".to_string(),
+        ];
+        // First hint says "public", second says "secret" -> must still skip.
+        assert!(is_selection_concealed(&types, |target| {
+            if target.contains("charset=utf-8") {
+                Ok(b"public".to_vec())
+            } else {
+                Ok(b"\xef\xbb\xbfsecret".to_vec())
+            }
+        }));
+        // First hint says "public", second errors -> must fail closed.
+        assert!(is_selection_concealed(&types, |target| {
+            if target.contains("charset=utf-8") {
+                Ok(b"public".to_vec())
+            } else {
+                Err(PlatformError::Unavailable("hint failed".into()))
+            }
+        }));
+        // Oversized hint stdout must be rejected cleanly by `run_capped_with_timeout`.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 4096 /dev/zero | tr '\\0' 'a'"]);
+        let res = run_capped_with_timeout(cmd, Duration::from_secs(2), 64);
+        assert!(res.is_err(), "oversized hint payload must fail closed");
     }
 }

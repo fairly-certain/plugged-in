@@ -157,7 +157,9 @@ impl MacClipboard {
     /// Returns `(mime_type, size_bytes)`.
     fn inspect(pb: &AnyObject) -> Option<(String, usize)> {
         let types = pasteboard_types(pb);
-        if has_concealed_pasteboard_type(&types) || pasteboard_items_have_concealed_type(pb) {
+        if has_concealed_pasteboard_type(&types)
+            || pasteboard_items_have_concealed_type(pb).unwrap_or(!types.is_empty())
+        {
             return None;
         }
         let has = |t: &str| types.iter().any(|x| x == t);
@@ -406,7 +408,13 @@ impl ClipboardProvider for MacClipboard {
     fn read_bytes(&mut self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
         autoreleasepool(|_| {
             let pb = self.pasteboard()?;
-            Self::read_payload(&pb, mime_type).map_err(PlatformError::from)
+            let gen_before = Self::generation_of(&pb);
+            let bytes = Self::read_payload(&pb, mime_type).map_err(PlatformError::from)?;
+            let gen_after = Self::generation_of(&pb);
+            if gen_after != gen_before {
+                return Err(unavailable("clipboard changed during read"));
+            }
+            Ok(bytes)
         })
     }
 
@@ -451,9 +459,6 @@ impl ClipboardProvider for MacClipboard {
                     expected,
                     observed: gen_before,
                 });
-            }
-            if pasteboard_is_concealed(&pb) {
-                return Err(unavailable("skipping concealed clipboard item").into());
             }
             let bytes = Self::read_payload(&pb, mime_type)?;
             check_payload_size(bytes.len())?;
@@ -582,35 +587,33 @@ fn pasteboard_types(pb: &AnyObject) -> Vec<String> {
     types.map_or_else(Vec::new, |arr| ns_string_array_to_vec(&arr))
 }
 
-fn pasteboard_items_have_concealed_type(pb: &AnyObject) -> bool {
+fn pasteboard_items_have_concealed_type(pb: &AnyObject) -> Option<bool> {
     // SAFETY: `-[NSPasteboard pasteboardItems]` takes no arguments and returns an
-    // `NSArray<NSPasteboardItem *> *` (or nil) that `msg_send!` retains.
+    // `NSArray<NSPasteboardItem *> *` (or nil on error) that `msg_send!` retains.
     let items: Option<Retained<AnyObject>> = unsafe { msg_send![pb, pasteboardItems] };
-    let Some(items) = items else {
-        return false;
-    };
+    let items = items?;
     // SAFETY: `-[NSArray count]` takes no arguments and returns `NSUInteger`.
     let count: usize = unsafe { msg_send![&*items, count] };
     for i in 0..count {
         // SAFETY: `i < count`, so `-[NSArray objectAtIndex:]` returns a valid element.
         let item: Option<Retained<AnyObject>> = unsafe { msg_send![&*items, objectAtIndex: i] };
-        let Some(item) = item else {
-            continue;
-        };
+        let item = item?;
         // SAFETY: `-[NSPasteboardItem types]` takes no arguments and returns an
         // `NSArray<NSPasteboardType> *` (or nil) that `msg_send!` retains.
         let item_types: Option<Retained<AnyObject>> = unsafe { msg_send![&*item, types] };
         if let Some(item_types) = item_types
             && has_concealed_pasteboard_type(&ns_string_array_to_vec(&item_types))
         {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 fn pasteboard_is_concealed(pb: &AnyObject) -> bool {
-    has_concealed_pasteboard_type(&pasteboard_types(pb)) || pasteboard_items_have_concealed_type(pb)
+    let types = pasteboard_types(pb);
+    has_concealed_pasteboard_type(&types)
+        || pasteboard_items_have_concealed_type(pb).unwrap_or(!types.is_empty())
 }
 
 fn data_for_type(pb: &AnyObject, uti: &str) -> Option<Vec<u8>> {
@@ -988,28 +991,52 @@ mod tests {
         for marker in CONCEALED_PASTEBOARD_UTIS {
             autoreleasepool(|_| {
                 let pb = cb.pasteboard().unwrap();
-                let item = new_object(c"NSPasteboardItem").unwrap();
                 let ns_text = ns_string("super-secret").unwrap();
                 let ns_text_type = ns_string(UTI_UTF8_TEXT).unwrap();
-                // SAFETY: see `write_item`.
-                let ok: bool =
-                    unsafe { msg_send![&*item, setString: &*ns_text, forType: &*ns_text_type] };
-                assert!(ok);
                 let ns_empty = ns_data(&[]).unwrap();
                 let ns_marker = ns_string(marker).unwrap();
-                // SAFETY: see `write_item`.
-                let ok: bool =
-                    unsafe { msg_send![&*item, setData: &*ns_empty, forType: &*ns_marker] };
-                assert!(ok);
-                let array_cls = class(c"NSArray").unwrap();
-                // SAFETY: see `write_item`.
-                let items: Retained<AnyObject> =
-                    unsafe { msg_send![array_cls, arrayWithObject: &*item] };
-                // SAFETY: see `write_item`.
-                let _: isize = unsafe { msg_send![&*pb, clearContents] };
-                // SAFETY: see `write_item`.
-                let ok: bool = unsafe { msg_send![&*pb, writeObjects: &*items] };
-                assert!(ok);
+                if marker.contains(' ') {
+                    // Legacy non-UTI pasteboard type strings (such as "Pasteboard generator type")
+                    // are rejected by `NSPasteboardItem`; legacy macOS apps write them via
+                    // `declareTypes:owner:`.
+                    let types = new_object(c"NSMutableArray").unwrap();
+                    // SAFETY: `-[NSMutableArray addObject:]` takes a live `NSObject *`.
+                    let _: () = unsafe { msg_send![&*types, addObject: &*ns_text_type] };
+                    // SAFETY: `-[NSMutableArray addObject:]` takes a live `NSObject *`.
+                    let _: () = unsafe { msg_send![&*types, addObject: &*ns_marker] };
+                    let nil_owner: *const AnyObject = std::ptr::null();
+                    // SAFETY: `-[NSPasteboard declareTypes:owner:]` accepts an `NSArray<NSString *>`
+                    // and a nullable owner pointer.
+                    let _: isize =
+                        unsafe { msg_send![&*pb, declareTypes: &*types, owner: nil_owner] };
+                    // SAFETY: `setString:forType:` and `setData:forType:` take live Foundation objects.
+                    let ok_text: bool =
+                        unsafe { msg_send![&*pb, setString: &*ns_text, forType: &*ns_text_type] };
+                    assert!(ok_text);
+                    // SAFETY: see above.
+                    let ok_marker: bool =
+                        unsafe { msg_send![&*pb, setData: &*ns_empty, forType: &*ns_marker] };
+                    assert!(ok_marker);
+                } else {
+                    let item = new_object(c"NSPasteboardItem").unwrap();
+                    // SAFETY: see `write_item`.
+                    let ok: bool =
+                        unsafe { msg_send![&*item, setString: &*ns_text, forType: &*ns_text_type] };
+                    assert!(ok);
+                    // SAFETY: see `write_item`.
+                    let ok: bool =
+                        unsafe { msg_send![&*item, setData: &*ns_empty, forType: &*ns_marker] };
+                    assert!(ok);
+                    let array_cls = class(c"NSArray").unwrap();
+                    // SAFETY: see `write_item`.
+                    let items: Retained<AnyObject> =
+                        unsafe { msg_send![array_cls, arrayWithObject: &*item] };
+                    // SAFETY: see `write_item`.
+                    let _: isize = unsafe { msg_send![&*pb, clearContents] };
+                    // SAFETY: see `write_item`.
+                    let ok: bool = unsafe { msg_send![&*pb, writeObjects: &*items] };
+                    assert!(ok);
+                }
             });
             assert!(
                 cb.poll_change().is_none(),

@@ -187,32 +187,46 @@ pub fn has_concealed_pasteboard_type<S: AsRef<str>>(types: &[S]) -> bool {
 
 /// Returns `true` when `mime` is an unconditional concealed/secret Linux clipboard marker
 /// (either a cross-platform UTI from [`CONCEALED_PASTEBOARD_UTIS`] or a MIME from
-/// [`CONCEALED_LINUX_MIMES`]). Does not include [`KDE_PASSWORD_MANAGER_HINT_MIME`], whose value
-/// must be inspected fail-closed via [`kde_password_hint_is_secret`].
+/// [`CONCEALED_LINUX_MIMES`], matching the stripped MIME essence so parameters such as
+/// `;charset=utf-8` cannot bypass detection). Does not include
+/// [`KDE_PASSWORD_MANAGER_HINT_MIME`], whose value must be inspected fail-closed via
+/// [`kde_password_hint_is_secret`].
 #[must_use]
 pub fn is_unconditional_concealed_linux_mime(mime: &str) -> bool {
-    let mime = mime.trim();
-    is_concealed_pasteboard_uti(mime)
+    let essence = mime_essence(mime);
+    is_concealed_pasteboard_uti(essence)
         || CONCEALED_LINUX_MIMES
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(mime))
+            .any(|m| m.eq_ignore_ascii_case(essence))
 }
 
-/// Returns the trimmed offered MIME type matching [`KDE_PASSWORD_MANAGER_HINT_MIME`]
-/// (case-insensitive), if present.
+/// Returns every trimmed offered MIME type whose essence matches
+/// [`KDE_PASSWORD_MANAGER_HINT_MIME`] (case-insensitive), preserving any original parameters so
+/// callers request the exact offered target.
 #[must_use]
-pub fn find_kde_password_manager_hint_mime<S: AsRef<str>>(types: &[S]) -> Option<&str> {
+pub fn find_kde_password_manager_hint_mimes<S: AsRef<str>>(types: &[S]) -> Vec<&str> {
     types
         .iter()
         .map(AsRef::as_ref)
         .map(str::trim)
-        .find(|t| t.eq_ignore_ascii_case(KDE_PASSWORD_MANAGER_HINT_MIME))
+        .filter(|t| mime_essence(t).eq_ignore_ascii_case(KDE_PASSWORD_MANAGER_HINT_MIME))
+        .collect()
+}
+
+/// Returns the first trimmed offered MIME type matching [`KDE_PASSWORD_MANAGER_HINT_MIME`]
+/// (case-insensitive), if present.
+#[must_use]
+pub fn find_kde_password_manager_hint_mime<S: AsRef<str>>(types: &[S]) -> Option<&str> {
+    find_kde_password_manager_hint_mimes(types)
+        .into_iter()
+        .next()
 }
 
 /// Fail-closed check for the payload of [`KDE_PASSWORD_MANAGER_HINT_MIME`].
 ///
 /// Returns `true` (skip item) when reading failed (`None`), the bytes are not valid UTF-8, or the
-/// trimmed value equals `"secret"` (case-insensitive, stripping surrounding whitespace and NULs).
+/// trimmed value equals `"secret"` (case-insensitive, stripping surrounding whitespace, UTF-8 BOM,
+/// and NULs).
 #[must_use]
 pub fn kde_password_hint_is_secret(value: Option<&[u8]>) -> bool {
     let Some(bytes) = value else {
@@ -221,7 +235,7 @@ pub fn kde_password_hint_is_secret(value: Option<&[u8]>) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return true;
     };
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}')
         .eq_ignore_ascii_case("secret")
 }
 
@@ -879,6 +893,9 @@ pub(crate) mod clipboard_tests {
         assert!(!is_unconditional_concealed_linux_mime(
             KDE_PASSWORD_MANAGER_HINT_MIME
         ));
+        assert!(is_unconditional_concealed_linux_mime(
+            "application/x-nspasteboard-concealed;charset=utf-8"
+        ));
 
         assert_eq!(
             find_kde_password_manager_hint_mime(&["text/plain", "x-kde-passwordmanagerhint"]),
@@ -888,12 +905,24 @@ pub(crate) mod clipboard_tests {
             find_kde_password_manager_hint_mime(&["text/plain", " X-KDE-PasswordManagerHint "]),
             Some("X-KDE-PasswordManagerHint")
         );
+        assert_eq!(
+            find_kde_password_manager_hint_mimes(&[
+                "text/plain",
+                "x-kde-passwordManagerHint;charset=utf-8",
+                "X-KDE-PasswordManagerHint"
+            ]),
+            vec![
+                "x-kde-passwordManagerHint;charset=utf-8",
+                "X-KDE-PasswordManagerHint"
+            ]
+        );
         assert_eq!(find_kde_password_manager_hint_mime(&["text/plain"]), None);
 
-        // Fail-closed: secret (case/whitespace/NUL insensitive), read failure, invalid UTF-8.
+        // Fail-closed: secret (case/whitespace/BOM/NUL insensitive), read failure, invalid UTF-8.
         assert!(kde_password_hint_is_secret(Some(b"secret")));
         assert!(kde_password_hint_is_secret(Some(b"  SECRET\n")));
         assert!(kde_password_hint_is_secret(Some(b"Secret\0")));
+        assert!(kde_password_hint_is_secret(Some(b"\xef\xbb\xbfsecret")));
         assert!(kde_password_hint_is_secret(None));
         assert!(kde_password_hint_is_secret(Some(&[0xFF, 0xFE])));
 
