@@ -81,6 +81,46 @@ debug = "line-tables-only"
 debug = false
 opt-level = 2
 
+# Procedural macros and `cc` run only inside the compiler, never in a dev binary. The "*" table
+# above outranks `[profile.dev.build-override]`, so without these lines they compile at
+# opt-level 2 too. Names are per crate because Cargo has no selector for host-only packages;
+# Cargo warns when a name leaves the lockfile. The four Rune and Plugged-In repos keep the shared
+# names at the same level so Ohm's shared build directory can still reuse them.
+[profile.dev.package]
+async-trait.opt-level = 0
+bytemuck_derive.opt-level = 0
+cc.opt-level = 0
+curve25519-dalek-derive.opt-level = 0
+data-encoding-macro-internal.opt-level = 0
+derive_more-impl.opt-level = 0
+displaydoc.opt-level = 0
+enum-assoc.opt-level = 0
+enumflags2_derive.opt-level = 0
+futures-macro.opt-level = 0
+iroh-metrics-derive.opt-level = 0
+n0-error-macros.opt-level = 0
+num_enum_derive.opt-level = 0
+pin-project-internal.opt-level = 0
+postcard-derive.opt-level = 0
+proc-macro2.opt-level = 0
+quote.opt-level = 0
+serde_derive.opt-level = 0
+serde_repr.opt-level = 0
+spez.opt-level = 0
+strum_macros.opt-level = 0
+syn.opt-level = 0
+synstructure.opt-level = 0
+thiserror-impl.opt-level = 0
+tokio-macros.opt-level = 0
+toml_edit.opt-level = 0
+tracing-attributes.opt-level = 0
+yoke-derive.opt-level = 0
+zbus_macros.opt-level = 0
+zerocopy-derive.opt-level = 0
+zerofrom-derive.opt-level = 0
+zeroize_derive.opt-level = 0
+zerovec-derive.opt-level = 0
+
 [profile.release]
 strip = true
 lto = "thin"
