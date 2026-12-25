@@ -3,32 +3,33 @@ description: Install native dependencies and the Ubuntu network lab kernel
 runs:
   using: composite
   steps:
-    - name: Install Linux build dependencies
+    # The package lists and .deb files take about 40 s to download, so keep them. A new week,
+    # a new runner image or a change to this action fetches them again.
+    - name: Name this week's packages
+      id: packages
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends \
-          mold pkg-config cmake clang libclang-dev \
-          libwayland-dev libxkbcommon-dev \
-          libpipewire-0.3-dev \
-          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-          libva-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers \
-          nftables iproute2 conntrack
+        echo "key=setup-linux-${ImageOS:-linux}-${ImageVersion:-0}-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        # The cache step runs as the runner's user and cannot make a directory here.
+        sudo install -d -o "$(id -u)" -g "$(id -g)" /var/cache/plugged-in-ci
 
-    # Blacksmith's kernel lacks sch_netem and sch_tbf. Boot the distro kernel
-    # under KVM for patchbay only. The guest uses a read-only host filesystem.
-    - name: Prepare Ubuntu kernel for the network lab
+    - name: Restore the packages
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /var/cache/plugged-in-ci
+        key: ${{ steps.packages.outputs.key }}-${{ hashFiles('.github/actions/setup-linux/**') }}
+
+    - name: Install Linux build dependencies and the network lab kernel
       shell: bash
-      run: |
-        sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio acl
-        pipx install virtme-ng==1.42
-        sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-        mkdir -p "$RUNNER_TEMP/lab"
-        cd "$RUNNER_TEMP/lab"
-        kernel=$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9].*-generic$/ {print $2; exit}')
-        version=${kernel#linux-image-}
-        apt-get download "$kernel" "linux-modules-$version" "linux-modules-extra-$version"
-        for deb in *.deb; do dpkg-deb -x "$deb" .; done
-        depmod -b "$PWD" "$version"
-        echo "LAB_KERNEL=$PWD/boot/vmlinuz-$version" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$GITHUB_WORKSPACE/scripts/ci-linux-runner.sh" >> "$GITHUB_ENV"
+      env:
+        APT_KEEP: /var/cache/plugged-in-ci
+      run: bash "$GITHUB_ACTION_PATH/setup.sh"
+
+    # Saved here, not at the end of the job, so a failing test does not lose it.
+    - name: Keep the packages
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /var/cache/plugged-in-ci
+        key: ${{ steps.restore.outputs.cache-primary-key }}
