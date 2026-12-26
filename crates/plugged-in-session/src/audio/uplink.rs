@@ -1801,6 +1801,7 @@ mod tests {
                     assert_eq!(data, payload(got));
                     delivered.push(got);
                 }
+                Tick::Pcm(id, _) => panic!("unexpected PCM mic block {id}"),
                 Tick::Gap(id) => panic!("unexpected missing mic block {id}"),
                 Tick::Wait => break,
             }

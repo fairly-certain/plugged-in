@@ -7,7 +7,6 @@ use plugged_in_session::{
     camera::{desktop_camera_sink, desktop_camera_track_for_binding},
     linux_audio, run_desktop_host, run_desktop_host_with_camera,
 };
-use plugged_in_transport::TransportSession;
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
@@ -484,7 +483,6 @@ pub(super) async fn run(
     if cfg.source != HostSourceMode::Display
         || cfg.media_session.as_quinn().is_none()
         || cfg.control_session.as_quinn().is_none()
-        || cfg.media_session.network_path().is_relayed()
     {
         return run_desktop_host(cfg, prestarted, None).await;
     }
@@ -503,7 +501,6 @@ pub(super) async fn run(
         .await;
     }
     let mut shutdown = cfg.shutdown.clone();
-    let media = cfg.media_session.clone();
     let (source, grant) = AudioSource::pending(desktop_track(binding));
     let video = run_desktop_host_with_camera(cfg, prestarted, Some(grant), mic, cam);
     tokio::pin!(video);
@@ -535,11 +532,6 @@ pub(super) async fn run(
         biased;
         result = &mut video => result,
         () = super::wait_for_shutdown(&mut shutdown) => video.await,
-        () = async {
-            while !media.network_path().is_relayed() {
-                sleep(Duration::from_millis(200)).await;
-            }
-        } => video.await,
         () = sound => video.await,
     }
 }

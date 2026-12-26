@@ -18,6 +18,7 @@ vt-data-rate-limits = ["plugged-in-media/vt-data-rate-limits"]
 
 [dependencies]
 bytes.workspace = true
+io-fabric-audio.workspace = true
 plugged-in-media = { path = "../plugged-in-media" }
 plugged-in-platform = { path = "../plugged-in-platform" }
 plugged-in-protocol = { path = "../plugged-in-protocol" }

@@ -252,6 +252,16 @@ pub const MAGIC_AUVO: [u8; 4] = *b"AUVO";
 /// Legacy peers ignore unknown 4-byte datagrams and continue receiving `PIA1`.
 pub const MAGIC_ARED: [u8; 4] = *b"ARED";
 /// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
+/// per-packet adaptive `PcmS16Le` (lossless Direct LAN) <-> `Opus + PIA2` (Wi-Fi jitter,
+/// WAN, Relay) switching on the same track generation. Legacy peers ignore `APCM` and stay
+/// on Opus.
+pub const MAGIC_APCM: [u8; 4] = *b"APCM";
+/// Compact 20-byte viewer -> host audio link feedback datagram on `VO` (2 Hz):
+/// `AFBK(4) + seq(u32 LE) + missing_delta(u32 LE) + delivered_delta(u32 LE) + max_gap_us(u32 LE)`.
+pub const MAGIC_AFBK: [u8; 4] = *b"AFBK";
+/// Exact wire byte length of an `AFBK` audio link feedback datagram.
+pub const AUDIO_FEEDBACK_DATAGRAM_LEN: usize = 20;
+/// 4-byte capability datagram exchanged by modern viewers and hosts on `VO` to opt into
 /// uplink microphone streaming (`UMQ1`/`UMX1`/`UMW1`/`UME1`/`UMM1` + `MIC1`/`MIC2`).
 /// Legacy peers ignore unknown 4-byte datagrams and stay uplink-silent.
 pub const MAGIC_UMIC: [u8; 4] = *b"UMIC";
@@ -285,6 +295,39 @@ pub const QUALITY_PRESET_DATAGRAM_LEN: usize = 13;
 /// Authoritative viewer -> host key-state snapshot datagram magic (`PIKS`).
 pub use plugged_in_protocol::MAGIC_PIKS;
 pub(crate) const MAX_HOLD_US: u32 = 10_000_000;
+
+/// Compact 2 Hz viewer-to-host audio link telemetry sample carried inside `MAGIC_AFBK`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioLinkFeedback {
+    pub seq: u32,
+    pub missing_delta: u32,
+    pub delivered_delta: u32,
+    pub max_gap_us: u32,
+}
+
+/// Encode an [`AudioLinkFeedback`] sample into a 20-byte `MAGIC_AFBK` datagram.
+pub fn encode_audio_feedback(fb: AudioLinkFeedback) -> Bytes {
+    let mut out = [0u8; AUDIO_FEEDBACK_DATAGRAM_LEN];
+    out[0..4].copy_from_slice(&MAGIC_AFBK);
+    out[4..8].copy_from_slice(&fb.seq.to_le_bytes());
+    out[8..12].copy_from_slice(&fb.missing_delta.to_le_bytes());
+    out[12..16].copy_from_slice(&fb.delivered_delta.to_le_bytes());
+    out[16..20].copy_from_slice(&fb.max_gap_us.to_le_bytes());
+    Bytes::copy_from_slice(&out)
+}
+
+/// Decode a 20-byte `MAGIC_AFBK` datagram into [`AudioLinkFeedback`].
+pub fn decode_audio_feedback(bytes: &[u8]) -> Option<AudioLinkFeedback> {
+    if bytes.len() != AUDIO_FEEDBACK_DATAGRAM_LEN || bytes[0..4] != MAGIC_AFBK {
+        return None;
+    }
+    Some(AudioLinkFeedback {
+        seq: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+        missing_delta: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+        delivered_delta: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+        max_gap_us: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+    })
+}
 
 fn parse_quality_preset_byte(byte: u8) -> Option<plugged_in_protocol::QualityPreset> {
     match byte {
@@ -4898,10 +4941,11 @@ mod tests {
         assert_eq!(stats.quality_preset(), QualityPreset::Auto);
 
         // Non-collision check against all existing VO/VI datagram magics.
-        let known_magics: [[u8; 4]; 20] = [
+        let known_magics: [[u8; 4]; 22] = [
             MAGIC_CLKP, MAGIC_CLKR, MAGIC_SYNC, MAGIC_RDY0, MAGIC_VACK, MAGIC_VCFG, MAGIC_VGEO,
             MAGIC_PITX, MAGIC_PTXA, MAGIC_PTXC, MAGIC_EXTM, MAGIC_SFEC, MAGIC_AUVO, MAGIC_ARED,
-            MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS, MAGIC_PIKS, MAGIC_PCTL,
+            MAGIC_APCM, MAGIC_AFBK, MAGIC_UMIC, MAGIC_UCAM, MAGIC_UMPC, MAGIC_STRS, MAGIC_PIKS,
+            MAGIC_PCTL,
         ];
         assert_ne!(MAGIC_QPRT, MAGIC_QPRA);
         for m in known_magics {

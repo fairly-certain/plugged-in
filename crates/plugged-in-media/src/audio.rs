@@ -41,12 +41,16 @@ pub struct Track {
 }
 
 impl Track {
-    fn valid(self, index: u64, len: usize) -> bool {
+    fn valid_for_codec(codec: Codec, index: u64, len: usize) -> bool {
         index <= u64::MAX / FRAMES as u64
-            && match self.codec {
+            && match codec {
                 Codec::PcmS16Le => len == SAMPLES * 2,
                 Codec::Opus => (1..=SAMPLES * 2).contains(&len),
             }
+    }
+
+    fn valid(self, index: u64, len: usize) -> bool {
+        Self::valid_for_codec(self.codec, index, len)
     }
 
     /// The caller must also respect the media leg's current datagram limit.
@@ -124,7 +128,7 @@ impl Track {
         bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_RED)
     }
 
-    fn parse_pia1(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+    fn parse_pia1_any_codec(self, bytes: &[u8]) -> Option<(u64, Codec, &[u8])> {
         if !bytes.starts_with(MAGIC) {
             return None;
         }
@@ -136,10 +140,46 @@ impl Track {
         };
         let generation = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
         let index = u64::from_le_bytes(bytes[13..HEADER].try_into().ok()?);
-        (generation == self.generation.get()
-            && codec == self.codec
-            && self.valid(index, data.len()))
-        .then_some((index, data))
+        (generation == self.generation.get() && Self::valid_for_codec(codec, index, data.len()))
+            .then_some((index, codec, data))
+    }
+
+    fn parse_pia1(self, bytes: &[u8]) -> Option<(u64, &[u8])> {
+        let (index, codec, data) = self.parse_pia1_any_codec(bytes)?;
+        (codec == self.codec).then_some((index, data))
+    }
+
+    /// Adaptive parser accepting either `Codec::PcmS16Le` (`PIA1`, wire byte `0`)
+    /// or `Codec::Opus` (`PIA1`/`PIA2`, wire byte `1`) on the same `generation`.
+    pub fn parse_adaptive(self, bytes: &[u8]) -> Option<(u64, Codec, &[u8])> {
+        if bytes.starts_with(MAGIC) {
+            return self.parse_pia1_any_codec(bytes);
+        }
+        let (idx, data) = Track {
+            generation: self.generation,
+            codec: Codec::Opus,
+        }
+        .parse(bytes)?;
+        Some((idx, Codec::Opus, data))
+    }
+
+    /// Adaptive parser returning `(primary_index, primary_codec, primary_data, redundant)`
+    /// for sessions that negotiated bilateral `MAGIC_APCM` lossless/Opus switching.
+    #[allow(clippy::type_complexity)]
+    pub fn parse_adaptive_with_redundancy(
+        self,
+        bytes: &[u8],
+    ) -> Option<(u64, Codec, &[u8], Vec<(u64, &[u8])>)> {
+        if bytes.starts_with(MAGIC) {
+            let (idx, codec, data) = self.parse_pia1_any_codec(bytes)?;
+            return Some((idx, codec, data, Vec::new()));
+        }
+        let (idx, data, redundant) = Track {
+            generation: self.generation,
+            codec: Codec::Opus,
+        }
+        .parse_with_redundancy(bytes)?;
+        Some((idx, Codec::Opus, data, redundant))
     }
 
     /// Validate a `PIA1` or `PIA2` datagram and return `(primary_index, primary_data, redundant)`.
@@ -755,6 +795,9 @@ pub enum Tick {
     /// Render exactly one period of concealment or silence.
     Gap(u64),
     Data(u64, Vec<u8>),
+    /// Uncompressed 48 kHz stereo S16LE block (`SAMPLES * 2` bytes) received on an
+    /// adaptive `Opus` track that negotiated `MAGIC_APCM`.
+    Pcm(u64, Vec<u8>),
 }
 
 // Only populated after the device's old PCM has been discarded. The sender
@@ -769,10 +812,11 @@ struct Recovery {
 /// microseconds from the same receiver-local monotonic clock.
 pub struct Playout {
     track: Track,
+    allow_adaptive_pcm: bool,
     delay: u64,
     due: Option<u64>,
     next: u64,
-    queue: VecDeque<(u64, Vec<u8>)>,
+    queue: VecDeque<(u64, Codec, Vec<u8>)>,
     recovery: Option<Recovery>,
     closed: bool,
     counts: Counts,
@@ -785,6 +829,7 @@ impl Playout {
         }
         Some(Self {
             track,
+            allow_adaptive_pcm: false,
             delay: u64::from(delay_blocks) * PERIOD_US,
             due: None,
             next: 0,
@@ -793,6 +838,12 @@ impl Playout {
             closed: false,
             counts: Counts::default(),
         })
+    }
+
+    /// Enable or disable per-packet `Codec::PcmS16Le` <-> `Codec::Opus` switching on
+    /// this track's generation (negotiated bilaterally via `MAGIC_APCM`).
+    pub fn set_allow_adaptive_pcm(&mut self, allow: bool) {
+        self.allow_adaptive_pcm = allow;
     }
 
     pub fn counts(&self) -> Counts {
@@ -813,7 +864,7 @@ impl Playout {
     pub fn flush_preserving_fence_at(&mut self, min_next: u64) {
         self.recovery = None;
         self.next = self.next.max(min_next);
-        if let Some((last, _)) = self.queue.back() {
+        if let Some((last, _, _)) = self.queue.back() {
             self.next = self.next.max(last.saturating_add(1));
         }
         self.queue.clear();
@@ -844,11 +895,18 @@ impl Playout {
         if self.closed {
             return false;
         }
-        let Some((index, data, redundant)) = self.track.parse_with_redundancy(bytes) else {
+        let parsed = if self.allow_adaptive_pcm {
+            self.track.parse_adaptive_with_redundancy(bytes)
+        } else {
+            self.track
+                .parse_with_redundancy(bytes)
+                .map(|(idx, data, red)| (idx, self.track.codec, data, red))
+        };
+        let Some((index, codec, data, redundant)) = parsed else {
             self.counts.invalid += 1;
             return false;
         };
-        let mut inserted = self.push_primary(now, index, data);
+        let mut inserted = self.push_primary(now, index, codec, data);
         for (ridx, rdata) in redundant {
             if self.push_redundant(ridx, rdata) {
                 inserted = true;
@@ -857,7 +915,7 @@ impl Playout {
         inserted
     }
 
-    fn push_primary(&mut self, now: u64, index: u64, data: &[u8]) -> bool {
+    fn push_primary(&mut self, now: u64, index: u64, codec: Codec, data: &[u8]) -> bool {
         if index < self.next {
             self.counts.late += 1;
             return false;
@@ -872,12 +930,12 @@ impl Playout {
             self.skip_to(resume);
             self.due = Some(now);
         }
-        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
-        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+        let pos = self.queue.partition_point(|(seq, _, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _, _)| *seq == index) {
             self.counts.duplicate += 1;
             return false;
         }
-        self.queue.insert(pos, (index, data.to_vec()));
+        self.queue.insert(pos, (index, codec, data.to_vec()));
         if let Some(recovery) = &mut self.recovery {
             recovery.first_us.get_or_insert(now);
         }
@@ -889,17 +947,21 @@ impl Playout {
     /// missing and inside the reorder window. Never increments `counts.late`
     /// or `counts.duplicate` when the slot is already played or queued.
     pub fn push_redundant(&mut self, index: u64, data: &[u8]) -> bool {
-        if self.closed || self.due.is_none() || !self.track.valid(index, data.len()) {
+        if self.closed
+            || self.due.is_none()
+            || self.track.codec != Codec::Opus
+            || !Track::valid_for_codec(Codec::Opus, index, data.len())
+        {
             return false;
         }
         if index < self.next || index.saturating_sub(self.next) >= LIMIT as u64 {
             return false;
         }
-        let pos = self.queue.partition_point(|(seq, _)| *seq < index);
-        if self.queue.get(pos).is_some_and(|(seq, _)| *seq == index) {
+        let pos = self.queue.partition_point(|(seq, _, _)| *seq < index);
+        if self.queue.get(pos).is_some_and(|(seq, _, _)| *seq == index) {
             return false;
         }
-        self.queue.insert(pos, (index, data.to_vec()));
+        self.queue.insert(pos, (index, Codec::Opus, data.to_vec()));
         self.counts.peak = self.counts.peak.max(self.queue.len());
         true
     }
@@ -907,7 +969,7 @@ impl Playout {
     fn skip_to(&mut self, resume: u64) {
         self.counts.skipped = self.counts.skipped.saturating_add(resume - self.next);
         self.next = resume;
-        while self.queue.front().is_some_and(|(i, _)| *i < resume) {
+        while self.queue.front().is_some_and(|(i, _, _)| *i < resume) {
             self.queue.pop_front();
         }
     }
@@ -935,7 +997,7 @@ impl Playout {
     ) -> Tick {
         if let Some(r) = &self.recovery
             && let Some(start) = r.first_us
-            && let Some(&(last, _)) = self.queue.back()
+            && let Some(&(last, _, _)) = self.queue.back()
         {
             let advance = last.saturating_sub(r.prior_next).saturating_add(1);
             let behind = now_us
@@ -948,7 +1010,7 @@ impl Playout {
             }
             self.recovery = None;
             let oldest = last.saturating_sub(self.delay / PERIOD_US);
-            let pos = self.queue.partition_point(|(seq, _)| *seq < oldest);
+            let pos = self.queue.partition_point(|(seq, _, _)| *seq < oldest);
             self.skip_to(self.queue[pos].0);
         }
         self.pull_for_device_with_target(buffered_frames, target_blocks)
@@ -969,7 +1031,7 @@ impl Playout {
         buffered_frames: usize,
         target_blocks: usize,
     ) -> Tick {
-        let Some(&(first, _)) = self.queue.front() else {
+        let Some(&(first, _, _)) = self.queue.front() else {
             return Tick::Wait;
         };
         let target = ((self.delay / PERIOD_US) as usize + 1).max(target_blocks.min(LIMIT));
@@ -1003,7 +1065,7 @@ impl Playout {
         let elapsed = (now - due) / PERIOD_US;
         // The source may have paused too. Never discard an arbitrary
         // number of *future* packets based only on our elapsed wall time.
-        let limit = self.queue.back().map_or(self.next, |(seq, _)| seq + 1);
+        let limit = self.queue.back().map_or(self.next, |(seq, _, _)| seq + 1);
         self.skip_to(self.next.saturating_add(elapsed).min(limit));
         // A late burst after an underrun can permanently anchor the new
         // clock to the oldest packet of the burst. Shed excess whole blocks
@@ -1021,9 +1083,13 @@ impl Playout {
     fn pop_next(&mut self) -> Tick {
         let id = self.next;
         self.next = self.next.saturating_add(1);
-        if let Some((_, data)) = self.queue.pop_front_if(|(i, _)| *i == id) {
+        if let Some((_, codec, data)) = self.queue.pop_front_if(|(i, _, _)| *i == id) {
             self.counts.delivered += 1;
-            Tick::Data(id, data)
+            if codec == Codec::PcmS16Le && self.track.codec == Codec::Opus {
+                Tick::Pcm(id, data)
+            } else {
+                Tick::Data(id, data)
+            }
         } else {
             self.counts.missing += 1;
             if self.queue.is_empty() {
@@ -1418,6 +1484,7 @@ mod tests {
                     assert_eq!(data, payload(got));
                     delivered.push(got);
                 }
+                Tick::Pcm(id, _) => panic!("unexpected PCM block {id}"),
                 Tick::Gap(id) => panic!("unexpected missing block {id}"),
                 Tick::Wait => break,
             }
@@ -1602,6 +1669,7 @@ mod tests {
                     assert_eq!(data, payload(got));
                     delivered.push(got);
                 }
+                Tick::Pcm(id, _) => panic!("unexpected PCM mic block {id}"),
                 Tick::Gap(id) => panic!("unexpected missing mic block {id}"),
                 Tick::Wait => break,
             }
@@ -1611,5 +1679,42 @@ mod tests {
         assert_eq!(q.counts().missing, 0);
         assert_eq!(q.counts().late, 0);
         assert_eq!(q.counts().duplicate, 0);
+    }
+
+    #[test]
+    fn playout_adaptive_pcm_switches_per_packet_on_same_generation_and_blocks_when_disabled() {
+        let opus_track = Track {
+            generation: NonZeroU64::new(77).unwrap(),
+            codec: Codec::Opus,
+        };
+        let pcm_track = Track {
+            generation: opus_track.generation,
+            codec: Codec::PcmS16Le,
+        };
+        let pcm_payload = vec![0x34u8; SAMPLES * 2];
+        let opus_payload = vec![0xAA, 0xBB, 0xCC];
+        let pcm_pkt = pcm_track.packet(0, &pcm_payload).unwrap();
+        let opus_pkt = opus_track.packet(1, &opus_payload).unwrap();
+        let pcm_pkt2 = pcm_track.packet(2, &pcm_payload).unwrap();
+
+        // Legacy Playout (allow_adaptive_pcm == false) rejects PCM packets on an Opus track.
+        let mut legacy = Playout::new(opus_track, 2).unwrap();
+        assert!(!legacy.push(0, &pcm_pkt));
+        assert_eq!(legacy.counts().invalid, 1);
+
+        // Adaptive Playout accepts mid-stream PCM <-> Opus switching on the same generation.
+        let mut adaptive = Playout::new(opus_track, 2).unwrap();
+        adaptive.set_allow_adaptive_pcm(true);
+        assert!(adaptive.push(0, &pcm_pkt));
+        assert!(adaptive.push(5_000, &opus_pkt));
+        assert!(adaptive.push(10_000, &pcm_pkt2));
+        assert_eq!(
+            adaptive.pull_for_device(0),
+            Tick::Pcm(0, pcm_payload.clone())
+        );
+        assert_eq!(adaptive.pull_for_device(0), Tick::Data(1, opus_payload));
+        assert_eq!(adaptive.pull_for_device(0), Tick::Pcm(2, pcm_payload));
+        assert_eq!(adaptive.counts().missing, 0);
+        assert_eq!(adaptive.counts().invalid, 0);
     }
 }

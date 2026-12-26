@@ -2742,6 +2742,7 @@ name = "plugged-in-session"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "io-fabric-audio",
  "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",

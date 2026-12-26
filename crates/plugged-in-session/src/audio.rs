@@ -256,6 +256,8 @@ struct Shared {
     pending: AtomicBool,
     vo_active: AtomicBool,
     vo_redundancy: AtomicBool,
+    vo_adaptive_pcm: AtomicBool,
+    adaptive_pcm_active: AtomicBool,
     route_check: Mutex<Option<RouteCheck>>,
     silence_blocks: AtomicU64,
     read_gaps: AtomicU64,
@@ -334,13 +336,26 @@ impl AudioDrainer {
         self.0.vo_redundancy.store(true, Ordering::Release);
     }
 
+    pub(crate) fn mark_vo_adaptive_pcm(&self) {
+        self.0.vo_adaptive_pcm.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn set_adaptive_pcm_active(&self, active: bool) {
+        self.0.adaptive_pcm_active.store(active, Ordering::Release);
+    }
+
     pub(crate) fn revoke(&self) {
         self.0.revoke();
     }
 
     #[cfg(test)]
     pub(crate) fn drain(&self, session: &impl TransportSession) {
-        drain_shared(&self.0, session, || true);
+        drain_shared(
+            &self.0,
+            session,
+            || true,
+            || !session.network_path().is_relayed(),
+        );
     }
 
     pub(crate) fn drain_paired(
@@ -348,9 +363,98 @@ impl AudioDrainer {
         tx_session: &impl TransportSession,
         other_session: &impl TransportSession,
     ) {
-        drain_shared(&self.0, tx_session, || {
-            !other_session.is_closed() && !other_session.network_path().is_relayed()
+        drain_shared(
+            &self.0,
+            tx_session,
+            || !other_session.is_closed(),
+            || {
+                !tx_session.network_path().is_relayed()
+                    && !other_session.network_path().is_relayed()
+            },
+        );
+    }
+}
+
+/// Host-side adaptive codec controller bridging `plugged-in` link state + 2 Hz `AFBK`
+/// viewer telemetry onto `io-fabric-audio`'s [`io_fabric_audio::AdaptiveLinkController`].
+///
+/// Policy:
+/// - **Direct LAN (`CarrierTier::DirectLan`, `!is_relayed`, RTT < 15 ms, 0% loss, low jitter)**
+///   with bilateral `MAGIC_APCM`: selects lossless `Codec::PcmS16Le` (`LinkProfile::LanPcm`).
+/// - **Wi-Fi jitter / direct WAN / Relay / any packet loss**: immediately drops to
+///   `Codec::Opus` (+ `PIA2` redundancy when `MAGIC_ARED` negotiated), requiring 5 s of clean
+///   Direct LAN recovery before climbing back to `Codec::PcmS16Le`.
+pub struct HostAudioCodecController {
+    inner: io_fabric_audio::AdaptiveLinkController,
+}
+
+impl Default for HostAudioCodecController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostAudioCodecController {
+    /// Construct a controller backed by `io-fabric-audio`'s [`AdaptiveLinkController`]
+    /// with instant degradation (`upgrade_hold_ms = 0`) and 5 s clean recovery hold
+    /// (`downgrade_hold_ms = 5_000`).
+    pub fn new() -> Self {
+        let cfg = io_fabric_audio::AdaptiveLinkConfig {
+            wifi_loss_threshold_pct: 0.1,
+            wifi_jitter_threshold_ms: 20.0,
+            wan_loss_threshold_pct: 3.0,
+            wan_jitter_threshold_ms: 50.0,
+            upgrade_hold_ms: 0,
+            downgrade_hold_ms: 5_000,
+        };
+        Self {
+            inner: io_fabric_audio::AdaptiveLinkController::new(cfg),
+        }
+    }
+
+    /// Observe one telemetry sample and return whether the host should transmit
+    /// lossless `Codec::PcmS16Le` (`true`) or `Codec::Opus + PIA2` (`false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        apcm_negotiated: bool,
+        carrier_tier: plugged_in_protocol::CarrierTier,
+        is_relayed: bool,
+        rtt_ms: u32,
+        missing_delta: u32,
+        delivered_delta: u32,
+        max_gap_us: u32,
+    ) -> bool {
+        let lan_eligible = !is_relayed
+            && matches!(carrier_tier, plugged_in_protocol::CarrierTier::DirectLan)
+            && rtt_ms < 15;
+        let total = u64::from(missing_delta).saturating_add(u64::from(delivered_delta));
+        let observed_loss_pct = if missing_delta > 0 {
+            if total > 0 {
+                ((missing_delta as f32) * 100.0 / (total as f32)).max(1.0)
+            } else {
+                100.0
+            }
+        } else {
+            0.0
+        };
+        // Excess gap above the nominal 5 ms (5000 us) block period approximates peak jitter.
+        let jitter_ms = (f64::from(max_gap_us.saturating_sub(5_000)) / 1_000.0) as f32;
+        // Any non-LAN / relayed / RTT >= 15 ms observation injects a protective loss signal so
+        // `AdaptiveLinkController` immediately leaves `LanPcm` and enforces its 5 s recovery hold.
+        let effective_loss_pct = if lan_eligible {
+            observed_loss_pct
+        } else {
+            observed_loss_pct.max(1.0)
+        };
+        let decision = self.inner.update(io_fabric_audio::LinkTelemetrySample {
+            now_ms,
+            loss_pct: effective_loss_pct,
+            jitter_ms,
+            rtt_ms: Some(rtt_ms as f32),
         });
+        apcm_negotiated && lan_eligible && decision.profile == io_fabric_audio::LinkProfile::LanPcm
     }
 }
 
@@ -365,6 +469,8 @@ impl AudioSource {
             pending: AtomicBool::new(false),
             vo_active: AtomicBool::new(false),
             vo_redundancy: AtomicBool::new(false),
+            vo_adaptive_pcm: AtomicBool::new(false),
+            adaptive_pcm_active: AtomicBool::new(false),
             route_check: Mutex::new(None),
             silence_blocks: AtomicU64::new(0),
             read_gaps: AtomicU64::new(0),
@@ -426,6 +532,18 @@ impl AudioSource {
         self.0.vo_active.load(Ordering::Acquire) && self.0.vo_redundancy.load(Ordering::Acquire)
     }
 
+    /// True when both `VO` audio (`MAGIC_AUVO`) and adaptive lossless PCM (`MAGIC_APCM`)
+    /// are negotiated for this session.
+    pub fn adaptive_pcm_negotiated(&self) -> bool {
+        self.0.vo_active.load(Ordering::Acquire) && self.0.vo_adaptive_pcm.load(Ordering::Acquire)
+    }
+
+    /// True when the host should transmit lossless `Codec::PcmS16Le` on this block
+    /// (requires bilateral `MAGIC_APCM` and active clean Direct LAN `< 15 ms` RTT).
+    pub fn prefer_pcm_s16le(&self) -> bool {
+        self.adaptive_pcm_negotiated() && self.0.adaptive_pcm_active.load(Ordering::Acquire)
+    }
+
     /// Submit a framed packet, stamped when the first samples were ready
     /// locally. Never wait for the network. A false result means discard.
     pub fn submit(&self, packet: Vec<u8>, captured: Instant) -> bool {
@@ -453,7 +571,15 @@ impl AudioSource {
     ) -> bool {
         let mut s = self.0.state.lock().unwrap();
         let now = Instant::now();
-        let Some((primary_idx, primary_payload)) = self.0.track.parse(&packet) else {
+        let parsed = if self.adaptive_pcm_negotiated() {
+            self.0
+                .track
+                .parse_adaptive(&packet)
+                .map(|(idx, _, payload)| (idx, payload))
+        } else {
+            self.0.track.parse(&packet)
+        };
+        let Some((primary_idx, primary_payload)) = parsed else {
             s.stats.rejected += 1;
             return false;
         };
@@ -604,21 +730,27 @@ impl AudioGrant {
             return;
         }
         let check = self.0.route_check.lock().unwrap().clone();
-        drain_shared(&self.0, session, || check.as_ref().is_none_or(|f| f()));
+        drain_shared(
+            &self.0,
+            session,
+            || check.as_ref().is_none_or(|f| f()),
+            || !session.network_path().is_relayed(),
+        );
     }
 }
 
-fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: impl Fn() -> bool) {
+fn drain_shared(
+    shared: &Shared,
+    session: &impl TransportSession,
+    other_open: impl Fn() -> bool,
+    pcm_allowed: impl Fn() -> bool,
+) {
     if !shared.pending.swap(false, Ordering::AcqRel) {
         return;
     }
     let mut s = shared.state.lock().unwrap();
     let now = Instant::now();
-    if session.is_closed()
-        || session.network_path().is_relayed()
-        || !other_direct()
-        || s.until.is_some_and(|end| now >= end)
-    {
+    if session.is_closed() || !other_open() || s.until.is_some_and(|end| now >= end) {
         s.revoke();
     }
     let notice = if std::mem::take(&mut s.send_stop) {
@@ -648,11 +780,7 @@ fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: 
     }) = s.queue.pop_front()
     {
         let now = Instant::now();
-        if s.revoked
-            || s.until.is_none_or(|end| now >= end)
-            || session.is_closed()
-            || session.network_path().is_relayed()
-            || !other_direct()
+        if s.revoked || s.until.is_none_or(|end| now >= end) || session.is_closed() || !other_open()
         {
             s.revoke();
             if std::mem::take(&mut s.send_stop) {
@@ -680,8 +808,22 @@ fn drain_shared(shared: &Shared, session: &impl TransportSession, other_direct: 
             Some((red_at, fb)) if now.saturating_duration_since(red_at) >= MAX_AGE => fb,
             _ => bytes,
         };
+        let is_pcm = send_bytes.starts_with(b"PIA1") && send_bytes.get(4) == Some(&0);
+        // Defense-in-depth: never transmit 1.5 Mbps raw PcmS16Le when either leg is relayed;
+        // drop any queued pre-switch PCM packet and immediately step down to Opus without revoking.
+        if is_pcm && !pcm_allowed() {
+            shared.adaptive_pcm_active.store(false, Ordering::Release);
+            s.stats.rejected += 1;
+            continue;
+        }
         let len = send_bytes.len();
-        if session.max_datagram_size().is_some_and(|mtu| len <= mtu)
+        let fits_mtu = session.max_datagram_size().is_some_and(|mtu| len <= mtu);
+        if is_pcm && !fits_mtu {
+            shared.adaptive_pcm_active.store(false, Ordering::Release);
+            s.stats.rejected += 1;
+            continue;
+        }
+        if fits_mtu
             && session.datagram_send_buffer_space() >= len
             && session.send_raw_datagram(send_bytes).is_ok()
         {
@@ -709,6 +851,14 @@ pub trait AudioSink: Send + Sync + 'static {
     /// Single-clock receiver and device-clock playback telemetry, if supported.
     fn telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
         None
+    }
+    /// Enable per-packet `PcmS16Le` <-> `Opus` switching on the active track generation
+    /// after bilateral `MAGIC_APCM` negotiation.
+    fn enable_adaptive_pcm(&self) {}
+    /// Read and reset the worst inter-packet arrival gap (in microseconds) since the last
+    /// feedback window. Returns `0` if no packets arrived in the window or unsupported.
+    fn take_window_max_arrival_gap_us(&self) -> u64 {
+        0
     }
     fn packet(&self, bytes: &[u8]);
     fn mute(&self, muted: bool);
@@ -743,6 +893,7 @@ pub struct AudioPlayback {
     muted: bool,
     opted_in: bool,
     request_issued: bool,
+    adaptive_pcm: bool,
     pub(crate) status: SoundIndicator,
 }
 
@@ -760,7 +911,16 @@ impl AudioPlayback {
             muted: false,
             opted_in: true,
             request_issued: false,
+            adaptive_pcm: false,
             status: SoundIndicator::new(SoundState::Waiting),
+        }
+    }
+
+    /// Enable per-packet `PcmS16Le` <-> `Opus` switching after bilateral `MAGIC_APCM` negotiation.
+    pub(crate) fn enable_adaptive_pcm(&mut self) {
+        if !self.adaptive_pcm {
+            self.adaptive_pcm = true;
+            self.sink.enable_adaptive_pcm();
         }
     }
 
@@ -785,6 +945,13 @@ impl AudioPlayback {
     #[must_use]
     pub fn telemetry(&self) -> Option<plugged_in_media::audio::AudioPlaybackTelemetry> {
         self.sink.telemetry()
+    }
+
+    /// Read and reset the worst inter-packet arrival gap (in microseconds) observed
+    /// since the last 2 Hz feedback window.
+    #[must_use]
+    pub(crate) fn take_window_max_arrival_gap_us(&self) -> u64 {
+        self.sink.take_window_max_arrival_gap_us()
     }
 
     /// Return a read-only telemetry handle that remains readable after `AudioPlayback`
@@ -871,7 +1038,7 @@ impl AudioPlayback {
         if self.stopped {
             return;
         }
-        if tx_session.network_path().is_relayed() || other_session.network_path().is_relayed() {
+        if tx_session.is_closed() || other_session.is_closed() {
             self.finish(SoundState::Unavailable);
             return;
         }
@@ -882,7 +1049,7 @@ impl AudioPlayback {
         if self.stopped {
             return;
         }
-        if session.network_path().is_relayed() {
+        if session.is_closed() {
             self.finish(SoundState::Unavailable);
         } else if self.sink.failed() {
             self.finish(SoundState::OutputFailed);
@@ -928,13 +1095,6 @@ impl AudioPlayback {
         let mut timer = tokio::time::interval(RENEW);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer
-    }
-
-    pub(crate) fn is_audio_datagram(&self, bytes: &[u8]) -> bool {
-        bytes == message(self.track, true)
-            || bytes == hint(self.track, *b"PAE1")
-            || bytes == hint(self.track, *b"PAW1")
-            || Track::is_audio(bytes)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -983,9 +1143,14 @@ impl AudioPlayback {
         {
             self.finish(SoundState::Interrupted);
         }
+        let parsed_index = if self.adaptive_pcm && allow_redundancy {
+            self.track.parse_adaptive(bytes).map(|(idx, _, _)| idx)
+        } else {
+            self.track.parse(bytes).map(|(idx, _)| idx)
+        };
         if self.opted_in
             && !self.stopped
-            && let Some((index, _)) = self.track.parse(bytes)
+            && let Some(index) = parsed_index
         {
             // Anchor on first receipt, then advance at most one packet period
             // per source block, including skipped blocks. Allow 1000 ppm of
@@ -1294,7 +1459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_stop_expires_and_relay_cannot_reopen() {
+    async fn lost_stop_expires_and_closed_session_cannot_reopen() {
         let (tx, _) = SimSession::pair(NetProfile::LAN_CLEAN, 12);
         let now = Instant::now();
         let sink = Arc::new(Sink::default());
@@ -1311,9 +1476,8 @@ mod tests {
         let (source, grant) = AudioSource::grant(TRACK);
         grant.reader()(&message(TRACK, false));
         assert!(source.submit(packet(0), Instant::now()));
-        tx.set_network_path(NetworkPath::TailscalePeerRelay);
+        tx.close();
         grant.drain(&tx);
-        tx.set_network_path(NetworkPath::DirectLan);
         grant.reader()(&message(TRACK, false));
         assert!(!source.requested());
         assert_eq!(source.stats().sent, 0);
@@ -1784,36 +1948,36 @@ mod tests {
         );
         assert_eq!(viewer.status.get(), SoundState::Receiving);
 
-        // Phase 3: relay on VO fails closed on both host and viewer.
+        // Phase 3: relay on VO keeps Opus streaming alive (relayed Opus + PIA2 allowed),
+        // while still revoking if the session closes.
         host_vo.set_network_path(NetworkPath::TailscalePeerRelay);
         viewer_vo.set_network_path(NetworkPath::TailscalePeerRelay);
         assert!(source.submit(packet(3), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(source.revoked());
-        assert_eq!(source.stats().sent, 2);
+        let got_relayed =
+            tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(got_relayed, packet(3));
+        assert!(viewer.receive(&got_relayed, Instant::now()));
         viewer.tick(&viewer_vo, Instant::now());
-        assert_eq!(viewer.status.get(), SoundState::Unavailable);
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
 
         drain_task.abort();
     }
 
     #[tokio::test]
-    async fn relay_on_other_leg_revokes_audio_and_skips_legacy_vi_when_vo_active() {
+    async fn closed_other_leg_revokes_audio_and_skips_legacy_vi_when_vo_active() {
         let (host_vo, _viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 201);
         let (host_vi, viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 202);
         let (source, grant) = AudioSource::grant(TRACK);
-        let both_direct: RouteCheck = {
+        let both_open: RouteCheck = {
             let vo = host_vo.clone();
             let vi = host_vi.clone();
-            Arc::new(move || {
-                !vo.is_closed()
-                    && !vi.is_closed()
-                    && !vo.network_path().is_relayed()
-                    && !vi.network_path().is_relayed()
-            })
+            Arc::new(move || !vo.is_closed() && !vi.is_closed())
         };
-        grant.set_route_check(Arc::clone(&both_direct));
-        let renew = grant.reader_paired(Arc::clone(&both_direct));
+        grant.set_route_check(Arc::clone(&both_open));
+        let renew = grant.reader_paired(Arc::clone(&both_open));
         assert!(renew(&message(TRACK, false)));
         assert!(source.submit(packet(1), Instant::now()));
 
@@ -1828,8 +1992,8 @@ mod tests {
                 .is_err()
         );
 
-        // Relay transition on the *other* leg (VI) revokes drain_paired on VO.
-        host_vi.set_network_path(NetworkPath::TailscalePeerRelay);
+        // Closing the *other* leg (VI) revokes drain_paired on VO.
+        host_vi.close();
         drainer.drain_paired(&host_vo, &host_vi);
         assert!(source.revoked());
         assert_eq!(source.stats().sent, 0);
@@ -1837,22 +2001,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ared_negotiates_pia2_recovers_50_percent_drop_and_fails_closed_on_relay() {
+    async fn ared_negotiates_pia2_recovers_50_percent_drop_and_keeps_opus_over_relay() {
         let (host_vo, viewer_vo) = SimSession::pair(NetProfile::LAN_CLEAN, 311);
         let (host_vi, _viewer_vi) = SimSession::pair(NetProfile::LAN_CLEAN, 312);
         let (source, grant) = AudioSource::grant(TRACK);
         let drainer = grant.drainer();
-        let both_direct: RouteCheck = {
+        let both_open: RouteCheck = {
             let vo = host_vo.clone();
             let vi = host_vi.clone();
-            Arc::new(move || {
-                !vo.is_closed()
-                    && !vi.is_closed()
-                    && !vo.network_path().is_relayed()
-                    && !vi.network_path().is_relayed()
-            })
+            Arc::new(move || !vo.is_closed() && !vi.is_closed())
         };
-        let vo_renew = grant.reader_paired(Arc::clone(&both_direct));
+        let vo_renew = grant.reader_paired(Arc::clone(&both_open));
         let h_vo = host_vo.clone();
         let h_vi = host_vi.clone();
         let drain_task = tokio::spawn(async move {
@@ -1989,16 +2148,99 @@ mod tests {
         assert_eq!(playout.counts().late, 0);
         assert_eq!(playout.counts().duplicate, 0);
 
-        // Fail-closed relay revocation still holds with ARED active.
+        // Relayed links keep Opus + PIA2 alive while strictly blocking raw PcmS16Le.
+        host_vo.set_network_path(NetworkPath::TailscalePeerRelay);
         host_vi.set_network_path(NetworkPath::TailscalePeerRelay);
         assert!(source.submit(packet(40), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(source.revoked());
-        assert!(!vo_renew(&message(TRACK, false)));
+        let relayed_opus =
+            tokio::time::timeout(Duration::from_secs(1), viewer_vo.recv_raw_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(relayed_opus, packet(40));
+        assert!(!source.revoked());
+        assert!(vo_renew(&message(TRACK, false)));
         viewer.tick_paired(&viewer_vo, &host_vi, t0 + Duration::from_millis(220));
-        assert_eq!(viewer.status.get(), SoundState::Unavailable);
+        assert_eq!(viewer.status.get(), SoundState::Receiving);
+
+        // Defense-in-depth: a queued PcmS16Le packet is dropped on relay without revoking Opus.
+        host_drainer.mark_vo_adaptive_pcm();
+        let pcm_track = Track {
+            generation: TRACK.generation,
+            codec: Codec::PcmS16Le,
+        };
+        let pcm_pkt = pcm_track
+            .packet(41, &vec![0x11u8; plugged_in_media::audio::SAMPLES * 2])
+            .unwrap();
+        assert!(source.submit(pcm_pkt, Instant::now()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), viewer_vo.recv_raw_datagram())
+                .await
+                .is_err(),
+            "relayed leg must never transmit raw PcmS16Le"
+        );
+        assert!(!source.revoked());
 
         drain_task.abort();
+    }
+
+    #[test]
+    fn host_audio_codec_controller_enforces_direct_lan_pcm_and_5s_recovery_hold() {
+        use plugged_in_protocol::CarrierTier;
+
+        let mut ctrl = HostAudioCodecController::new();
+        // Legacy peer (no APCM) stays on Opus even on clean Direct LAN.
+        assert!(!ctrl.observe(0, false, CarrierTier::DirectLan, false, 3, 0, 100, 5_000));
+        // Clean Direct LAN (< 15 ms RTT, 0% loss) with APCM selects PcmS16Le.
+        assert!(ctrl.observe(500, true, CarrierTier::DirectLan, false, 4, 0, 100, 5_000));
+        // Relay immediately drops to Opus.
+        assert!(!ctrl.observe(
+            1_000,
+            true,
+            CarrierTier::TailscaleRelay,
+            true,
+            4,
+            0,
+            100,
+            5_000
+        ));
+        // Returning to clean Direct LAN holds Opus for 5 s before climbing back to PCM.
+        assert!(!ctrl.observe(2_000, true, CarrierTier::DirectLan, false, 4, 0, 100, 5_000));
+        assert!(!ctrl.observe(5_500, true, CarrierTier::DirectLan, false, 4, 0, 100, 5_000));
+        assert!(ctrl.observe(7_100, true, CarrierTier::DirectLan, false, 4, 0, 100, 5_000));
+        // Any packet loss on Direct LAN drops immediately to Opus + PIA2.
+        assert!(!ctrl.observe(7_600, true, CarrierTier::DirectLan, false, 4, 1, 99, 5_000));
+        // Direct WAN (TailscaleDirect, IrohDirect, or RTT >= 15 ms) stays on Opus.
+        assert!(!ctrl.observe(
+            15_000,
+            true,
+            CarrierTier::TailscaleDirect,
+            false,
+            4,
+            0,
+            100,
+            5_000
+        ));
+        assert!(!ctrl.observe(
+            20_000,
+            true,
+            CarrierTier::IrohDirect,
+            false,
+            10,
+            0,
+            100,
+            5_000
+        ));
+        assert!(!ctrl.observe(
+            30_000,
+            true,
+            CarrierTier::DirectLan,
+            false,
+            15,
+            0,
+            100,
+            5_000
+        ));
     }
 
     #[test]

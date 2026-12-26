@@ -548,6 +548,7 @@ pub(crate) fn spawn_host_mic_sink<M: VirtualMicOutput, D: HostOpusDecoder>(
                                             dec.reset();
                                         }
                                     }
+                                    Tick::Pcm(_, _) => {}
                                     Tick::Data(_, payload) => {
                                         let origin_us = item_rx_us.unwrap_or(rx_us);
                                         let now_us = now_monotonic_us();

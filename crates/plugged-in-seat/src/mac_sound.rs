@@ -17,7 +17,6 @@ use plugged_in_session::{
     camera::{desktop_camera_sink, desktop_camera_track_for_binding},
     mac_audio_capture, run_desktop_host, run_desktop_host_with_camera,
 };
-use plugged_in_transport::TransportSession;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -110,13 +109,12 @@ fn open_opt_in_virtual_cam(
     }
 }
 
-fn direct_display_eligible(
+fn display_sound_eligible(
     source: HostSourceMode,
     media_is_quinn: bool,
     control_is_quinn: bool,
-    media_is_relayed: bool,
 ) -> bool {
-    source == HostSourceMode::Display && media_is_quinn && control_is_quinn && !media_is_relayed
+    source == HostSourceMode::Display && media_is_quinn && control_is_quinn
 }
 
 async fn hold(source: AudioSource, binding: &str) {
@@ -144,11 +142,10 @@ pub(super) async fn run(
     allow_mic: Option<bool>,
     allow_camera: Option<bool>,
 ) -> Result<(), String> {
-    let eligible = direct_display_eligible(
+    let eligible = display_sound_eligible(
         cfg.source,
         cfg.media_session.as_quinn().is_some(),
         cfg.control_session.as_quinn().is_some(),
-        cfg.media_session.network_path().is_relayed(),
     );
     if !eligible {
         return run_desktop_host(cfg, prestarted, None).await;
@@ -161,7 +158,6 @@ pub(super) async fn run(
     }
 
     let mut shutdown = cfg.shutdown.clone();
-    let media = cfg.media_session.clone();
     let (source, grant) = AudioSource::pending(desktop_track(binding));
     let video = run_desktop_host_with_camera(cfg, prestarted, Some(grant), mic, cam);
     tokio::pin!(video);
@@ -171,11 +167,6 @@ pub(super) async fn run(
         biased;
         result = &mut video => result,
         () = super::wait_for_shutdown(&mut shutdown) => video.await,
-        () = async {
-            while !media.network_path().is_relayed() {
-                sleep(Duration::from_millis(200)).await;
-            }
-        } => video.await,
         () = sound => video.await,
     }
 }
@@ -242,47 +233,28 @@ mod tests {
     }
 
     #[test]
-    fn host_sound_requires_explicit_opt_in_and_direct_display_quinn_legs() {
+    fn host_sound_requires_explicit_opt_in_and_display_quinn_legs() {
         assert!(parse_opt_in(Some("1")));
         for value in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
             assert!(!parse_opt_in(value));
         }
 
-        assert!(direct_display_eligible(
-            HostSourceMode::Display,
-            true,
-            true,
-            false
-        ));
-        assert!(!direct_display_eligible(
-            HostSourceMode::Virtual,
-            true,
-            true,
-            false
-        ));
-        assert!(!direct_display_eligible(
+        assert!(display_sound_eligible(HostSourceMode::Display, true, true));
+        assert!(!display_sound_eligible(HostSourceMode::Virtual, true, true));
+        assert!(!display_sound_eligible(
             HostSourceMode::Synthetic,
             true,
-            true,
-            false
-        ));
-        assert!(!direct_display_eligible(
-            HostSourceMode::Display,
-            false,
-            true,
-            false
-        ));
-        assert!(!direct_display_eligible(
-            HostSourceMode::Display,
-            true,
-            false,
-            false
-        ));
-        assert!(!direct_display_eligible(
-            HostSourceMode::Display,
-            true,
-            true,
             true
+        ));
+        assert!(!display_sound_eligible(
+            HostSourceMode::Display,
+            false,
+            true
+        ));
+        assert!(!display_sound_eligible(
+            HostSourceMode::Display,
+            true,
+            false
         ));
     }
 }

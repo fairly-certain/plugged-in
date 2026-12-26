@@ -3185,12 +3185,8 @@ async fn run_streamer(
         {
             c.finish(crate::camera::CameraState::Unavailable);
         }
-        audio = audio.filter(|_| {
-            media_session.as_quinn().is_some()
-                && control_session.as_quinn().is_some()
-                && !media_session.network_path().is_relayed()
-                && !control_session.network_path().is_relayed()
-        });
+        audio = audio
+            .filter(|_| media_session.as_quinn().is_some() && control_session.as_quinn().is_some());
         if let Some(mut m) = mic.take() {
             if media_session.as_quinn().is_some()
                 && control_session.as_quinn().is_some()
@@ -3215,33 +3211,28 @@ async fn run_streamer(
                 c.finish(crate::camera::CameraState::Unavailable);
             }
         }
-        let both_direct: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let audio_legs_open: Arc<dyn Fn() -> bool + Send + Sync> = {
             let vo = control_session.clone();
             let vi = media_session.clone();
-            Arc::new(move || {
-                !vo.is_closed()
-                    && !vi.is_closed()
-                    && !vo.network_path().is_relayed()
-                    && !vi.network_path().is_relayed()
-            })
+            Arc::new(move || !vo.is_closed() && !vi.is_closed())
         };
         if let Some(grant) = audio.as_ref() {
-            grant.set_route_check(Arc::clone(&both_direct));
+            grant.set_route_check(Arc::clone(&audio_legs_open));
         }
         let peer_supports_audio_vo = Arc::new(AtomicBool::new(false));
-        // Advertise `AUVO` on `VO` when direct native legs support optional audio so modern
+        // Advertise `AUVO` on `VO` when native legs support optional audio so modern
         // viewers switch `PAQ1` renewals and audio playback onto `VO` (`AC_VO` / DSCP EF).
-        // `ARED` and `UMIC` are only echoed in `ctrl_task` in direct reply to a viewer
-        // request so a dropped initial viewer request still triggers retries until echoed.
+        // `ARED`, `APCM`, and `UMIC` are only echoed in `ctrl_task` in direct reply to a
+        // viewer request so a dropped initial viewer request still triggers retries until echoed.
         if audio.is_some() {
             let _ = control_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
         }
         let renew = audio
             .as_ref()
-            .map(|g| g.reader_paired(Arc::clone(&both_direct)));
+            .map(|g| g.reader_paired(Arc::clone(&audio_legs_open)));
         let ctrl_renew = audio
             .as_ref()
-            .map(|g| g.reader_paired(Arc::clone(&both_direct)));
+            .map(|g| g.reader_paired(Arc::clone(&audio_legs_open)));
         let ctrl_vo_drainer = audio.as_ref().map(AudioGrant::drainer);
         // Dedicated host audio drain task: wakes on `AudioDrainer::ready` independently of video
         // frame pacing and drains onto `VO` when `MAGIC_AUVO` is negotiated, else legacy `VI`.
@@ -3297,16 +3288,16 @@ async fn run_streamer(
                             break;
                         }
                         () = drainer.ready() => {
+                            if vo.network_path().is_relayed() || vi.network_path().is_relayed() {
+                                // Relayed legs always run Opus + PIA2, never 1.5 Mbps raw PCM.
+                                drainer.set_adaptive_pcm_active(false);
+                            }
                             if use_vo.load(Ordering::Acquire) {
                                 drainer.drain_paired(&vo, &vi);
                             } else {
                                 drainer.drain_paired(&vi, &vo);
                             }
-                            if vo.is_closed()
-                                || vi.is_closed()
-                                || vo.network_path().is_relayed()
-                                || vi.network_path().is_relayed()
-                            {
+                            if vo.is_closed() || vi.is_closed() {
                                 drainer.revoke();
                                 break;
                             }
@@ -3403,6 +3394,9 @@ async fn run_streamer(
         let ctrl_retx_cache = Arc::clone(&retx_cache);
         let ctrl_audio_vo = Arc::clone(&peer_supports_audio_vo);
         let ctrl_has_audio = audio.is_some();
+        let mut ctrl_audio_apcm = false;
+        let mut ctrl_audio_codec_ctrl = crate::audio::HostAudioCodecController::new();
+        let ctrl_audio_epoch = Instant::now();
         let peer_supports_portal = Arc::new(AtomicBool::new(false));
         let ctrl_peer_supports_portal = Arc::clone(&peer_supports_portal);
         let ctrl_portal_visible = Arc::clone(&portal_visible);
@@ -4376,6 +4370,61 @@ async fn run_streamer(
                     if ctrl_has_audio || ctrl_mic_guard.0.is_some() {
                         let _ =
                             ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_APCM {
+                    if ctrl_has_audio && let Some(d) = &ctrl_vo_drainer {
+                        ctrl_audio_apcm = true;
+                        d.mark_vo_adaptive_pcm();
+                        let relayed = ctrl_session.network_path().is_relayed()
+                            || feedback_media.network_path().is_relayed();
+                        let mtu_ok = ctrl_session
+                            .max_datagram_size()
+                            .is_some_and(|mtu| mtu >= plugged_in_media::audio::MAX_DATAGRAM);
+                        let rtt_ms = ctrl_session.rtt().as_millis() as u32;
+                        let use_pcm = mtu_ok
+                            && ctrl_audio_codec_ctrl.observe(
+                                ctrl_audio_epoch.elapsed().as_millis() as u64,
+                                true,
+                                ctrl_session.carrier_tier(),
+                                relayed,
+                                rtt_ms,
+                                0,
+                                0,
+                                5_000,
+                            );
+                        d.set_adaptive_pcm_active(use_pcm);
+                        let _ =
+                            ctrl_session.send_raw_datagram(Bytes::from_static(&crate::MAGIC_APCM));
+                    }
+                    continue;
+                }
+                if dgram.len() == crate::AUDIO_FEEDBACK_DATAGRAM_LEN
+                    && dgram[0..4] == crate::MAGIC_AFBK
+                {
+                    if ctrl_has_audio
+                        && let Some(d) = &ctrl_vo_drainer
+                        && let Some(fb) = crate::decode_audio_feedback(&dgram)
+                    {
+                        let relayed = ctrl_session.network_path().is_relayed()
+                            || feedback_media.network_path().is_relayed();
+                        let mtu_ok = ctrl_session
+                            .max_datagram_size()
+                            .is_some_and(|mtu| mtu >= plugged_in_media::audio::MAX_DATAGRAM);
+                        let rtt_ms = ctrl_session.rtt().as_millis() as u32;
+                        let use_pcm = mtu_ok
+                            && ctrl_audio_codec_ctrl.observe(
+                                ctrl_audio_epoch.elapsed().as_millis() as u64,
+                                ctrl_audio_apcm,
+                                ctrl_session.carrier_tier(),
+                                relayed,
+                                rtt_ms,
+                                fb.missing_delta,
+                                fb.delivered_delta,
+                                fb.max_gap_us,
+                            );
+                        d.set_adaptive_pcm_active(use_pcm);
                     }
                     continue;
                 }

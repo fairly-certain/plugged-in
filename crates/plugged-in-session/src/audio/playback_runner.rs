@@ -62,6 +62,7 @@ struct ReceiverTelemetry {
     channel_dropped_muted: AtomicU64,
     arrival_gaps: AtomicU64,
     max_arrival_gap_us: AtomicU64,
+    window_max_arrival_gap_us: AtomicU64,
     last_packet_us: AtomicU64,
     stale_flushes: AtomicU64,
     playout_invalid: AtomicU64,
@@ -85,6 +86,7 @@ impl ReceiverTelemetry {
             channel_dropped_muted: AtomicU64::new(0),
             arrival_gaps: AtomicU64::new(0),
             max_arrival_gap_us: AtomicU64::new(0),
+            window_max_arrival_gap_us: AtomicU64::new(0),
             last_packet_us: AtomicU64::new(0),
             stale_flushes: AtomicU64::new(0),
             playout_invalid: AtomicU64::new(0),
@@ -133,6 +135,8 @@ impl ReceiverTelemetry {
         let gap = prev_arrival_us.map(|prev| {
             let gap_us = rx_us.saturating_sub(prev);
             self.max_arrival_gap_us.fetch_max(gap_us, Ordering::Relaxed);
+            self.window_max_arrival_gap_us
+                .fetch_max(gap_us, Ordering::Relaxed);
             if gap_us > ARRIVAL_GAP_THRESHOLD_US {
                 self.arrival_gaps.fetch_add(1, Ordering::Relaxed);
             }
@@ -141,6 +145,10 @@ impl ReceiverTelemetry {
         *prev_arrival_us = Some(rx_us);
         self.last_packet_us.store(rx_us, Ordering::Relaxed);
         gap
+    }
+
+    fn take_window_max_arrival_gap_us(&self) -> u64 {
+        self.window_max_arrival_gap_us.swap(0, Ordering::AcqRel)
     }
 
     fn sync_playout(&self, prev: &mut Counts, cur: Counts) {
@@ -308,6 +316,7 @@ struct IngressQueue {
     state: Mutex<IngressState>,
     ready: Condvar,
     warm_ready: AtomicBool,
+    adaptive_pcm: AtomicBool,
     capacity: usize,
 }
 
@@ -327,6 +336,7 @@ impl IngressQueue {
             }),
             ready: Condvar::new(),
             warm_ready: AtomicBool::new(false),
+            adaptive_pcm: AtomicBool::new(false),
             capacity: capacity.max(1),
         }
     }
@@ -590,13 +600,26 @@ impl AudioSink for Sink {
         Some(self.telemetry.snapshot())
     }
 
+    fn take_window_max_arrival_gap_us(&self) -> u64 {
+        self.telemetry.take_window_max_arrival_gap_us()
+    }
+
+    fn enable_adaptive_pcm(&self) {
+        self.ingress.adaptive_pcm.store(true, Ordering::Release);
+    }
+
     fn packet(&self, bytes: &[u8]) {
         if bytes.len() > MAX_DATAGRAM {
             return;
         }
         // Record the highest validated sequence index before any channel/mute discard so
         // a later flush cannot let delayed older packets reprime the ring.
-        if let Some((index, _)) = self.track.parse(bytes) {
+        let parsed_index = if self.ingress.adaptive_pcm.load(Ordering::Acquire) {
+            self.track.parse_adaptive(bytes).map(|(idx, _, _)| idx)
+        } else {
+            self.track.parse(bytes).map(|(idx, _)| idx)
+        };
+        if let Some(index) = parsed_index {
             self.telemetry.record_seen_index(index);
         }
         if self.paused.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
@@ -745,12 +768,19 @@ fn run<O: PlaybackOutput>(
                     false
                 }
                 IngressBatch::Packets(packets) => {
+                    let allow_pcm = ingress.adaptive_pcm.load(Ordering::Acquire);
+                    queue.set_allow_adaptive_pcm(allow_pcm);
                     for (rx_us, packet) in packets {
                         if paused.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
                             telemetry.record_channel_dropped_muted();
                             continue;
                         }
-                        if let Some((index, _)) = track.parse(&packet) {
+                        let parsed_index = if allow_pcm {
+                            track.parse_adaptive(&packet).map(|(idx, _, _)| idx)
+                        } else {
+                            track.parse(&packet).map(|(idx, _)| idx)
+                        };
+                        if let Some(index) = parsed_index {
                             telemetry.record_seen_index(index);
                         }
                         let now_us = now_monotonic_us();

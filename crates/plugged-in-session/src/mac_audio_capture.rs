@@ -55,13 +55,9 @@ impl Drop for MacAudioCapture {
 
 /// Start a macOS desktop audio capture worker bound to `source` and `track`.
 ///
-/// Returns `Err` only if `track.codec != Codec::Opus` or the worker thread fails to
-/// spawn; runtime capture errors leave the video session running and call
-/// `source.capture_failed()`.
+/// Supports `Codec::Opus` (including adaptive mid-stream `PcmS16Le` when `MAGIC_APCM`
+/// is negotiated on clean Direct LAN) and explicit `Codec::PcmS16Le`.
 pub fn start(source: AudioSource, track: Track) -> Result<MacAudioCapture, String> {
-    if track.codec != Codec::Opus {
-        return Err("invalid system sound track".into());
-    }
     let source = Arc::new(source);
     let stopped = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicBool::new(false));
@@ -110,7 +106,11 @@ fn record(
     cancel: &AtomicBool,
     started: &AtomicBool,
 ) -> Result<(), String> {
-    let mut encoder = OpusEncoder::stereo()?;
+    let mut encoder = if track.codec == Codec::Opus {
+        Some(OpusEncoder::stereo()?)
+    } else {
+        None
+    };
     let is_cancelled = || cancel.load(Ordering::Acquire) || source.revoked() || !source.requested();
     if is_cancelled() {
         return Ok(());
@@ -123,8 +123,14 @@ fn record(
     let mut assembler = BlockAssembler::new(Instant::now());
     let mut pcm = [0i16; SAMPLES];
     let silence_pcm = [0i16; SAMPLES];
+    let silence_le_bytes = [0u8; SAMPLES * 2];
+    let mut pcm_le_bytes = [0u8; SAMPLES * 2];
     let mut packet = [0u8; SAMPLES * 2];
     let mut prev_opus: Option<(u64, Instant, Vec<u8>)> = None;
+    let pcm_track = Track {
+        generation: track.generation,
+        codec: Codec::PcmS16Le,
+    };
 
     while !cancel.load(Ordering::Acquire) && !source.revoked() && source.requested() {
         match capturer.recv_timeout(Duration::from_millis(5)) {
@@ -144,21 +150,40 @@ fn record(
                     if is_chunk_expired(first, Instant::now()) {
                         continue;
                     }
-                    for (sample, bytes) in pcm.iter_mut().zip(block.as_chunks::<2>().0) {
-                        *sample = i16::from_ne_bytes(*bytes);
-                    }
-                    let count = encoder.encode(&pcm, &mut packet)?;
-                    let framed = pack_audio_packet(
-                        track,
-                        index,
-                        first,
-                        &packet[..count],
-                        &mut prev_opus,
-                        source.redundancy_enabled(),
-                    )
-                    .ok_or("invalid Opus block")?;
-                    if submit_packed(source, framed, first) {
-                        started.store(true, Ordering::Release);
+                    let use_pcm = track.codec == Codec::PcmS16Le || source.prefer_pcm_s16le();
+                    if use_pcm {
+                        prev_opus = None;
+                        for (dst, src) in pcm_le_bytes
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(block.as_chunks::<2>().0)
+                        {
+                            *dst = i16::from_ne_bytes(*src).to_le_bytes();
+                        }
+                        let framed = pcm_track
+                            .packet(index, &pcm_le_bytes)
+                            .ok_or("invalid PCM block")?;
+                        if source.submit(framed, first) {
+                            started.store(true, Ordering::Release);
+                        }
+                    } else if let Some(enc) = &mut encoder {
+                        for (sample, bytes) in pcm.iter_mut().zip(block.as_chunks::<2>().0) {
+                            *sample = i16::from_ne_bytes(*bytes);
+                        }
+                        let count = enc.encode(&pcm, &mut packet)?;
+                        let framed = pack_audio_packet(
+                            track,
+                            index,
+                            first,
+                            &packet[..count],
+                            &mut prev_opus,
+                            source.redundancy_enabled(),
+                        )
+                        .ok_or("invalid Opus block")?;
+                        if submit_packed(source, framed, first) {
+                            started.store(true, Ordering::Release);
+                        }
                     }
                 }
                 for _ in prev_gaps..assembler.read_gaps {
@@ -180,19 +205,31 @@ fn record(
                         break;
                     }
                     let captured = Instant::now();
-                    let count = encoder.encode(&silence_pcm, &mut packet)?;
-                    let framed = pack_audio_packet(
-                        track,
-                        index,
-                        captured,
-                        &packet[..count],
-                        &mut prev_opus,
-                        source.redundancy_enabled(),
-                    )
-                    .ok_or("invalid Opus block")?;
-                    if submit_packed(source, framed, captured) {
-                        started.store(true, Ordering::Release);
-                        source.record_silence_block();
+                    let use_pcm = track.codec == Codec::PcmS16Le || source.prefer_pcm_s16le();
+                    if use_pcm {
+                        prev_opus = None;
+                        let framed = pcm_track
+                            .packet(index, &silence_le_bytes)
+                            .ok_or("invalid PCM block")?;
+                        if source.submit(framed, captured) {
+                            started.store(true, Ordering::Release);
+                            source.record_silence_block();
+                        }
+                    } else if let Some(enc) = &mut encoder {
+                        let count = enc.encode(&silence_pcm, &mut packet)?;
+                        let framed = pack_audio_packet(
+                            track,
+                            index,
+                            captured,
+                            &packet[..count],
+                            &mut prev_opus,
+                            source.redundancy_enabled(),
+                        )
+                        .ok_or("invalid Opus block")?;
+                        if submit_packed(source, framed, captured) {
+                            started.store(true, Ordering::Release);
+                            source.record_silence_block();
+                        }
                     }
                 }
                 for _ in prev_gaps..assembler.read_gaps {
@@ -218,13 +255,15 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
-    fn rejects_non_opus_track() {
+    fn accepts_pcm_track_and_stays_idle_until_requested() {
         let track = Track {
             codec: Codec::PcmS16Le,
             generation: NonZeroU64::MIN,
         };
         let (source, _grant) = AudioSource::pending(track);
-        assert!(start(source, track).is_err());
+        let capture = start(source, track).expect("spawn idle PCM capture worker");
+        assert!(!capture.started());
+        assert!(!capture.failed());
     }
 
     #[test]

@@ -5391,6 +5391,7 @@ async fn run_pinned_viewer(
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_APCM));
     let mic_cap_magic = mic.as_ref().map(|m| match m.track().codec {
         plugged_in_media::audio::Codec::Opus => &crate::MAGIC_UMIC,
         plugged_in_media::audio::Codec::PcmS16Le => &crate::MAGIC_UMPC,
@@ -5679,10 +5680,7 @@ async fn run_pinned_viewer(
     let mut manual_keyframe_req = false;
     let mut sent_release_on_exit = false;
     let mut hud_ticks: u64 = 0;
-    if (media.as_quinn().is_none()
-        || control.as_quinn().is_none()
-        || media.network_path().is_relayed()
-        || control.network_path().is_relayed())
+    if (media.as_quinn().is_none() || control.as_quinn().is_none())
         && let Some(mut unavailable) = audio.take()
     {
         unavailable.finish(crate::audio::SoundState::Unavailable);
@@ -5704,6 +5702,7 @@ async fn run_pinned_viewer(
     }
     let mut host_supports_audio_vo = false;
     let mut host_supports_audio_red = false;
+    let mut host_supports_audio_apcm = false;
     let mut host_supports_mic_vo = false;
     let mut host_supports_cam_vo = false;
     let mut host_supports_nack = false;
@@ -5878,6 +5877,11 @@ async fn run_pinned_viewer(
     cap_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut auvo_retries: u8 = 0;
     let mut ared_retries: u8 = 0;
+    let mut apcm_retries: u8 = 0;
+    let mut afbk_tick_count: u64 = 0;
+    let mut afbk_seq: u32 = 0;
+    let mut afbk_prev_missing: u64 = 0;
+    let mut afbk_prev_delivered: u64 = 0;
     let mut umic_retries: u8 = 0;
     let mut ucam_retries: u8 = 0;
     let mut nack_retries: u8 = 0;
@@ -6128,10 +6132,7 @@ async fn run_pinned_viewer(
                     .and_then(|p| p.local_addr().ok())
                     .map_or_else(|| local_addr.ip(), |a| a.ip()),
             );
-            if (media.as_quinn().is_none()
-                || control.as_quinn().is_none()
-                || media.network_path().is_relayed()
-                || control.network_path().is_relayed())
+            if (media.as_quinn().is_none() || control.as_quinn().is_none())
                 && let Some(mut unavailable) = audio.take()
             {
                 unavailable.finish(crate::audio::SoundState::Unavailable);
@@ -6154,6 +6155,7 @@ async fn run_pinned_viewer(
             }
             host_supports_audio_vo = false;
             host_supports_audio_red = false;
+            host_supports_audio_apcm = false;
             host_supports_mic_vo = false;
             host_supports_cam_vo = false;
             host_supports_nack = false;
@@ -6168,6 +6170,7 @@ async fn run_pinned_viewer(
             auvo_audio_on_vo = false;
             auvo_retries = 0;
             ared_retries = 0;
+            apcm_retries = 0;
             umic_retries = 0;
             ucam_retries = 0;
             nack_retries = 0;
@@ -6237,6 +6240,7 @@ async fn run_pinned_viewer(
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+            let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_APCM));
             let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
             let _ = control.send_raw_datagram(Bytes::from_static(&plugged_in_protocol::MAGIC_PIKE));
             if gdr_loss_recovery {
@@ -6887,18 +6891,26 @@ async fn run_pinned_viewer(
             }
             _ = auvo_retry_tick.tick(), if (audio.is_some() || mic.is_some() || camera.is_some())
                 && ((audio.is_some() && !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10)
-                    || (mic.is_some() && !host_supports_mic_vo && umic_retries < 10)
-                    || (camera.is_some() && !host_supports_cam_vo && ucam_retries < 10)
+                    || (audio.is_some() && !host_supports_audio_apcm && apcm_retries < 10)
+                    || (mic.is_some() && !host_supports_mic_vo && umic_retries < 10 && !control.network_path().is_relayed() && !media.network_path().is_relayed())
+                    || (camera.is_some() && !host_supports_cam_vo && ucam_retries < 10 && !control.network_path().is_relayed() && !media.network_path().is_relayed())
                     || (!host_supports_audio_red && ared_retries < 10))
-                && blackout.is_none()
-                && !control.network_path().is_relayed()
-                && !media.network_path().is_relayed() =>
+                && blackout.is_none() =>
             {
                 if audio.is_some() && !host_supports_audio_vo && !auvo_audio_on_vo && auvo_retries < 10 {
                     auvo_retries = auvo_retries.saturating_add(1);
                     let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
                 }
-                if mic.is_some() && !host_supports_mic_vo && umic_retries < 10 {
+                if audio.is_some() && !host_supports_audio_apcm && apcm_retries < 10 {
+                    apcm_retries = apcm_retries.saturating_add(1);
+                    let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_APCM));
+                }
+                if mic.is_some()
+                    && !host_supports_mic_vo
+                    && umic_retries < 10
+                    && !control.network_path().is_relayed()
+                    && !media.network_path().is_relayed()
+                {
                     umic_retries = umic_retries.saturating_add(1);
                     if let Some(cap) = mic_cap_magic {
                         let _ = control.send_raw_datagram(Bytes::from_static(cap));
@@ -7218,11 +7230,6 @@ async fn run_pinned_viewer(
                     control.carrier_tier(),
                     &control.network_path(),
                 );
-                if (media.is_relayed() || control.is_relayed())
-                    && let Some(mut unavailable) = audio.take()
-                {
-                    unavailable.finish(crate::audio::SoundState::Unavailable);
-                }
                 if (media.network_path().is_relayed() || control.network_path().is_relayed())
                     && let Some(unavailable_mic) = mic.take()
                 {
@@ -7307,10 +7314,7 @@ async fn run_pinned_viewer(
                         active_path = pair.path;
                         control = pair.control;
                         media = pair.media;
-                        if (media.as_quinn().is_none()
-                            || control.as_quinn().is_none()
-                            || media.network_path().is_relayed()
-                            || control.network_path().is_relayed())
+                        if (media.as_quinn().is_none() || control.as_quinn().is_none())
                             && let Some(mut unavailable) = audio.take()
                         {
                             unavailable.finish(crate::audio::SoundState::Unavailable);
@@ -7333,6 +7337,7 @@ async fn run_pinned_viewer(
                         }
                         host_supports_audio_vo = false;
                         host_supports_audio_red = false;
+                        host_supports_audio_apcm = false;
                         host_supports_mic_vo = false;
                         host_supports_cam_vo = false;
                         host_supports_nack = false;
@@ -7348,6 +7353,7 @@ async fn run_pinned_viewer(
                         auvo_audio_on_vo = false;
                         auvo_retries = 0;
                         ared_retries = 0;
+                        apcm_retries = 0;
                         umic_retries = 0;
                         ucam_retries = 0;
                         nack_retries = 0;
@@ -7437,6 +7443,7 @@ async fn run_pinned_viewer(
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_SFEC));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_AUVO));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_ARED));
+                        let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_APCM));
                         let _ = control.send_raw_datagram(Bytes::from_static(&crate::MAGIC_NACK));
                         let _ = control.send_raw_datagram(Bytes::from_static(
                             &plugged_in_protocol::MAGIC_PIKE,
@@ -7544,6 +7551,13 @@ async fn run_pinned_viewer(
                     host_supports_audio_red = true;
                     if let Some(d) = &mic_drainer {
                         d.mark_vo_redundancy();
+                    }
+                    continue;
+                }
+                if dgram.len() >= 4 && dgram[0..4] == crate::MAGIC_APCM {
+                    host_supports_audio_apcm = true;
+                    if let Some(a) = &mut audio {
+                        a.enable_adaptive_pcm();
                     }
                     continue;
                 }
@@ -8134,22 +8148,15 @@ async fn run_pinned_viewer(
                     );
                     continue;
                 }
-                if let Some(a) = &mut audio {
-                    if control.network_path().is_relayed() || media.network_path().is_relayed() {
-                        let consumed = a.is_audio_datagram(&dgram);
-                        a.finish(crate::audio::SoundState::Unavailable);
-                        audio = None;
-                        if consumed {
-                            continue;
-                        }
-                    } else if a.receive_on_lane(&dgram, Instant::now(), true) {
-                        auvo_audio_on_vo = true;
-                        host_supports_audio_vo = true;
-                        if dgram.starts_with(b"PIA2") {
-                            host_supports_audio_red = true;
-                        }
-                        continue;
+                if let Some(a) = &mut audio
+                    && a.receive_on_lane(&dgram, Instant::now(), true)
+                {
+                    auvo_audio_on_vo = true;
+                    host_supports_audio_vo = true;
+                    if dgram.starts_with(b"PIA2") {
+                        host_supports_audio_red = true;
                     }
+                    continue;
                 }
                 if dgram.len() >= 20 && dgram[0..4] == MAGIC_CLKR {
                     startup_clkr_seen = true;
@@ -8247,6 +8254,34 @@ async fn run_pinned_viewer(
                 if let Some(a) = &mut audio {
                     if host_supports_audio_vo {
                         a.tick_paired(&control, &media, Instant::now());
+                        afbk_tick_count = afbk_tick_count.wrapping_add(1);
+                        if host_supports_audio_apcm
+                            && afbk_tick_count.is_multiple_of(5)
+                            && let Some(tel) = a.telemetry()
+                        {
+                            let missing_delta = tel
+                                .playout
+                                .missing
+                                .saturating_sub(afbk_prev_missing)
+                                .min(u64::from(u32::MAX)) as u32;
+                            let delivered_delta = tel
+                                .playout
+                                .delivered
+                                .saturating_sub(afbk_prev_delivered)
+                                .min(u64::from(u32::MAX)) as u32;
+                            afbk_prev_missing = tel.playout.missing;
+                            afbk_prev_delivered = tel.playout.delivered;
+                            afbk_seq = afbk_seq.wrapping_add(1);
+                            let window_max_gap_us =
+                                a.take_window_max_arrival_gap_us().min(u64::from(u32::MAX)) as u32;
+                            let fb = crate::AudioLinkFeedback {
+                                seq: afbk_seq,
+                                missing_delta,
+                                delivered_delta,
+                                max_gap_us: window_max_gap_us,
+                            };
+                            let _ = control.send_raw_datagram(crate::encode_audio_feedback(fb));
+                        }
                     } else {
                         a.tick_paired(&media, &control, Instant::now());
                     }
@@ -8477,18 +8512,10 @@ async fn run_pinned_viewer(
                         continue;
                     }
                     win_bytes += dgram.len() as u64;
-                    if let Some(a) = &mut audio {
-                        if control.network_path().is_relayed() || media.network_path().is_relayed()
-                        {
-                            let consumed = a.is_audio_datagram(&dgram);
-                            a.finish(crate::audio::SoundState::Unavailable);
-                            audio = None;
-                            if consumed {
-                                continue;
-                            }
-                        } else if a.receive_on_lane(&dgram, Instant::now(), false) {
-                            continue;
-                        }
+                    if let Some(a) = &mut audio
+                        && a.receive_on_lane(&dgram, Instant::now(), false)
+                    {
+                        continue;
                     }
                     if let Ok(Some(encoded)) = reassembler.push_datagram_bytes(dgram) {
                         // Submit completed frames immediately so decode-queue overflow sets

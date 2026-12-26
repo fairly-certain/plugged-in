@@ -557,6 +557,7 @@ pub struct Output {
     opus: Option<OpusDecoder>,
     plc: PacketLossConcealer,
     asrc: CubicAsrc,
+    last_was_pcm: bool,
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: Reserve,
@@ -590,6 +591,7 @@ impl Output {
             opus,
             plc: PacketLossConcealer::new(48_000, 2, FRAMES),
             asrc: CubicAsrc::default(),
+            last_was_pcm: false,
             previous: None,
             progress: OutputProgress::default(),
             reserve: Reserve::default(),
@@ -645,6 +647,7 @@ impl Output {
         };
         self.plc.reset();
         self.asrc.reset();
+        self.last_was_pcm = false;
         self.reserve.reset();
         if let Some(device) = &self.device {
             device.ring.flush_silence();
@@ -661,6 +664,7 @@ impl Output {
         };
         self.plc.reset();
         self.asrc.reset();
+        self.last_was_pcm = false;
         self.progress = OutputProgress::default();
         self.reserve.reset();
         if let Some(mut device) = self.device.take() {
@@ -685,7 +689,7 @@ impl Output {
                 .is_some_and(|n| self.reserve.bridge(n))
         {
             self.metrics.record_concealed_block();
-            self.decode(None, FRAMES)?;
+            self.decode(None, self.last_was_pcm, FRAMES)?;
         }
         Ok(())
     }
@@ -718,10 +722,11 @@ impl Output {
     }
 
     pub fn play(&mut self, tick: Tick) -> Result<(), String> {
-        let (id, data) = match tick {
+        let (id, data, is_pcm) = match tick {
             Tick::Wait => return Ok(()),
-            Tick::Gap(id) => (id, None),
-            Tick::Data(id, payload) => (id, Some(payload)),
+            Tick::Gap(id) => (id, None, self.last_was_pcm || self.opus.is_none()),
+            Tick::Data(id, payload) => (id, Some(payload), self.opus.is_none()),
+            Tick::Pcm(id, payload) => (id, Some(payload), true),
         };
         let running_frames = self.running_frames();
         let (reset_decoder, frames) = play_transition(
@@ -731,18 +736,20 @@ impl Output {
             data.is_some(),
             running_frames,
         );
-        if reset_decoder && let Some(dec) = &mut self.opus {
+        if (reset_decoder || (self.last_was_pcm && !is_pcm))
+            && let Some(dec) = &mut self.opus
+        {
             dec.reset()?;
         }
         let Some(frames) = frames else {
             return Ok(());
         };
-        self.decode(data, frames)
+        self.decode(data, is_pcm, frames)
     }
 
-    fn decode(&mut self, data: Option<Vec<u8>>, frames: usize) -> Result<(), String> {
+    fn decode(&mut self, data: Option<Vec<u8>>, is_pcm: bool, frames: usize) -> Result<(), String> {
         let mut pcm = [0i16; SAMPLES];
-        if let Some(dec) = &mut self.opus {
+        if !is_pcm && let Some(dec) = &mut self.opus {
             match data.as_deref() {
                 Some(bytes) => {
                     if let Err(err) = dec.decode(bytes, &mut pcm) {
@@ -753,9 +760,11 @@ impl Output {
                 }
                 None => dec.decode_loss(&mut self.plc, &mut pcm),
             }
+            self.last_was_pcm = false;
         } else if let Some(bytes) = data.filter(|d| d.len() == MOBILE_BLOCK_BYTES) {
             let _ = copy_pcm_s16le_bytes(&bytes, &mut pcm);
             self.plc.feed_good_frame(&mut pcm);
+            self.last_was_pcm = true;
         } else {
             self.plc.conceal_frame(&mut pcm);
         }
