@@ -152,6 +152,112 @@ pub fn adjust(input: &[i16; SAMPLES], frames: usize, out: &mut [i16; SAMPLES + 4
     }
 }
 
+#[inline]
+fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Stateful continuous-phase 4-point `f64` Catmull-Rom cubic block ASRC.
+///
+/// Preserves the trailing two stereo frames from the previous 5 ms block so
+/// ±1..2 frame clock/reserve adjustments interpolate smoothly across block
+/// boundaries without phase jumps or staircase aliasing, while passing through
+/// bit-identically when `frames == FRAMES`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CubicAsrc {
+    prev2: [i16; 2],
+    prev1: [i16; 2],
+    has_prev: bool,
+}
+
+impl CubicAsrc {
+    /// Reset cross-block history after flush, mute, or device hot-swap.
+    pub fn reset(&mut self) {
+        self.prev2 = [0; 2];
+        self.prev1 = [0; 2];
+        self.has_prev = false;
+    }
+
+    /// Resample one 5 ms stereo block (`FRAMES` frames) into `frames` output frames
+    /// (`FRAMES - 1..=FRAMES + 2`) inside `out`, returning the populated slice.
+    pub fn process<'a>(
+        &mut self,
+        input: &[i16; SAMPLES],
+        frames: usize,
+        out: &'a mut [i16; SAMPLES + 4],
+    ) -> &'a [i16] {
+        let frames = frames.clamp(1, FRAMES + 2);
+        if frames == FRAMES {
+            out[..SAMPLES].copy_from_slice(input);
+        } else {
+            let sample_at = |idx: isize, ch: usize| -> f64 {
+                if idx == -2 {
+                    if self.has_prev {
+                        f64::from(self.prev2[ch])
+                    } else {
+                        f64::from(input[ch])
+                    }
+                } else if idx == -1 {
+                    if self.has_prev {
+                        f64::from(self.prev1[ch])
+                    } else {
+                        f64::from(input[ch])
+                    }
+                } else if idx >= 0 && (idx as usize) < FRAMES {
+                    f64::from(input[idx as usize * 2 + ch])
+                } else if idx >= FRAMES as isize {
+                    // C1 linear extrapolation for the single right-edge lookahead tap.
+                    let last = f64::from(input[(FRAMES - 1) * 2 + ch]);
+                    let prev = f64::from(input[(FRAMES - 2) * 2 + ch]);
+                    let extra = (idx - (FRAMES as isize - 1)) as f64;
+                    last + (last - prev) * extra
+                } else {
+                    f64::from(input[ch])
+                }
+            };
+
+            let step = (FRAMES as f64) / (frames as f64);
+            for (i, dst) in out[..frames * 2]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                // Uniformly space `frames` samples across `(-1.0, FRAMES - 1]`,
+                // landing exactly on `FRAMES - 1` at `i = frames - 1` so every
+                // block boundary stays phase-continuous.
+                let u = ((i + 1) as f64) * step - 1.0;
+                let k = u.floor() as isize;
+                let t = u - (k as f64);
+                for (ch, slot) in dst.iter_mut().enumerate() {
+                    let v = if t.abs() <= 1e-12 {
+                        sample_at(k, ch)
+                    } else {
+                        catmull_rom(
+                            sample_at(k - 1, ch),
+                            sample_at(k, ch),
+                            sample_at(k + 1, ch),
+                            sample_at(k + 2, ch),
+                            t,
+                        )
+                    };
+                    *slot = v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                }
+            }
+        }
+
+        self.prev2 = [input[(FRAMES - 2) * 2], input[(FRAMES - 2) * 2 + 1]];
+        self.prev1 = [input[(FRAMES - 1) * 2], input[(FRAMES - 1) * 2 + 1]];
+        self.has_prev = true;
+        &out[..frames * 2]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +380,63 @@ mod tests {
                     .all(|p| p[0] == -p[1])
             );
         }
+    }
+
+    #[test]
+    fn cubic_asrc_passthrough_and_continuous_dual_tone_snr_exceeds_75db() {
+        use std::f64::consts::TAU;
+
+        let mut asrc = CubicAsrc::default();
+        let sr = 48_000.0_f64;
+
+        // 1. Exact FRAMES passthrough is bit-identical.
+        let mut block0 = [0i16; SAMPLES];
+        for f in 0..FRAMES {
+            let t = f as f64 / sr;
+            let s = (0.3 * (TAU * 440.0 * t).sin() + 0.3 * (TAU * 1_000.0 * t).sin()) * 32_767.0;
+            let v = s.round() as i16;
+            block0[f * 2] = v;
+            block0[f * 2 + 1] = -v;
+        }
+        let mut out = [0i16; SAMPLES + 4];
+        let pass = asrc.process(&block0, FRAMES, &mut out);
+        assert_eq!(pass, &block0[..]);
+
+        // 2. Sustained +1 frame/block stretch (240 -> 241) across 40 consecutive blocks
+        // stays phase-continuous across boundaries and achieves > 75 dB dual-tone SNR.
+        let mut asrc = CubicAsrc::default();
+        let target_frames = FRAMES + 1;
+        let step = FRAMES as f64 / target_frames as f64;
+        let mut sig_pow = 0.0_f64;
+        let mut err_pow = 0.0_f64;
+        for blk in 0..40usize {
+            let mut input = [0i16; SAMPLES];
+            for f in 0..FRAMES {
+                let sample_idx = blk * FRAMES + f;
+                let t = sample_idx as f64 / sr;
+                let s =
+                    (0.25 * (TAU * 440.0 * t).sin() + 0.25 * (TAU * 1_000.0 * t).sin()) * 32_767.0;
+                let v = s.round() as i16;
+                input[f * 2] = v;
+                input[f * 2 + 1] = v;
+            }
+            let rendered = asrc.process(&input, target_frames, &mut out);
+            assert_eq!(rendered.len(), target_frames * 2);
+            if blk >= 2 {
+                for i in 0..target_frames {
+                    let exact_idx = (blk * FRAMES) as f64 + ((i + 1) as f64) * step - 1.0;
+                    let t = exact_idx / sr;
+                    let ideal = 0.25 * (TAU * 440.0 * t).sin() + 0.25 * (TAU * 1_000.0 * t).sin();
+                    let got = f64::from(rendered[i * 2]) / 32_767.0;
+                    sig_pow += ideal * ideal;
+                    err_pow += (got - ideal) * (got - ideal);
+                }
+            }
+        }
+        let snr_db = 10.0 * (sig_pow / err_pow.max(1e-18)).log10();
+        assert!(
+            snr_db > 75.0,
+            "expected CubicAsrc dual-tone SNR > 75 dB, got {snr_db:.2} dB"
+        );
     }
 }

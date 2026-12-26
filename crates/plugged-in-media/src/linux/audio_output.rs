@@ -4,8 +4,11 @@
 //! C `-dev` headers and ensures video-only or silent sessions never load libpulse
 //! or open an audio device.
 use crate::audio::{Codec, DeviceClockMetrics, DeviceClockStats, FRAMES, SAMPLES, Tick};
-pub use crate::audio_output::{CAPACITY, OutputProgress, Reserve, Ring, adjust, play_transition};
+pub use crate::audio_output::{
+    CAPACITY, CubicAsrc, OutputProgress, Reserve, Ring, adjust, play_transition,
+};
 use crate::linux::opus::Decoder;
+use io_fabric_audio::codec::PacketLossConcealer;
 use libloading::Library;
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -602,6 +605,8 @@ impl Drop for Device {
 pub struct Output {
     device: Option<Device>,
     opus: Option<Decoder>,
+    plc: PacketLossConcealer,
+    asrc: CubicAsrc,
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: Reserve,
@@ -632,6 +637,8 @@ impl Output {
         Ok(Self {
             device: None,
             opus,
+            plc: PacketLossConcealer::new(SAMPLE_RATE, usize::from(CHANNELS), FRAMES),
+            asrc: CubicAsrc::default(),
             previous: None,
             progress: OutputProgress::default(),
             reserve: Reserve::default(),
@@ -690,6 +697,8 @@ impl Output {
         if let Some(dec) = &mut self.opus {
             dec.reset();
         }
+        self.plc.reset();
+        self.asrc.reset();
         self.reserve.reset();
         if let Some(device) = &self.device {
             device.ring.flush_silence();
@@ -703,6 +712,8 @@ impl Output {
         if let Some(dec) = &mut self.opus {
             dec.reset();
         }
+        self.plc.reset();
+        self.asrc.reset();
         self.progress = OutputProgress::default();
         self.reserve.reset();
         if let Some(mut device) = self.device.take() {
@@ -803,21 +814,20 @@ impl Output {
             for (dst, src) in pcm.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *dst = i16::from_le_bytes(*src);
             }
+            self.plc.feed_good_frame(&mut pcm);
+        } else {
+            self.plc.conceal_frame(&mut pcm);
         }
         // Keep 6 dB of headroom without changing the system output volume.
         pcm.iter_mut().for_each(|v| *v /= 2);
         if self.device.is_none() {
             let device = Device::open(Arc::clone(&self.silenced), Arc::clone(&self.metrics))?;
             self.progress.mark_started(crate::now_monotonic_us());
+            self.asrc.reset();
             self.device = Some(device);
         }
         let mut adjusted = [0; SAMPLES + 4];
-        let samples = if frames == FRAMES {
-            &pcm[..]
-        } else {
-            adjust(&pcm, frames, &mut adjusted);
-            &adjusted[..frames * 2]
-        };
+        let samples = self.asrc.process(&pcm, frames, &mut adjusted);
         let accepted = match self
             .device
             .as_mut()

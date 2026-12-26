@@ -11,6 +11,7 @@ vt-data-rate-limits = []
 
 [dependencies]
 bytes.workspace = true
+io-fabric-audio.workspace = true
 plugged-in-protocol = { path = "../plugged-in-protocol" }
 thiserror.workspace = true
 

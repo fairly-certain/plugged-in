@@ -7,7 +7,7 @@ pub mod pcm;
 pub mod reserve;
 pub mod virtual_mic_ring;
 
-pub use reserve::{Reserve, adjust};
+pub use reserve::{CubicAsrc, Reserve, adjust};
 
 #[cfg(test)]
 use crate::audio::SAMPLES;

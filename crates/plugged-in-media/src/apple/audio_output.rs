@@ -10,7 +10,10 @@ pub use crate::audio_output::mobile::{
     asbd_opus_48k_stereo, asbd_pcm_s16le_48k_stereo, copy_pcm_s16le_bytes,
     fill_pcm_bytes_from_ring, validate_opus_packet,
 };
-pub use crate::audio_output::{CAPACITY, OutputProgress, Reserve, Ring, adjust, play_transition};
+pub use crate::audio_output::{
+    CAPACITY, CubicAsrc, OutputProgress, Reserve, Ring, adjust, play_transition,
+};
+use io_fabric_audio::codec::PacketLossConcealer;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -284,9 +287,10 @@ impl OpusDecoder {
         Ok(())
     }
 
-    /// Conceal one lost 5 ms block safely with silence without failing the output.
-    fn decode_loss(&mut self, pcm: &mut [i16; SAMPLES]) {
-        pcm.fill(0);
+    /// Conceal one lost 5 ms block using pitch-preserving waveform-overlap PLC
+    /// instead of hard zero-fill clicks.
+    fn decode_loss(&mut self, plc: &mut PacketLossConcealer, pcm: &mut [i16; SAMPLES]) {
+        plc.conceal_frame(pcm);
     }
 }
 
@@ -551,6 +555,8 @@ impl Drop for Device {
 pub struct Output {
     device: Option<Device>,
     opus: Option<OpusDecoder>,
+    plc: PacketLossConcealer,
+    asrc: CubicAsrc,
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: Reserve,
@@ -582,6 +588,8 @@ impl Output {
         Ok(Self {
             device: None,
             opus,
+            plc: PacketLossConcealer::new(48_000, 2, FRAMES),
+            asrc: CubicAsrc::default(),
             previous: None,
             progress: OutputProgress::default(),
             reserve: Reserve::default(),
@@ -635,6 +643,8 @@ impl Output {
         } else {
             Ok(())
         };
+        self.plc.reset();
+        self.asrc.reset();
         self.reserve.reset();
         if let Some(device) = &self.device {
             device.ring.flush_silence();
@@ -649,6 +659,8 @@ impl Output {
         } else {
             Ok(())
         };
+        self.plc.reset();
+        self.asrc.reset();
         self.progress = OutputProgress::default();
         self.reserve.reset();
         if let Some(mut device) = self.device.take() {
@@ -732,11 +744,20 @@ impl Output {
         let mut pcm = [0i16; SAMPLES];
         if let Some(dec) = &mut self.opus {
             match data.as_deref() {
-                Some(bytes) => dec.decode(bytes, &mut pcm)?,
-                None => dec.decode_loss(&mut pcm),
+                Some(bytes) => {
+                    if let Err(err) = dec.decode(bytes, &mut pcm) {
+                        self.plc.reset();
+                        return Err(err);
+                    }
+                    self.plc.feed_good_frame(&mut pcm);
+                }
+                None => dec.decode_loss(&mut self.plc, &mut pcm),
             }
         } else if let Some(bytes) = data.filter(|d| d.len() == MOBILE_BLOCK_BYTES) {
             let _ = copy_pcm_s16le_bytes(&bytes, &mut pcm);
+            self.plc.feed_good_frame(&mut pcm);
+        } else {
+            self.plc.conceal_frame(&mut pcm);
         }
         // Keep 6 dB of headroom without changing system output volume.
         for sample in &mut pcm {
@@ -744,15 +765,11 @@ impl Output {
         }
         if self.device.is_none() {
             let device = Device::open(Arc::clone(&self.silenced), Arc::clone(&self.metrics))?;
+            self.asrc.reset();
             self.device = Some(device);
         }
         let mut adjusted = [0i16; SAMPLES + 4];
-        let samples = if frames == FRAMES {
-            &pcm[..]
-        } else {
-            adjust(&pcm, frames, &mut adjusted);
-            &adjusted[..frames * 2]
-        };
+        let samples = self.asrc.process(&pcm, frames, &mut adjusted);
         let was_running = self.device.as_ref().is_some_and(|d| d.running);
         let accepted = match self
             .device

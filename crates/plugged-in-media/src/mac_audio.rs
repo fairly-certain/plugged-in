@@ -1,6 +1,10 @@
 //! The Mac default output unit pulls stereo PCM from a bounded ring.
 use crate::audio::{Codec, DeviceClockMetrics, DeviceClockStats, FRAMES, SAMPLES, Tick};
-pub use crate::audio_output::{CAPACITY, OutputProgress, Reserve, Ring, adjust, play_transition};
+pub use crate::audio_output::{
+    CAPACITY, CubicAsrc, OutputProgress, Reserve, Ring, adjust, play_transition,
+};
+#[cfg(target_os = "macos")]
+use io_fabric_audio::codec::PacketLossConcealer;
 use libloading::Library;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -677,14 +681,21 @@ impl Drop for Device {
 }
 
 #[cfg(target_os = "macos")]
+const ROUTE_POLL_INTERVAL_US: u64 = 250_000;
+
+#[cfg(target_os = "macos")]
 pub struct Output {
     device: Option<Device>,
     opus: Option<Opus>,
+    plc: PacketLossConcealer,
+    asrc: CubicAsrc,
     previous: Option<u64>,
     progress: OutputProgress,
     reserve: Reserve,
     silenced: Arc<AtomicBool>,
     metrics: Arc<DeviceClockMetrics>,
+    active_output_device: Option<(String, u32)>,
+    last_route_check_us: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -711,12 +722,89 @@ impl Output {
         Ok(Self {
             device: None,
             opus,
+            plc: PacketLossConcealer::new(48_000, 2, FRAMES),
+            asrc: CubicAsrc::default(),
             previous: None,
             progress: OutputProgress::default(),
             reserve: Reserve::default(),
             silenced,
             metrics,
+            active_output_device: None,
+            last_route_check_us: 0,
         })
+    }
+
+    fn refresh_hardware_latency(&self, device_name: &str, rate_hz: u32) {
+        let fallback_rate = if rate_hz > 0 { rate_hz } else { 48_000 };
+        let hw_ms = io_fabric_audio::macos::query_output_latency_ms(device_name, fallback_rate)
+            .unwrap_or(0.0);
+        self.metrics.record_hardware_output_latency_ms(hw_ms);
+    }
+
+    fn open_device_and_record_route(&mut self, start_now: bool) -> Result<(), String> {
+        // Snapshot default output BEFORE opening the AudioUnit so any route
+        // switch racing Device::open() is detected on the next check.
+        let observed_device = io_fabric_audio::macos::query_default_output_device();
+        let mut device = Device::open(Arc::clone(&self.silenced), Arc::clone(&self.metrics))?;
+        if start_now {
+            device.start()?;
+        }
+        let after_us = crate::now_monotonic_us();
+        if start_now {
+            self.progress.mark_started(after_us);
+        }
+        self.active_output_device = observed_device;
+        self.last_route_check_us = after_us;
+        if let Some((ref name, rate)) = self.active_output_device {
+            self.refresh_hardware_latency(name, rate);
+        } else {
+            self.refresh_hardware_latency("", 48_000);
+        }
+        self.asrc.reset();
+        self.device = Some(device);
+        Ok(())
+    }
+
+    /// Poll macOS CoreAudio default output route every 250 ms and seamlessly
+    /// hot-swap the AudioUnit when the default device or sample rate changes
+    /// (for example Bluetooth headset disconnect or HFP <-> A2DP switch)
+    /// without consuming a stall-watchdog failure strike.
+    ///
+    /// Returns `Ok(true)` when the AudioUnit was reopened onto a new route.
+    fn check_and_reopen_route_if_needed(&mut self, now_us: u64) -> Result<bool, String> {
+        if self.device.is_none()
+            || now_us.saturating_sub(self.last_route_check_us) < ROUTE_POLL_INTERVAL_US
+        {
+            return Ok(false);
+        }
+        self.last_route_check_us = now_us;
+        let current = io_fabric_audio::macos::query_default_output_device();
+        if let Some((ref active_name, active_rate)) = self.active_output_device {
+            let (cur_name, cur_rate) = match current.as_ref() {
+                Some((name, rate)) => (Some(name.as_str()), Some(*rate)),
+                None => (None, None),
+            };
+            if io_fabric_audio::macos::should_reopen_playback(
+                false,
+                true,
+                active_name,
+                active_rate,
+                cur_name,
+                cur_rate,
+            ) {
+                if let Some(mut old) = self.device.take() {
+                    let _ = old.clear();
+                }
+                self.reserve.reset();
+                self.open_device_and_record_route(true)?;
+                return Ok(true);
+            }
+            self.refresh_hardware_latency(active_name, active_rate);
+        } else if let Some((name, rate)) = current {
+            self.refresh_hardware_latency(&name, rate);
+            self.active_output_device = Some((name, rate));
+        }
+        Ok(false)
     }
 
     /// Whether the underlying CoreAudio device handle is currently open.
@@ -732,11 +820,7 @@ impl Output {
         if self.device.is_some() {
             return Ok(());
         }
-        let mut device = Device::open(Arc::clone(&self.silenced), Arc::clone(&self.metrics))?;
-        device.start()?;
-        self.progress.mark_started(crate::now_monotonic_us());
-        self.device = Some(device);
-        Ok(())
+        self.open_device_and_record_route(true)
     }
 
     /// Snapshot lock-free device-clock telemetry collected so far.
@@ -771,6 +855,8 @@ impl Output {
         if let Some(dec) = &mut self.opus {
             dec.reset();
         }
+        self.plc.reset();
+        self.asrc.reset();
         self.reserve.reset();
         if let Some(device) = &self.device {
             device.ring.flush_silence();
@@ -784,8 +870,13 @@ impl Output {
         if let Some(dec) = &mut self.opus {
             dec.reset();
         }
+        self.plc.reset();
+        self.asrc.reset();
         self.progress = OutputProgress::default();
         self.reserve.reset();
+        self.active_output_device = None;
+        self.last_route_check_us = 0;
+        self.metrics.record_hardware_output_latency_ms(0.0);
         if let Some(mut device) = self.device.take() {
             device.clear()?;
         }
@@ -818,8 +909,11 @@ impl Output {
     /// Leave compressed packets in the reorder queue when PCM is full.
     /// Reserve room for the maximum protected `+2` adjusted block (`FRAMES + 2`)
     /// so `Ring::push` never rejects a dequeued tick.
-    /// Keep the stall watchdog active even while no writes are attempted.
+    /// Keep the stall watchdog and CoreAudio default-route hot-swap active even
+    /// while no writes are attempted.
     pub fn writable_reserve(&mut self) -> Result<Option<usize>, String> {
+        let now_us = crate::now_monotonic_us();
+        let _ = self.check_and_reopen_route_if_needed(now_us)?;
         let (physical, logical) = self
             .device
             .as_ref()
@@ -830,6 +924,8 @@ impl Output {
                 if let Some(mut device) = self.device.take() {
                     let _ = device.clear();
                 }
+                self.active_output_device = None;
+                self.asrc.reset();
                 self.reserve.reset();
             }
             return Ok(None);
@@ -868,39 +964,42 @@ impl Output {
             for (dst, src) in pcm.iter_mut().zip(bytes.as_chunks::<2>().0) {
                 *dst = i16::from_le_bytes(*src);
             }
+            self.plc.feed_good_frame(&mut pcm);
+        } else {
+            self.plc.conceal_frame(&mut pcm);
         }
         // Keep 6 dB of headroom without changing the system output volume.
         pcm.iter_mut().for_each(|v| *v /= 2);
-        if self.device.is_none() {
-            self.device = Some(Device::open(
-                Arc::clone(&self.silenced),
-                Arc::clone(&self.metrics),
-            )?);
-        }
-        let mut adjusted = [0; SAMPLES + 4];
-        let samples = if frames == FRAMES {
-            &pcm[..]
+        let now_us = crate::now_monotonic_us();
+        let effective_frames = if self.device.is_none() {
+            self.open_device_and_record_route(false)?;
+            FRAMES
+        } else if self.check_and_reopen_route_if_needed(now_us)? {
+            FRAMES
         } else {
-            adjust(&pcm, frames, &mut adjusted);
-            &adjusted[..frames * 2]
+            frames
         };
+        let mut adjusted = [0; SAMPLES + 4];
+        let samples = self.asrc.process(&pcm, effective_frames, &mut adjusted);
         let was_running = self.device.as_ref().is_some_and(|d| d.running);
         let accepted = self
             .device
             .as_mut()
             .expect("prepared device")
             .submit(samples)?;
-        let now_us = crate::now_monotonic_us();
+        let after_us = crate::now_monotonic_us();
         if !was_running && self.device.as_ref().is_some_and(|d| d.running) {
-            self.progress.mark_started(now_us);
+            self.progress.mark_started(after_us);
         }
-        if self.progress.restart(accepted, now_us)? {
+        if self.progress.restart(accepted, after_us)? {
             // Discard the stalled queue. Only a subsequent due tick may
             // open output again. No packet replay or change to permission.
             self.metrics.record_device_restart();
             if let Some(mut device) = self.device.take() {
                 let _ = device.clear();
             }
+            self.active_output_device = None;
+            self.asrc.reset();
             self.reserve.reset();
         }
         Ok(())

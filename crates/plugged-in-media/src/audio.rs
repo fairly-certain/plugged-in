@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Each packet covers exactly 5 ms, indexed from the start of this track.
 pub const FRAMES: usize = 240;
@@ -620,6 +620,16 @@ pub struct DeviceClockStats {
     pub device_restarts: u64,
     pub last_pull_us: u64,
     pub last_underrun_us: u64,
+    /// Live OS HAL output hardware latency in tenths of a millisecond (0 when unknown).
+    pub hardware_output_latency_tenths_ms: u32,
+}
+
+impl DeviceClockStats {
+    /// Live OS HAL output hardware latency in milliseconds (`0.0` when unknown).
+    #[must_use]
+    pub fn hardware_output_latency_ms(self) -> f64 {
+        f64::from(self.hardware_output_latency_tenths_ms) / 10.0
+    }
 }
 
 /// Wait-free atomic backing for [`DeviceClockStats`], safe to update from a
@@ -636,6 +646,7 @@ pub struct DeviceClockMetrics {
     device_restarts: AtomicU64,
     last_pull_us: AtomicU64,
     last_underrun_us: AtomicU64,
+    hardware_output_latency_tenths_ms: AtomicU32,
 }
 
 impl DeviceClockMetrics {
@@ -691,6 +702,17 @@ impl DeviceClockMetrics {
         self.device_restarts.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn record_hardware_output_latency_ms(&self, latency_ms: f64) {
+        let tenths = if latency_ms.is_finite() && latency_ms > 0.0 {
+            (latency_ms * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+        self.hardware_output_latency_tenths_ms
+            .store(tenths, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> DeviceClockStats {
         DeviceClockStats {
@@ -704,6 +726,9 @@ impl DeviceClockMetrics {
             device_restarts: self.device_restarts.load(Ordering::Relaxed),
             last_pull_us: self.last_pull_us.load(Ordering::Relaxed),
             last_underrun_us: self.last_underrun_us.load(Ordering::Relaxed),
+            hardware_output_latency_tenths_ms: self
+                .hardware_output_latency_tenths_ms
+                .load(Ordering::Relaxed),
         }
     }
 }
