@@ -840,7 +840,31 @@ impl MacHevcDecoder {
             }
             Some(CfGuard(decoder_spec.cast()))
         } else {
-            None
+            #[cfg(target_os = "macos")]
+            {
+                // Soft hardware-decode hint for NV12 HEVC on macOS (without Require, preserving
+                // software fallback on virtualized CI hosts).
+                let decoder_spec = new_cf_dict(1);
+                if decoder_spec.is_null() {
+                    None
+                } else {
+                    // SAFETY: Setting VideoToolbox SDK hardware-enable hint on a valid mutable
+                    // CFDictionary owned by `CfGuard`.
+                    unsafe {
+                        ffi::CFDictionarySetValue(
+                            decoder_spec,
+                            ffi::kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
+                                .cast(),
+                            ffi::kCFBooleanTrue.cast(),
+                        );
+                    }
+                    Some(CfGuard(decoder_spec.cast()))
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
         };
         let decoder_spec_ref: ffi::CFDictionaryRef = decoder_spec_guard
             .as_ref()

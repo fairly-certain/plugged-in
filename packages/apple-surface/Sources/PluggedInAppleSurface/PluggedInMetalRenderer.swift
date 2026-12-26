@@ -855,11 +855,12 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     func setViewportRect(_ rect: CGRect, contentsScale: CGFloat) {
         guard rect.width > 0, rect.height > 0, contentsScale > 0 else { return }
         lock.lock()
+        let changed = viewportRectOverride != rect || viewportContentsScale != contentsScale
         viewportRectOverride = rect
         viewportContentsScale = contentsScale
         let hasRetained = retainedFrame != nil
         var shouldSchedule = false
-        if hasRetained {
+        if changed && hasRetained {
             staticRedrawPending = true
             if !drainScheduled {
                 drainScheduled = true
@@ -1071,7 +1072,8 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let oldRetained = retainedPortalFrames
         pendingPortalFrames.removeAll()
         retainedPortalFrames.removeAll()
-        let shouldRedraw = retainedFrame != nil && portalRect?.visible == true
+        let hadPortal = !oldPending.isEmpty || !oldRetained.isEmpty
+        let shouldRedraw = hadPortal && retainedFrame != nil && portalRect?.visible == true
         var shouldSchedule = false
         if shouldRedraw {
             staticRedrawPending = true
@@ -2194,13 +2196,15 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
 
         // `layer.nextDrawable()` can block up to one vsync under double-buffering; if a fresher
-        // decoded frame arrived while waiting, supersede the older frame immediately so we never
-        // spend a full vsync presenting stale pixels behind an already-decoded newer frame.
+        // decoded primary frame arrived while waiting (even during a static redraw), supersede
+        // immediately so we never spend a full vsync presenting stale pixels behind an already-
+        // decoded newer frame.
         var activeRetained = retained
         var activeFrameId = frameId
+        var activeIsStaticRedraw = isStaticRedraw
         var activeOverrideRect = overrideRect
         var activeContentsScale = contentsScale
-        if !isStaticRedraw {
+        do {
             lock.lock()
             let afterDrawableHook = onAfterNextDrawableForTesting
             lock.unlock()
@@ -2230,6 +2234,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                     }
                     let supersededFrameId = activeFrameId
                     let supersededSessionGen = activeRetained.sessionGeneration
+                    let wasStatic = activeIsStaticRedraw
                     retainedFrame = boundNewer
                     retainedPrimaryFrameId = newerFrame.frameId
                     retainedPrimaryStreamGen = newerFrame.streamGen
@@ -2237,12 +2242,15 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                     activeContentsScale = viewportContentsScale
                     lock.unlock()
 
-                    emitFrameOverwritten(
-                        frameId: supersededFrameId,
-                        sessionGeneration: supersededSessionGen
-                    )
+                    if !wasStatic {
+                        emitFrameOverwritten(
+                            frameId: supersededFrameId,
+                            sessionGeneration: supersededSessionGen
+                        )
+                    }
                     activeRetained = boundNewer
                     activeFrameId = newerFrame.frameId
+                    activeIsStaticRedraw = false
                 } else if isCurrentGeneration(newerFrame.generation) {
                     emitFrameOverwritten(
                         frameId: newerFrame.frameId,
@@ -2278,7 +2286,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
                 }
                 lock.unlock()
             }
-            if !isStaticRedraw && isCurrentGeneration(activeRetained.generation) {
+            if !activeIsStaticRedraw && isCurrentGeneration(activeRetained.generation) {
                 emitFrameOverwritten(
                     frameId: activeFrameId,
                     sessionGeneration: activeRetained.sessionGeneration
@@ -2347,10 +2355,10 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             withExtendedLifetime(heldOverlayTexture) {}
             withExtendedLifetime(heldTileVertexBuffer) {}
             withExtendedLifetime(heldTileStagingBuffers) {}
-            drawCompletedForTesting?(isStaticRedraw)
+            drawCompletedForTesting?(activeIsStaticRedraw)
         }
 
-        if !isStaticRedraw {
+        if !activeIsStaticRedraw {
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presentedDrawable in
                 self?.framePresented(

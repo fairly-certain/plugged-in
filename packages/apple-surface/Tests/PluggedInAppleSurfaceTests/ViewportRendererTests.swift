@@ -592,4 +592,75 @@ final class ViewportRendererTests: XCTestCase {
         XCTAssertEqual(expandedTicks, Array(0..<10))
         XCTAssertTrue(PluggedInViewerSession.shouldAppendWaterfallHistory(hudExpanded: true))
     }
+
+    func testStaticRedrawYieldsDrawableToNewerPrimaryFrameArrivingDuringNextDrawable() throws {
+        guard let renderer = PluggedInMetalRenderer() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(layer: layer)
+
+        let surface = try makeNv12TestIOSurface()
+
+        let lock = NSLock()
+        var presentedIds: [UInt32] = []
+        var overwrittenIds: [UInt32] = []
+        var staticDrawCount = 0
+        var injectedDuringStatic = false
+        let firstPresented = expectation(description: "frame 20 presented")
+        firstPresented.assertForOverFulfill = false
+        let secondPresented = expectation(description: "frame 21 superseded static redraw")
+        secondPresented.assertForOverFulfill = false
+
+        renderer.onFramePresented = { frameId, _ in
+            lock.lock()
+            presentedIds.append(frameId)
+            lock.unlock()
+            if frameId == 20 { firstPresented.fulfill() }
+            if frameId == 21 { secondPresented.fulfill() }
+        }
+        renderer.onFrameOverwritten = { frameId in
+            lock.lock()
+            overwrittenIds.append(frameId)
+            lock.unlock()
+        }
+        renderer.onDrawCompletedForTesting = { isStaticRedraw in
+            if isStaticRedraw {
+                lock.lock()
+                staticDrawCount += 1
+                lock.unlock()
+            }
+        }
+
+        renderer.enqueueFrame(frameId: 20, width: 64, height: 64, iosurface: surface)
+        wait(for: [firstPresented], timeout: 2.0)
+        renderer.waitForIdleForTesting()
+
+        renderer.onAfterNextDrawableForTesting = { frameId in
+            lock.lock()
+            let shouldInject = !injectedDuringStatic && frameId == 0
+            if shouldInject {
+                injectedDuringStatic = true
+            }
+            lock.unlock()
+            if shouldInject {
+                renderer.enqueueFrame(frameId: 21, width: 64, height: 64, iosurface: surface)
+            }
+        }
+        renderer.requestStaticRedraw()
+        wait(for: [secondPresented], timeout: 2.0)
+        renderer.waitForIdleForTesting()
+        Thread.sleep(forTimeInterval: 0.05)
+
+        lock.lock()
+        let finalPresented = presentedIds
+        let finalOverwritten = overwrittenIds
+        let finalStaticDraws = staticDrawCount
+        lock.unlock()
+
+        XCTAssertEqual(finalStaticDraws, 0, "static redraw must yield its drawable directly to frame 21")
+        XCTAssertEqual(finalPresented, [20, 21], "frame 21 must present on the yielded drawable")
+        XCTAssertEqual(finalOverwritten, [], "yielding from a static redraw must not emit a bogus overwrite")
+    }
 }
