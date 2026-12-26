@@ -1637,9 +1637,10 @@ public final class PluggedInViewerSession: ObservableObject {
     /// (mouse/Pencil/touch click, never local pinch or pan) so software keyboards can cancel
     /// pending bulk pastes cleanly.
     public var onRemotePointerAction: (() -> Void)?
-    /// Controls telemetry polling cadence: when `false`, full stats JSON is polled at 1 Hz and
-    /// WAN HUD JSON decoding is skipped while lightweight media-state C getters reconcile at
-    /// 10 Hz. When `true`, both stats and WAN HUD JSON are polled at 10 Hz.
+    /// Controls telemetry polling cadence: when `false`, full stats and WAN HUD JSON are polled
+    /// at 1 Hz (keeping the collapsed carrier tier and `Relayed · Low-Bandwidth` pill live) while
+    /// lightweight media-state C getters reconcile at 10 Hz. When `true`, both stats and WAN HUD
+    /// JSON are polled at 10 Hz and waterfall history is recorded.
     public var hudExpanded: Bool = false {
         didSet {
             if hudExpanded && !oldValue && isRunning {
@@ -2517,15 +2518,15 @@ public final class PluggedInViewerSession: ObservableObject {
     private func startPolling() {
         stopPolling()
         pollTickCount = 1
-        // 10 Hz tick: reconciles lightweight media C getters on every tick. Full stats JSON
-        // polls at 1 Hz when `hudExpanded == false`, and stats + WAN HUD JSON poll at 10 Hz
-        // when `hudExpanded == true`.
+        // 10 Hz tick: reconciles lightweight media C getters on every tick. Full stats and WAN
+        // HUD JSON poll at 1 Hz when `hudExpanded == false` (so collapsed carrier/relay pills stay
+        // current), and at 10 Hz when `hudExpanded == true`.
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handlePollTick()
             }
         }
-        refreshStats(fetchFullStats: true, fetchWanHud: hudExpanded)
+        refreshStats(fetchFullStats: true, fetchWanHud: true)
     }
 
     private func stopPolling() {
@@ -2534,11 +2535,24 @@ public final class PluggedInViewerSession: ObservableObject {
         pollTickCount = 0
     }
 
+    /// Returns whether full stats + WAN HUD JSON should be polled on this 10 Hz tick:
+    /// every tick (10 Hz) when `hudExpanded` is `true`, and every 10th tick (1 Hz) when collapsed
+    /// so the collapsed carrier tier and `Relayed · Low-Bandwidth` pill stay current.
+    static func shouldFetchStatsAndWanHud(hudExpanded: Bool, pollTick: UInt64) -> Bool {
+        hudExpanded || (pollTick % 10 == 0)
+    }
+
+    /// Waterfall history is sampled only at 10 Hz while the HUD is expanded so the uniform-width
+    /// bar chart never mixes 1 Hz collapsed samples with 10 Hz expanded samples.
+    static func shouldAppendWaterfallHistory(hudExpanded: Bool) -> Bool {
+        hudExpanded
+    }
+
     private func handlePollTick() {
         let tick = pollTickCount
         pollTickCount &+= 1
-        let fetchFull = hudExpanded || (tick % 10 == 0)
-        refreshStats(fetchFullStats: fetchFull, fetchWanHud: hudExpanded)
+        let fetchFull = Self.shouldFetchStatsAndWanHud(hudExpanded: hudExpanded, pollTick: tick)
+        refreshStats(fetchFullStats: fetchFull, fetchWanHud: fetchFull)
     }
 
     private func refreshStats(fetchFullStats: Bool, fetchWanHud: Bool) {
@@ -2583,7 +2597,9 @@ public final class PluggedInViewerSession: ObservableObject {
             if wanHud != hud {
                 wanHud = hud
             }
-            if let sample = hud.waterfall, sample.tsUs != waterfallHistory.last?.tsUs {
+            if Self.shouldAppendWaterfallHistory(hudExpanded: hudExpanded),
+               let sample = hud.waterfall,
+               sample.tsUs != waterfallHistory.last?.tsUs {
                 waterfallHistory.append(sample)
                 if waterfallHistory.count > 100 {
                     waterfallHistory.removeFirst(waterfallHistory.count - 100)

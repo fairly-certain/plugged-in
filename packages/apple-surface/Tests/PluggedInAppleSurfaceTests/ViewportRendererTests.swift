@@ -509,4 +509,87 @@ final class ViewportRendererTests: XCTestCase {
             "Swapchain depth must be capped at 2 drawables to prevent triple-buffer queueing latency"
         )
     }
+
+    func testNewerFrameArrivingDuringNextDrawableSupersedesStaleFrame() throws {
+        guard let renderer = PluggedInMetalRenderer() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(layer: layer)
+
+        let surface = try makeNv12TestIOSurface()
+
+        let lock = NSLock()
+        var presentedIds: [UInt32] = []
+        var overwrittenIds: [UInt32] = []
+        var videoDrawCount = 0
+        var injectedNewer = false
+        let newerPresented = expectation(description: "newer frame 11 presented in single draw")
+        newerPresented.assertForOverFulfill = false
+
+        renderer.onFramePresented = { frameId, _ in
+            lock.lock()
+            presentedIds.append(frameId)
+            lock.unlock()
+            if frameId == 11 {
+                newerPresented.fulfill()
+            }
+        }
+        renderer.onFrameOverwritten = { frameId in
+            lock.lock()
+            overwrittenIds.append(frameId)
+            lock.unlock()
+        }
+        renderer.onDrawCompletedForTesting = { isStaticRedraw in
+            guard !isStaticRedraw else { return }
+            lock.lock()
+            videoDrawCount += 1
+            lock.unlock()
+        }
+        renderer.onAfterNextDrawableForTesting = { frameId in
+            lock.lock()
+            let shouldInject = !injectedNewer && frameId == 10
+            if shouldInject {
+                injectedNewer = true
+            }
+            lock.unlock()
+            if shouldInject {
+                renderer.enqueueFrame(frameId: 11, width: 64, height: 64, iosurface: surface)
+            }
+        }
+
+        renderer.enqueueFrame(frameId: 10, width: 64, height: 64, iosurface: surface)
+        wait(for: [newerPresented], timeout: 2.0)
+        renderer.waitForIdleForTesting()
+        Thread.sleep(forTimeInterval: 0.05)
+
+        lock.lock()
+        let finalPresented = presentedIds
+        let finalOverwritten = overwrittenIds
+        let finalDraws = videoDrawCount
+        lock.unlock()
+
+        XCTAssertEqual(finalDraws, 1, "expected a single draw presenting the newer frame directly")
+        XCTAssertEqual(finalPresented, [11], "stale frame 10 must be superseded by frame 11")
+        XCTAssertEqual(finalOverwritten, [10], "superseded frame 10 must be reported as overwritten")
+    }
+
+    @MainActor
+    func testCollapsedHudPollsWanHudAt1HzWithoutMixingWaterfallHistory() {
+        // Collapsed HUD polls WAN HUD + stats at 1 Hz (every 10th 10 Hz tick) so the carrier tier
+        // and `Relayed · Low-Bandwidth` pill stay live even when `hudExpanded == false`.
+        let collapsedTicks = (0..<20).filter {
+            PluggedInViewerSession.shouldFetchStatsAndWanHud(hudExpanded: false, pollTick: UInt64($0))
+        }
+        XCTAssertEqual(collapsedTicks, [0, 10])
+        XCTAssertFalse(PluggedInViewerSession.shouldAppendWaterfallHistory(hudExpanded: false))
+
+        // Expanded HUD polls every tick (10 Hz) and records waterfall history samples.
+        let expandedTicks = (0..<10).filter {
+            PluggedInViewerSession.shouldFetchStatsAndWanHud(hudExpanded: true, pollTick: UInt64($0))
+        }
+        XCTAssertEqual(expandedTicks, Array(0..<10))
+        XCTAssertTrue(PluggedInViewerSession.shouldAppendWaterfallHistory(hudExpanded: true))
+    }
 }

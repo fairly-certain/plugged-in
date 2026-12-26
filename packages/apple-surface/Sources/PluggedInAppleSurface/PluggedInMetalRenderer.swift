@@ -558,6 +558,9 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     /// Testing hook invoked inside `addScheduledHandler` right before re-checking
     /// `sessionGeneration` and calling `drawable.present()`.
     var onBeforeScheduledPresentForTesting: ((UInt64) -> Void)?
+    /// Testing hook invoked on `renderQueue` immediately after `layer.nextDrawable()` returns
+    /// and before checking for a newer coalesced `pendingFrame`.
+    var onAfterNextDrawableForTesting: ((UInt32) -> Void)?
     /// Testing hook invoked when `addScheduledHandler` skips `drawable.present()` because
     /// `sessionGeneration` advanced before scheduling.
     var onPresentSkippedForTesting: ((UInt64) -> Void)?
@@ -2190,8 +2193,67 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             return false
         }
 
+        // `layer.nextDrawable()` can block up to one vsync under double-buffering; if a fresher
+        // decoded frame arrived while waiting, supersede the older frame immediately so we never
+        // spend a full vsync presenting stale pixels behind an already-decoded newer frame.
+        var activeRetained = retained
+        var activeFrameId = frameId
+        var activeOverrideRect = overrideRect
+        var activeContentsScale = contentsScale
+        if !isStaticRedraw {
+            lock.lock()
+            let afterDrawableHook = onAfterNextDrawableForTesting
+            lock.unlock()
+            afterDrawableHook?(activeFrameId)
+
+            lock.lock()
+            let newerFrame: PendingFrame?
+            if let candidate = pendingFrame,
+               candidate.generation == sessionGeneration,
+               sessionGeneration == activeRetained.generation
+            {
+                newerFrame = candidate
+                pendingFrame = nil
+                activeOverrideRect = viewportRectOverride
+                activeContentsScale = viewportContentsScale
+            } else {
+                newerFrame = nil
+            }
+            lock.unlock()
+
+            if let newerFrame {
+                if let boundNewer = bindTextures(for: newerFrame) {
+                    lock.lock()
+                    guard sessionGeneration == newerFrame.generation else {
+                        lock.unlock()
+                        return false
+                    }
+                    let supersededFrameId = activeFrameId
+                    let supersededSessionGen = activeRetained.sessionGeneration
+                    retainedFrame = boundNewer
+                    retainedPrimaryFrameId = newerFrame.frameId
+                    retainedPrimaryStreamGen = newerFrame.streamGen
+                    activeOverrideRect = viewportRectOverride
+                    activeContentsScale = viewportContentsScale
+                    lock.unlock()
+
+                    emitFrameOverwritten(
+                        frameId: supersededFrameId,
+                        sessionGeneration: supersededSessionGen
+                    )
+                    activeRetained = boundNewer
+                    activeFrameId = newerFrame.frameId
+                } else if isCurrentGeneration(newerFrame.generation) {
+                    emitFrameOverwritten(
+                        frameId: newerFrame.frameId,
+                        sessionGeneration: newerFrame.sessionGeneration
+                    )
+                }
+            }
+        }
+
         lock.lock()
-        let overlays = snapshotOverlaysLocked(for: retained)
+        let overlays = snapshotOverlaysLocked(for: activeRetained)
         lock.unlock()
 
         let blitResult = encodePendingTileBlits(
@@ -2211,15 +2273,15 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
             if !overlays.pendingUploads.isEmpty {
                 lock.lock()
-                if sessionGeneration == retained.generation && !pendingTileUploads.isEmpty {
+                if sessionGeneration == activeRetained.generation && !pendingTileUploads.isEmpty {
                     staticRedrawPending = true
                 }
                 lock.unlock()
             }
-            if !isStaticRedraw && isCurrentGeneration(retained.generation) {
+            if !isStaticRedraw && isCurrentGeneration(activeRetained.generation) {
                 emitFrameOverwritten(
-                    frameId: frameId,
-                    sessionGeneration: retained.sessionGeneration
+                    frameId: activeFrameId,
+                    sessionGeneration: activeRetained.sessionGeneration
                 )
             }
             return !overlays.pendingUploads.isEmpty
@@ -2227,7 +2289,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
 
         let scaleRatio = encodeSingleRenderPass(
             encoder: encoder,
-            retained: retained,
+            retained: activeRetained,
             portalRect: overlays.portalRect,
             portalFrame: overlays.portalFrame,
             overlayTexture: overlays.overlayTexture,
@@ -2235,13 +2297,13 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             tileCount: effectiveTileCount,
             drawableWidth: Double(drawable.texture.width),
             drawableHeight: Double(drawable.texture.height),
-            overrideRect: overrideRect,
-            contentsScale: contentsScale
+            overrideRect: activeOverrideRect,
+            contentsScale: activeContentsScale
         )
         encoder.endEncoding()
 
-        let frameGen = retained.generation
-        let expectedSessionGen = retained.sessionGeneration
+        let frameGen = activeRetained.generation
+        let expectedSessionGen = activeRetained.sessionGeneration
 
         // Re-check generation and tile frame identity right before committing so a cleared session
         // never presents, a delayed tile pass never paints over a newer queued frame, and pending
@@ -2250,8 +2312,8 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         let stillCurrent = (sessionGeneration == frameGen)
         let tileFenceOk = (effectiveTileCount == 0 && blitResult.completedUploadIds.isEmpty)
             || (latestSubmittedPrimaryFrameId == 0)
-            || (retained.frameId == latestSubmittedPrimaryFrameId
-                && retained.streamGen == latestSubmittedPrimaryStreamGen)
+            || (activeRetained.frameId == latestSubmittedPrimaryFrameId
+                && activeRetained.streamGen == latestSubmittedPrimaryStreamGen)
         guard stillCurrent && tileFenceOk else {
             lock.unlock()
             return false
@@ -2275,7 +2337,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         lock.unlock()
 
         // Keep primary/portal use-counted IOSurfaces, overlay atlas, and vertex buffer alive until GPU completion.
-        let heldSurface = retained.surface
+        let heldSurface = activeRetained.surface
         let heldPortalSurface = overlays.portalFrame?.surface
         let heldOverlayTexture = overlays.overlayTexture
         let heldTileVertexBuffer = overlays.tileVertexBuffer
@@ -2292,7 +2354,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presentedDrawable in
                 self?.framePresented(
-                    frameId: frameId,
+                    frameId: activeFrameId,
                     presentedTime: presentedDrawable.presentedTime,
                     generation: frameGen,
                     sessionGeneration: expectedSessionGen
@@ -2301,7 +2363,7 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             #else
             commandBuffer.addCompletedHandler { [weak self] _ in
                 self?.framePresented(
-                    frameId: frameId,
+                    frameId: activeFrameId,
                     presentedTime: CACurrentMediaTime(),
                     generation: frameGen,
                     sessionGeneration: expectedSessionGen
