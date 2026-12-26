@@ -154,12 +154,17 @@ async fn selected_output(socket: &mut UnixStream) -> Option<String> {
 }
 
 fn valid_sink(sink: &str) -> bool {
-    !sink.is_empty()
-        && sink.len() <= 255
-        && !sink.starts_with('-')
-        && sink
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    linux_audio::valid_sink_name(sink)
+}
+
+fn parse_trusted_target(token: &str) -> Option<linux_audio::SinkTarget> {
+    if token == linux_audio::FOLLOW_DEFAULT_TOKEN {
+        Some(linux_audio::SinkTarget::FollowDefault)
+    } else if valid_sink(token) {
+        Some(linux_audio::SinkTarget::Pinned(token.to_owned()))
+    } else {
+        None
+    }
 }
 
 // Only use this after verify_unix_peer_with_policy. Require the active
@@ -187,14 +192,14 @@ pub(super) fn eligible(from_daemon: bool, requested: &str, resolved: &str) -> bo
 }
 
 // ~/.config/plugged-in/trusted-sound (0600 in a private directory):
-// one line "dmn_<ULID> <PipeWire sink name>\n". Never follow the default
-// output or let a network request choose a device. Pin the open inode so
+// one line "dmn_<ULID> <PipeWire sink name | follow-default>\n".
+// No network request can choose a device or alter consent. Pin the open inode so
 // unlink + recreate cannot silently extend permission for this session.
 struct TrustedOutput {
     path: PathBuf,
     file: fs::File,
     original: Metadata,
-    sink: String,
+    target: linux_audio::SinkTarget,
 }
 
 impl TrustedOutput {
@@ -229,15 +234,16 @@ impl TrustedOutput {
         }
         let mut line = String::new();
         std::io::Read::read_to_string(&mut std::io::Read::take(&file, 288), &mut line).ok()?;
-        let (expected, sink) = line.strip_suffix('\n')?.split_once(' ')?;
-        if expected != peer || !valid_sink(sink) {
+        let (expected, sink_token) = line.strip_suffix('\n')?.split_once(' ')?;
+        if expected != peer {
             return None;
         }
+        let target = parse_trusted_target(sink_token)?;
         let output = Self {
             path,
             file,
             original,
-            sink: sink.to_owned(),
+            target,
         };
         output.current().then_some(output)
     }
@@ -256,7 +262,7 @@ impl TrustedOutput {
             })
     }
 
-    async fn hold(self, source: AudioSource, binding: &str) {
+    async fn hold(self, source: AudioSource, binding: &str, runtime_dir: &Path) {
         if !self.current() || !source.authorise() {
             return;
         }
@@ -270,14 +276,58 @@ impl TrustedOutput {
         if !self.current() {
             return;
         }
-        let Ok(capture) = linux_audio::start(source, desktop_track(binding), self.sink.clone())
-        else {
+        let virtual_sink = if silent_host_sink_enabled() {
+            let dir_owned = runtime_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let mut vs = linux_audio::EphemeralVirtualSink::spawn(&dir_owned)?;
+                vs.activate_as_default()?;
+                Ok::<_, String>(vs)
+            })
+            .await
+            .ok()
+            .and_then(|res| match res {
+                Ok(vs) => Some(vs),
+                Err(err) => {
+                    eprintln!("[plugged-in-seat] silent-host virtual sink unavailable: {err}");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // Re-verify trusted-sound consent after potentially waiting up to 2 s for virtual sink activation.
+        if !self.current() {
+            if let Some(vs) = virtual_sink {
+                let _ = tokio::task::spawn_blocking(move || drop(vs)).await;
+            }
+            return;
+        }
+        let target = if let Some(ref vs) = virtual_sink {
+            linux_audio::SinkTarget::Pinned(vs.node_name().to_owned())
+        } else {
+            self.target.clone()
+        };
+        let Ok(capture) = linux_audio::start_target(source, desktop_track(binding), target) else {
+            if let Some(vs) = virtual_sink {
+                let _ = tokio::task::spawn_blocking(move || drop(vs)).await;
+            }
             return;
         };
         while !capture.is_finished() && self.current() {
             sleep(Duration::from_millis(100)).await;
         }
+        drop(capture);
+        if let Some(vs) = virtual_sink {
+            let _ = tokio::task::spawn_blocking(move || drop(vs)).await;
+        }
     }
+}
+
+fn silent_host_sink_enabled() -> bool {
+    matches!(
+        std::env::var("PLUGGED_IN_SILENT_HOST_SINK").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 async fn hold(mut socket: UnixStream, sink: String, source: AudioSource, binding: &str) {
@@ -445,6 +495,13 @@ pub(super) async fn run(
         return run_desktop_host_with_camera(cfg, prestarted, None, mic, cam).await;
     };
     let dir = PathBuf::from(dir);
+    if private_dir(&dir).is_some() {
+        let dir_reconcile = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            linux_audio::reconcile_stale_virtual_sink_states(&dir_reconcile);
+        })
+        .await;
+    }
     let mut shutdown = cfg.shutdown.clone();
     let media = cfg.media_session.clone();
     let (source, grant) = AudioSource::pending(desktop_track(binding));
@@ -463,7 +520,7 @@ pub(super) async fn run(
             _ => {
                 if let Some(output) = authenticated_peer.and_then(TrustedOutput::for_peer) {
                     drop(live);
-                    return output.hold(source, binding).await;
+                    return output.hold(source, binding, &dir).await;
                 }
                 let Some(listener) = live else { return };
                 let Some(approval) = listener.wait(hello.as_bytes(), policy).await else {
@@ -617,12 +674,17 @@ mod tests {
     }
 
     #[test]
-    fn exact_peer_and_single_pinned_output_only() {
+    fn exact_peer_and_single_pinned_or_follow_default_output_only() {
         let dir = Runtime::new("pins");
         let path = config(&dir);
         assert_eq!(
-            TrustedOutput::load(path.clone(), PEER).unwrap().sink,
-            "alsa_output.test-1"
+            TrustedOutput::load(path.clone(), PEER).unwrap().target,
+            linux_audio::SinkTarget::Pinned("alsa_output.test-1".to_owned())
+        );
+        fs::write(&path, format!("{PEER} follow-default\n")).unwrap();
+        assert_eq!(
+            TrustedOutput::load(path.clone(), PEER).unwrap().target,
+            linux_audio::SinkTarget::FollowDefault
         );
         assert!(TrustedOutput::load(path.clone(), "dmn_01JBQB3C4D5E6F7G8H9J0K1M2P").is_none());
         for peer in ["*", "my-mac", "dmn_", ""] {
@@ -637,6 +699,8 @@ mod tests {
             "foo\npeer output",
             "foo\0",
             "@DEFAULT_SINK@",
+            "PluggedInMic",
+            "PluggedInMic-123-1",
         ] {
             fs::write(&path, format!("{PEER} {sink}\n")).unwrap();
             assert!(TrustedOutput::load(path.clone(), PEER).is_none());
@@ -669,7 +733,7 @@ mod tests {
         let path = config(&dir);
         let output = TrustedOutput::load(path.clone(), PEER).unwrap();
         let (source, _grant) = AudioSource::pending(desktop_track("test"));
-        let hold = output.hold(source, "test");
+        let hold = output.hold(source, "test", &dir.0);
         tokio::pin!(hold);
         tokio::select! {
             biased;

@@ -123,6 +123,14 @@ impl BlockAssembler {
         out
     }
 
+    /// Discard any buffered partial PCM bytes (for example when hot-reattaching a
+    /// PipeWire monitor to a newly selected sink) while preserving monotonic block
+    /// indices, stream origin, and silence cadence.
+    pub fn discard_partial(&mut self) {
+        self.filled = 0;
+        self.partial_started_at = None;
+    }
+
     /// Discard buffered partial PCM if its earliest sample is already at least `max_age`
     /// old at processing time `now`. Prevents a delayed consumer from merging expired
     /// partial audio into a freshly captured chunk whose capture timestamp precedes `now`.
