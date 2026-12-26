@@ -314,9 +314,9 @@ checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
-version = "1.12.2"
+version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cc"
@@ -1478,7 +1478,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-audio"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=52ef5ec9a15afec9bd9ee77cd817de09baae441c#52ef5ec9a15afec9bd9ee77cd817de09baae441c"
 dependencies = [
  "bytes",
  "objc2",
