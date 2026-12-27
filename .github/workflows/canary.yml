@@ -33,7 +33,7 @@ env:
 jobs:
   check-changes:
     name: check changes since last canary
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
@@ -159,7 +159,7 @@ jobs:
   guards:
     needs: check-changes
     if: needs.check-changes.outputs.should_run == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -186,9 +186,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, os: blacksmith-6vcpu-macos-15, rust: aarch64-apple-darwin }
-          - { target: linux-amd64, os: blacksmith-8vcpu-ubuntu-2404, rust: x86_64-unknown-linux-gnu }
-          - { target: linux-arm64, os: blacksmith-8vcpu-ubuntu-2404-arm, rust: aarch64-unknown-linux-gnu }
+          - { target: darwin-arm64, os: avrea-macos-26-8-vcpu, rust: aarch64-apple-darwin }
+          - { target: linux-amd64, os: avrea-ubuntu-24.04-4-vcpu, rust: x86_64-unknown-linux-gnu }
+          - { target: linux-arm64, os: avrea-ubuntu-24.04-arm-4-vcpu-8gb, rust: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -291,7 +291,7 @@ jobs:
   publish:
     needs: [check-changes, guards, build]
     if: needs.check-changes.outputs.should_run == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 10
     permissions:
       contents: write
