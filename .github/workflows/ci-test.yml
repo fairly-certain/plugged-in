@@ -26,7 +26,8 @@ jobs:
       PI_TEST_GROUP: linux
       CARGO_CMD: mbx
     name: Linux test, invariants & transport gates
-    runs-on: coreload-fast-4core-4thread-16gb
+    # setup-linux requires /dev/kvm for virtme-ng (patchbay_roam); Coreload lacks /dev/kvm.
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
