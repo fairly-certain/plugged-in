@@ -58,7 +58,7 @@ mkdir -p "$APT_KEEP"/{lists,archives}/partial "$APT_KEEP/kernel"
 
 with_lists install_packages
 
-# Blacksmith's kernel lacks sch_netem and sch_tbf. Boot the distro kernel under KVM for
+# The hosted runner kernel lacks sch_netem and sch_tbf. Boot the distro kernel under KVM for
 # patchbay only. The guest uses a read-only host filesystem.
 version=
 with_lists download_kernel
