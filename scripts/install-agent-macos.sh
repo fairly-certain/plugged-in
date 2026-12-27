@@ -107,7 +107,7 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 	<key>CFBundleVersion</key>
 	<string>${BUNDLE_VERSION}</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 </dict>

@@ -327,9 +327,7 @@ public final class PluggedInMetalVideoView: UIView {
     private func startDisplayLinkIfNeeded() {
         guard displayLink == nil, window != nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-        if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-        }
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

@@ -509,21 +509,9 @@ public final class PluggedInPortalDecoder: @unchecked Sendable {
         formatDescription: CMFormatDescription,
         pixelFormat: OSType
     ) throws -> VTDecompressionSession {
-        let enableHwKey: CFString
-        let requireHwKey: CFString
-        let usingHwKey: CFString
-        if #available(iOS 17.0, macOS 10.9, *) {
-            enableHwKey = kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
-            requireHwKey = kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
-            usingHwKey = kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder
-        } else {
-            enableHwKey = "EnableHardwareAcceleratedVideoDecoder" as CFString
-            requireHwKey = "RequireHardwareAcceleratedVideoDecoder" as CFString
-            usingHwKey = "UsingHardwareAcceleratedVideoDecoder" as CFString
-        }
         let decoderSpec: [CFString: Any] = [
-            enableHwKey: kCFBooleanTrue as Any,
-            requireHwKey: kCFBooleanTrue as Any,
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any,
+            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any,
         ]
         let destinationAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat as NSNumber,
@@ -552,7 +540,7 @@ public final class PluggedInPortalDecoder: @unchecked Sendable {
         let propStatus = withUnsafeMutablePointer(to: &usingHwUnmanaged) { ptr in
             VTSessionCopyProperty(
                 sessionOut,
-                key: usingHwKey,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                 allocator: kCFAllocatorDefault,
                 valueOut: ptr
             )

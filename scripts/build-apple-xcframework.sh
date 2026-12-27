@@ -9,7 +9,7 @@ set -euo pipefail
 #
 # Environment overrides:
 #   CARGO_TARGET_DIR             Rust target dir (default: <repo>/target-ios).
-#   IPHONEOS_DEPLOYMENT_TARGET   Minimum iOS deployment target (default: 16.0).
+#   IPHONEOS_DEPLOYMENT_TARGET   Minimum iOS deployment target (default: 26.0).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -19,7 +19,7 @@ OUT_XCFRAMEWORK="${PACKAGE_DIR}/PluggedInFFI.xcframework"
 
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target-ios}"
 export CARGO_TARGET_DIR
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
 
 FORCE_SIM=0
 while [[ $# -gt 0 ]]; do

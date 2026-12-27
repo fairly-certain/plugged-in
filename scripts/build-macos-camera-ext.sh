@@ -240,7 +240,7 @@ swiftc \
   -parse-as-library \
   -O \
   -warnings-as-errors \
-  -target "${ARCH}-apple-macos13.0" \
+  -target "${ARCH}-apple-macos26.0" \
   -sdk "$SDK_PATH" \
   -framework CoreMediaIO \
   -framework CoreMedia \

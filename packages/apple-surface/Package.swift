@@ -1,10 +1,10 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "PluggedInAppleSurface",
     platforms: [
-        .iOS(.v16),
+        .iOS(.v26),
     ],
     products: [
         .library(
@@ -41,5 +41,6 @@ let package = Package(
             dependencies: ["PluggedInAppleSurface"],
             path: "Tests/PluggedInAppleSurfaceTests"
         ),
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
