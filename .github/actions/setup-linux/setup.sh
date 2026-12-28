@@ -58,6 +58,17 @@ mkdir -p "$APT_KEEP"/{lists,archives}/partial "$APT_KEEP/kernel"
 
 with_lists install_packages
 
+# Install pinned cargo-deny so scripts/check.sh enforces licenses and advisories in CI.
+if ! command -v cargo-deny >/dev/null 2>&1; then
+  deny_ver="0.20.2"
+  deny_sha="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+  deny_tar="$RUNNER_TEMP/cargo-deny-${deny_ver}.tar.gz"
+  curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${deny_ver}/cargo-deny-${deny_ver}-x86_64-unknown-linux-musl.tar.gz" -o "$deny_tar"
+  echo "${deny_sha}  ${deny_tar}" | sha256sum -c -
+  sudo tar -xzf "$deny_tar" --strip-components=1 -C /usr/local/bin "cargo-deny-${deny_ver}-x86_64-unknown-linux-musl/cargo-deny"
+  rm -f "$deny_tar"
+fi
+
 # The hosted runner kernel lacks sch_netem and sch_tbf. Boot the distro kernel under KVM for
 # patchbay only. The guest uses a read-only host filesystem.
 version=

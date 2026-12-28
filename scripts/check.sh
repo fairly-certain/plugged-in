@@ -15,6 +15,9 @@ grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-session/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport-iroh/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-uniffi/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat-client/src/lib.rs
+grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-agent/src/main.rs
 # Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
 python3 scripts/check-external-types.py
 # macOS seat.sock code-signing identifier & certificate priority contract guard
@@ -556,9 +559,15 @@ echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero U
 echo "==> [2/7] License & advisory hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check licenses advisories
+elif [[ "${CI:-}" == "1" || "${CI:-}" == "true" ]]; then
+  echo "FAIL: cargo-deny is required when CI is set" >&2
+  exit 1
 else
   echo "    (skip: cargo-deny not installed on this host)"
 fi
+
+echo "==> [2b/7] Formatting (cargo fmt --check)"
+cargo fmt --all -- --check
 
 echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 "${CARGO_CMD_ARGS[@]}" clippy --workspace --all-targets --all-features -- -D warnings
