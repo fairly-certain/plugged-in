@@ -18,7 +18,7 @@ mod mac_sound;
 #[cfg(target_os = "linux")]
 mod sound;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
@@ -131,6 +131,12 @@ const INPUT_FALLBACK_BUDGET: Duration = Duration::from_millis(500);
 const SEAT_SHUTDOWN_DEADLINE: Duration = Duration::from_millis(2_750);
 /// Screen/Seat teardown faults kept for `Status` (`recent_logs`).
 const MAX_SCREEN_FAULTS: usize = 16;
+/// Cooldown between repeated identical `seat.sock` peer-rejection log lines.
+const PEER_REJECTION_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+/// Upper bound on distinct rejection reasons tracked by [`PeerRejectionLimiter`].
+const MAX_PEER_REJECTION_KEYS: usize = 32;
+/// Rate-limited peer-rejection alerts kept for `Status` (`recent_logs`).
+const MAX_PEER_REJECTION_LOGS: usize = 16;
 
 fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&'static str>() {
@@ -361,6 +367,200 @@ impl SeatFaultSink {
             .iter()
             .cloned()
             .collect()
+    }
+}
+
+/// Shared bounded sink of rate-limited unauthorized `seat.sock` peer rejection alerts surfaced
+/// in `Status` (`recent_logs`) so desktop clients and operators see recurring auth failures.
+#[derive(Default)]
+struct PeerRejectionSink {
+    entries: Mutex<VecDeque<String>>,
+}
+
+impl PeerRejectionSink {
+    fn push(&self, line: String) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_PEER_REJECTION_LOGS {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Emitted event from [`PeerRejectionLimiter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerRejectionLog {
+    First {
+        reason: String,
+    },
+    Summary {
+        reason: String,
+        suppressed: u64,
+        window_secs: u64,
+    },
+}
+
+impl PeerRejectionLog {
+    fn format_line(&self) -> String {
+        match self {
+            Self::First { reason } => {
+                if Self::is_codesign_mismatch(reason) {
+                    format!(
+                        "[plugged-in-seat] rejected unauthorized Unix peer: {reason} \
+                         (hint: reinstall swd and Plugged-In Agent.app with the same Team ID, \
+                         or run scripts/check-macos-codesign-contract.py --verify-installed)"
+                    )
+                } else {
+                    format!("[plugged-in-seat] rejected unauthorized Unix peer: {reason}")
+                }
+            }
+            Self::Summary {
+                reason,
+                suppressed,
+                window_secs,
+            } => format!(
+                "[plugged-in-seat] rejected unauthorized Unix peer \
+                 ({suppressed} identical rejections suppressed in last {window_secs}s): {reason}"
+            ),
+        }
+    }
+
+    fn is_codesign_mismatch(reason: &str) -> bool {
+        reason.contains("code-signature") || reason.contains("Team ID") || reason.contains("ad-hoc")
+    }
+}
+
+struct PeerRejectionBucket {
+    window_start: Instant,
+    last_seen: Instant,
+    suppressed: u64,
+}
+
+/// Per-reason rate limiter for rejected `seat.sock` peer logs.
+///
+/// Emits the first occurrence of each distinct reason immediately, suppresses identical bursts
+/// for `cooldown`, and emits a rolled-up summary once the window elapses (or on flush).
+/// Bounded to [`MAX_PEER_REJECTION_KEYS`] distinct reasons so untrusted callers cannot grow
+/// memory without bound.
+struct PeerRejectionLimiter {
+    cooldown: Duration,
+    max_keys: usize,
+    buckets: HashMap<String, PeerRejectionBucket>,
+}
+
+impl PeerRejectionLimiter {
+    fn new(cooldown: Duration) -> Self {
+        Self::with_capacity(cooldown, MAX_PEER_REJECTION_KEYS)
+    }
+
+    fn with_capacity(cooldown: Duration, max_keys: usize) -> Self {
+        Self {
+            cooldown,
+            max_keys: max_keys.max(1),
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, reason: &str, now: Instant) -> Option<PeerRejectionLog> {
+        if let Some(bucket) = self.buckets.get_mut(reason) {
+            bucket.last_seen = now;
+            let elapsed = now.saturating_duration_since(bucket.window_start);
+            if elapsed >= self.cooldown {
+                let suppressed = bucket.suppressed;
+                bucket.window_start = now;
+                bucket.suppressed = 0;
+                if suppressed > 0 {
+                    return Some(PeerRejectionLog::Summary {
+                        reason: reason.to_owned(),
+                        suppressed,
+                        window_secs: elapsed.as_secs().max(1),
+                    });
+                }
+                return Some(PeerRejectionLog::First {
+                    reason: reason.to_owned(),
+                });
+            }
+            bucket.suppressed = bucket.suppressed.saturating_add(1);
+            return None;
+        }
+
+        if self.buckets.len() >= self.max_keys
+            && let Some(oldest_key) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_seen)
+                .map(|(k, _)| k.clone())
+        {
+            self.buckets.remove(&oldest_key);
+        }
+
+        self.buckets.insert(
+            reason.to_owned(),
+            PeerRejectionBucket {
+                window_start: now,
+                last_seen: now,
+                suppressed: 0,
+            },
+        );
+        Some(PeerRejectionLog::First {
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Emit summaries for any expired window with suppressed rejections, and prune idle expired
+    /// keys so memory stays clean after a transient mismatch resolves.
+    fn flush_due(&mut self, now: Instant) -> Vec<PeerRejectionLog> {
+        let mut emitted = Vec::new();
+        let mut remove_keys = Vec::new();
+        for (reason, bucket) in &mut self.buckets {
+            let elapsed = now.saturating_duration_since(bucket.window_start);
+            if elapsed < self.cooldown {
+                continue;
+            }
+            if bucket.suppressed > 0 {
+                emitted.push(PeerRejectionLog::Summary {
+                    reason: reason.clone(),
+                    suppressed: bucket.suppressed,
+                    window_secs: elapsed.as_secs().max(1),
+                });
+                bucket.window_start = now;
+                bucket.suppressed = 0;
+            } else if now.saturating_duration_since(bucket.last_seen) >= self.cooldown {
+                remove_keys.push(reason.clone());
+            }
+        }
+        for key in remove_keys {
+            self.buckets.remove(&key);
+        }
+        emitted
+    }
+
+    /// Emit any pending suppressed counts on server shutdown.
+    fn flush_all(&mut self, now: Instant) -> Vec<PeerRejectionLog> {
+        let mut emitted = Vec::new();
+        for (reason, bucket) in self.buckets.drain() {
+            if bucket.suppressed > 0 {
+                let elapsed = now.saturating_duration_since(bucket.window_start);
+                emitted.push(PeerRejectionLog::Summary {
+                    reason,
+                    suppressed: bucket.suppressed,
+                    window_secs: elapsed.as_secs().max(1),
+                });
+            }
+        }
+        emitted
     }
 }
 
@@ -2489,6 +2689,9 @@ pub struct SeatService {
     control_floor: Arc<ControlFloor>,
     /// Shared bounded sink of screen/seat teardown faults surfaced in `Status` (F-13).
     fault_sink: Arc<SeatFaultSink>,
+    /// Shared bounded sink of rate-limited unauthorized `seat.sock` peer rejections surfaced in
+    /// `Status` (`recent_logs`).
+    peer_rejection_sink: Arc<PeerRejectionSink>,
     /// Shared generation + abandoned-op fence protecting successor sessions from wedged OS calls
     /// (F-13 Blocker 3).
     resource_fence: Arc<SeatResourceFence>,
@@ -2538,6 +2741,7 @@ impl SeatService {
             display_restore_hook: None,
             control_floor: Arc::default(),
             fault_sink: Arc::new(SeatFaultSink::default()),
+            peer_rejection_sink: Arc::new(PeerRejectionSink::default()),
             resource_fence: Arc::new(SeatResourceFence::default()),
             #[cfg(test)]
             custody_barrier: Mutex::new(None),
@@ -2550,6 +2754,11 @@ impl SeatService {
     #[must_use]
     pub fn auth_policy(&self) -> &SeatAuthPolicy {
         &self.auth_policy
+    }
+
+    /// Record a rate-limited unauthorized peer rejection alert for `Status` (`recent_logs`).
+    fn record_peer_rejection(&self, line: String) {
+        self.peer_rejection_sink.push(line);
     }
 
     /// Attach a process [`PowerCoordinator`]: KVM and pinned screen sessions receive it, and
@@ -3180,6 +3389,7 @@ impl SeatService {
                 .iter()
                 .map(AbandonedScreenWorker::log_line),
         );
+        recent_logs.extend(self.peer_rejection_sink.snapshot());
 
         SeatDescriptor {
             protocol_version: SEAT_PROTOCOL_VERSION,
@@ -6624,6 +6834,12 @@ pub async fn serve_seat_unix(
         None => (None, None),
     };
 
+    let mut rejection_limiter = PeerRejectionLimiter::new(PEER_REJECTION_LOG_COOLDOWN);
+    let mut rejection_flush_tick = tokio::time::interval(PEER_REJECTION_LOG_COOLDOWN);
+    rejection_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip the immediate tick so the first flush runs after one full cooldown interval.
+    rejection_flush_tick.tick().await;
+
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -6643,6 +6859,13 @@ pub async fn serve_seat_unix(
                 service.shutdown_active().await;
                 ack.acknowledge();
             }
+            _ = rejection_flush_tick.tick() => {
+                for entry in rejection_limiter.flush_due(Instant::now()) {
+                    let line = entry.format_line();
+                    eprintln!("{line}");
+                    service.record_peer_rejection(line);
+                }
+            }
             accept_res = listener.accept() => {
                 let (stream, _) = match accept_res {
                     Ok(pair) => pair,
@@ -6660,7 +6883,13 @@ pub async fn serve_seat_unix(
                     #[cfg(not(target_os = "linux"))]
                     Ok(_) => false,
                     Err(err) => {
-                        eprintln!("[plugged-in-seat] rejected unauthorized Unix peer: {err}");
+                        if let Some(entry) =
+                            rejection_limiter.record(&err.to_string(), Instant::now())
+                        {
+                            let line = entry.format_line();
+                            eprintln!("{line}");
+                            service.record_peer_rejection(line);
+                        }
                         continue;
                     }
                 };
@@ -6675,6 +6904,12 @@ pub async fn serve_seat_unix(
                 });
             }
         }
+    }
+
+    for entry in rejection_limiter.flush_all(Instant::now()) {
+        let line = entry.format_line();
+        eprintln!("{line}");
+        service.record_peer_rejection(line);
     }
 
     service.shutdown_active().await;
@@ -9106,7 +9341,91 @@ mod tests {
             .expect("raw client");
         }
 
+        let svc = Arc::clone(&seat.svc);
         seat.stop().await;
+
+        // Verify the two identical rejections were rate-limited to one immediate alert plus
+        // one shutdown summary of the 1 suppressed duplicate.
+        let logs = svc.peer_rejection_sink.snapshot();
+        assert_eq!(
+            logs.len(),
+            2,
+            "expected first rejection + shutdown summary for 1 suppressed repeat, got {logs:?}"
+        );
+        assert!(logs[0].contains("rejected unauthorized Unix peer:"));
+        assert!(logs[1].contains("1 identical rejections suppressed"));
+    }
+
+    #[test]
+    fn peer_rejection_limiter_emits_first_suppresses_burst_and_rolls_up() {
+        let t0 = Instant::now();
+        let mut limiter = PeerRejectionLimiter::new(Duration::from_secs(60));
+        let reason = r#"OS permission denied: seat.sock peer "dev.fairlycertain.somewhere.swd" failed code-signature validation"#;
+
+        let first = limiter.record(reason, t0).expect("first rejection logs");
+        assert!(matches!(first, PeerRejectionLog::First { .. }));
+        assert!(
+            first
+                .format_line()
+                .contains("check-macos-codesign-contract.py"),
+            "codesign failure must include actionable remediation hint"
+        );
+
+        // 100 identical rejections inside the 60s window are all suppressed.
+        for sec in 1..=59 {
+            assert_eq!(limiter.record(reason, t0 + Duration::from_secs(sec)), None);
+        }
+
+        // Next rejection after cooldown emits one rolled-up summary of the 59 suppressed events.
+        let summary = limiter
+            .record(reason, t0 + Duration::from_secs(60))
+            .expect("summary emitted after cooldown");
+        assert_eq!(
+            summary,
+            PeerRejectionLog::Summary {
+                reason: reason.to_owned(),
+                suppressed: 59,
+                window_secs: 60,
+            }
+        );
+        assert!(
+            summary
+                .format_line()
+                .contains("59 identical rejections suppressed in last 60s")
+        );
+    }
+
+    #[test]
+    fn peer_rejection_limiter_bounds_distinct_keys_and_flushes_pending() {
+        let t0 = Instant::now();
+        let mut limiter = PeerRejectionLimiter::with_capacity(Duration::from_secs(60), 3);
+
+        for i in 0..5 {
+            let key = format!("err-{i}");
+            assert!(
+                limiter
+                    .record(&key, t0 + Duration::from_secs(i as u64))
+                    .is_some()
+            );
+        }
+        assert_eq!(limiter.buckets.len(), 3);
+
+        // Burst on an active key, then flush_due after cooldown.
+        assert_eq!(limiter.record("err-4", t0 + Duration::from_secs(5)), None);
+        assert_eq!(limiter.record("err-4", t0 + Duration::from_secs(6)), None);
+        assert!(limiter.flush_due(t0 + Duration::from_secs(30)).is_empty());
+
+        let flushed = limiter.flush_due(t0 + Duration::from_secs(70));
+        assert_eq!(
+            flushed,
+            vec![PeerRejectionLog::Summary {
+                reason: "err-4".to_owned(),
+                suppressed: 2,
+                window_secs: 66,
+            }]
+        );
+        // Idle keys with zero suppressed repeats were pruned by flush_due.
+        assert_eq!(limiter.buckets.len(), 1);
     }
 
     #[test]
