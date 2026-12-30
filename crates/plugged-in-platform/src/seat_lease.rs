@@ -226,6 +226,10 @@ impl SeatLease {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&encoded)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(files): durable seat lease persistence"
+            )]
             file.sync_all()?;
 
             Ok(Self {

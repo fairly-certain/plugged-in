@@ -1,0 +1,48 @@
+# Verified operational invariants and canonical owners for `plugged-in`.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "plugged-in"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:plugged-in@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Clean-room Apache-2.0 IP hygiene: never copy or reference GPL/LGPL remote-desktop code (Deskflow, Synergy, Input Leap, Lan Mouse); all deps must pass deny.toml."
+fix = "Derive OS integrations only from official SDK docs and verify permissive licenses via deny.toml."
+path_globs = ["Cargo.toml", "deny.toml", "crates/plugged-in-platform/**", "crates/plugged-in-media/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "plugged-in-protocol and plugged-in-core stay #![forbid(unsafe_code)], and plugged-in-core / plugged-in-session never depend on wgpu, winit, or rune."
+fix = "Isolate unsafe in platform/media/ffi/uniffi and keep GPU/UI crates confined to plugged-in-wgpu and desktop apps."
+path_globs = ["crates/plugged-in-protocol/**", "crates/plugged-in-core/**", "crates/plugged-in-session/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Sender/receiver FEC and reorder predicates (uses_deferred_parity, DEFAULT_REORDER_GRACE_US) live canonically in plugged-in-media::wire; never duplicate thresholds in plugged-in-session."
+fix = "Import uses_deferred_parity and DEFAULT_REORDER_GRACE_US from plugged-in-media::wire and verify phase6_multispeed_hillclimb (6/6)."
+path_globs = ["crates/plugged-in-media/src/wire.rs", "crates/plugged-in-session/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml bans ambient rand::random/rand::rng, hot-path File::sync_all/sync_data, std::thread::yield_now, and tokio::process::Command::new outside marked home(...) sites; lint/planted/check.sh proves paths fire."
+fix = "Use seeded rand_chacha, mark durable-store/subprocess homes with #[expect(clippy::disallowed_methods, reason = \"home(<class>): ...\")], and run bash lint/planted/check.sh after clippy.toml edits."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "lint/planted/**", "crates/**"]
+trust = "observed-verified"

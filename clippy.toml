@@ -1,0 +1,26 @@
+# Workspace clippy configuration for `plugged-in`.
+# A test may unwrap/expect (a panic there is the failure report); library code should return errors.
+#
+# Mechanical boundary bans covering ambient randomness, blocking fsync on hot paths, busy
+# thread yields, and unowned async subprocesses/fs writes. Legitimate homes carry
+# #[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")].
+# lint/planted/check.sh proves every active path below resolves and fires.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    # determinism: keep randomness explicit and seedable (rand_chacha)
+    { path = "rand::random", reason = "pass an explicit seeded RNG (rand_chacha) instead of ambient rand::random" },
+    { path = "rand::rng", reason = "pass an explicit seeded RNG (rand_chacha) instead of ambient rand::rng" },
+    # latency & durable-write boundaries: keep blocking fsync out of 120 Hz media/input paths
+    { path = "std::fs::File::sync_all", reason = "keep blocking fsync in designated identity/lease/token store homes" },
+    { path = "std::fs::File::sync_data", reason = "keep blocking fsync in designated identity/lease/token store homes" },
+    { path = "tokio::fs::write", allow-invalid = true, reason = "keep durable file writes in explicit store boundaries" },
+    { path = "tokio::fs::rename", allow-invalid = true, reason = "keep durable file writes in explicit store boundaries" },
+    { path = "tokio::fs::copy", allow-invalid = true, reason = "keep durable file writes in explicit store boundaries" },
+    { path = "tokio::fs::File::create", allow-invalid = true, reason = "keep durable file writes in explicit store boundaries" },
+    { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "keep durable file writes in explicit store boundaries" },
+    # scheduling & subprocess boundaries
+    { path = "std::thread::yield_now", reason = "avoid busy-wait yields on 120 Hz paths; park on condvar/notify/timer" },
+    { path = "tokio::process::Command::new", reason = "keep subprocess spawns in explicit boundary homes with kill_on_drop(true)" },
+]

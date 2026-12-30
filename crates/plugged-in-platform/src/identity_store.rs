@@ -293,6 +293,10 @@ pub fn write_private_secret_file(path: &Path, secret: &[u8]) -> Result<(), Platf
             Ok(mut file) => {
                 let res = (|| -> io::Result<()> {
                     file.write_all(secret)?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "home(files): durable identity secret persistence"
+                    )]
                     file.sync_all()?;
                     drop(file);
                     fs::rename(&tmp, path)?;
@@ -304,6 +308,10 @@ pub fn write_private_secret_file(path: &Path, secret: &[u8]) -> Result<(), Platf
                 }
                 // Best-effort durability of the rename itself.
                 if let Ok(dir) = File::open(parent) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "home(files): best-effort parent directory fsync after atomic rename"
+                    )]
                     let _ = dir.sync_all();
                 }
                 return Ok(());

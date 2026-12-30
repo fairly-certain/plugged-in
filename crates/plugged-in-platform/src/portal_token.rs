@@ -172,6 +172,10 @@ pub(crate) fn write_token_at(path: &Path, token: &str) -> std::io::Result<()> {
             Ok(mut file) => {
                 let res = (|| -> std::io::Result<()> {
                     file.write_all(token.as_bytes())?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "home(files): durable portal token persistence"
+                    )]
                     file.sync_all()?;
                     drop(file);
                     fs::rename(&tmp, path)?;

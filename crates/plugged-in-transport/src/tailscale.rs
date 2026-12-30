@@ -293,6 +293,10 @@ pub async fn discover_tailscale() -> Result<TailscaleStatus, TransportError> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/opt/homebrew/bin/tailscale",
     ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): bounded tailscale CLI probe with kill_on_drop(true)"
+        )]
         let run = tokio::process::Command::new(bin)
             .args(["status", "--json"])
             .kill_on_drop(true)

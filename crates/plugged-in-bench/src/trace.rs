@@ -389,6 +389,10 @@ pub fn record_live_trace(
             if remaining > 400 {
                 std::thread::sleep(Duration::from_micros(250));
             } else {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "home(sched): short benchmark trace flush spin before 250us backoff"
+                )]
                 std::thread::yield_now();
             }
         }

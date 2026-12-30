@@ -244,6 +244,7 @@ pub fn monotonic_us_to_instant(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::sync::Arc;

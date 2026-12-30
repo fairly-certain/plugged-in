@@ -458,6 +458,10 @@ mod linux {
     }
 
     fn command(program: &str, args: &[&str]) -> tokio::process::Command {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): integration test harness spawning patchbay peer subprocess"
+        )]
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd

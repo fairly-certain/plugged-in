@@ -16,6 +16,7 @@ Before modifying transport, protocol, or media code, read [the measured invarian
 - Never add `wgpu`, `winit`, or `rune` dependencies to `plugged-in-core` or `plugged-in-session` (keeps embedding into `somewhere-desktop` conflict-free).
 - Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media`).
 - Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`, `SeqWindow`, `PressedKeys`).
+- **Mechanical boundaries & contracts:** `clippy.toml` bans ambient `rand::random`/`rand::rng`, hot-path `File::sync_all`/`sync_data`, `std::thread::yield_now`, and `tokio::process::Command::new` outside marked `home(...)` sites (verified by `bash lint/planted/check.sh`). See `.offcut/contracts.toml` for canonical owners (`plugged-in-media::wire`, `plugged-in-core::clipboard::test_support`).
 
 ## Multi-Speed Media & 120 Hz Hill-Climb Invariants (Cycles 1–11)
 - **All 6 network tiers must stay green together:** Every ABR, FEC, reassembler, or TX-pacing change must keep `cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2` (`6/6` passing: Gigabit LAN 120 Hz zero-FEC, Fast WAN 55 ms burst-FEC matched `burst <= fec`, Constrained 4G/LTE 20 ms jitter `60 fps`, Near-3G `< 1.2 Mbps` actual emitted wire+FEC budget with `<= 5 s` recovery, plus the remaining matrix cases).
