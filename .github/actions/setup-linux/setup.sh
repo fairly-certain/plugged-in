@@ -71,13 +71,13 @@ fi
 
 # Install pinned ast-grep: scripts/check.sh runs scripts/ast-grep.sh, which hard-fails when CI is
 # set and ast-grep is missing. The release archive is kept in $APT_KEEP so a restored cache skips
-# the download. The musl build carries no glibc floor to satisfy.
+# the download. Use the gnu build so it runs on Ubuntu runners without ld-musl.
 if ! command -v ast-grep >/dev/null 2>&1; then
   ast_grep_ver="0.51.4"
-  ast_grep_sha="10a99323a6318be293dcbc3e4b796a51594153251e0731befe07d6242044b88a"
-  ast_grep_zip="$APT_KEEP/tools/ast-grep-${ast_grep_ver}-x86_64-unknown-linux-musl.zip"
+  ast_grep_sha="d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"
+  ast_grep_zip="$APT_KEEP/tools/ast-grep-${ast_grep_ver}-x86_64-unknown-linux-gnu.zip"
   if [[ ! -f "$ast_grep_zip" ]]; then
-    curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/${ast_grep_ver}/app-x86_64-unknown-linux-musl.zip" -o "$ast_grep_zip"
+    curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/${ast_grep_ver}/app-x86_64-unknown-linux-gnu.zip" -o "$ast_grep_zip"
   fi
   echo "${ast_grep_sha}  ${ast_grep_zip}" | sha256sum -c -
   sudo unzip -o -j "$ast_grep_zip" ast-grep -d /usr/local/bin
