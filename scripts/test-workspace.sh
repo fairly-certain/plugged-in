@@ -9,6 +9,24 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 # Override with CARGO_CMD=mbx (or CARGO=mbx) in CI; defaults to stock cargo locally.
 CARGO_CMD="${CARGO_CMD:-${CARGO:-cargo}}"
 
+fast=0
+forwarded_args=()
+for arg in "$@"; do
+  if [[ "$arg" == "--fast" ]]; then
+    fast=1
+  else
+    forwarded_args+=("$arg")
+  fi
+done
+set -- "${forwarded_args[@]+"${forwarded_args[@]}"}"
+
+# --fast only excludes the wgpu-backed bench crate and prefers nextest when available.
+# PI_TEST_GROUP exclusions and forwarded cargo arguments still apply.
+use_nextest=0
+if [[ "$fast" == "1" ]] && "$CARGO_CMD" nextest --version >/dev/null 2>&1; then
+  use_nextest=1
+fi
+
 loopbacks=(
   session_e2e::tests::session_e2e_short_synthetic_loopback_passes_scorecard
   session_e2e::tests::session_e2e_pinned_viewer_dials_host_loopback_passes_hover_and_zero_gaps
@@ -68,7 +86,15 @@ case "${PI_TEST_GROUP:-all}" in
       filters+=(--skip relay_lift_refreshes_an_unchanged_source)
     fi
     for test_name in "${loopbacks[@]}" "${seat_video[@]}" "${session_video[@]}" "${recovery_video[@]}" "${tier_video[@]}"; do filters+=(--skip "$test_name"); done
-    "$CARGO_CMD" test --workspace "$@" -- "${filters[@]}"
+    if [[ "$fast" == "1" ]]; then
+      if [[ "$use_nextest" == "1" ]]; then
+        "$CARGO_CMD" nextest run --workspace --exclude plugged-in-bench --no-tests=fail "$@" "${filters[@]}"
+      else
+        "$CARGO_CMD" test --workspace --exclude plugged-in-bench "$@" -- "${filters[@]}"
+      fi
+    else
+      "$CARGO_CMD" test --workspace "$@" -- "${filters[@]}"
+    fi
     ;;
   video)
     run_video "${#loopbacks[@]}" -p plugged-in-bench --bin plugged-in-bench "$@" -- --exact "${loopbacks[@]}"
@@ -77,6 +103,16 @@ case "${PI_TEST_GROUP:-all}" in
     run_video "${#recovery_video[@]}" -p plugged-in-session --test wave6_capped_recovery_stress "$@" -- --exact "${recovery_video[@]}"
     run_video "${#tier_video[@]}" -p plugged-in-session --test wave6_three_tier "$@" -- --exact "${tier_video[@]}"
     ;;
-  all) "$CARGO_CMD" test --workspace "$@" ;;
+  all)
+    if [[ "$fast" == "1" ]]; then
+      if [[ "$use_nextest" == "1" ]]; then
+        "$CARGO_CMD" nextest run --workspace --exclude plugged-in-bench --no-tests=fail "$@"
+      else
+        "$CARGO_CMD" test --workspace --exclude plugged-in-bench "$@"
+      fi
+    else
+      "$CARGO_CMD" test --workspace "$@"
+    fi
+    ;;
   *) echo "Unknown PI_TEST_GROUP" >&2; exit 1 ;;
 esac

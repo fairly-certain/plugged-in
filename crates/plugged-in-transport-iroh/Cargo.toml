@@ -31,9 +31,6 @@ zeroize.workspace = true
 [lints]
 workspace = true
 
-[dev-dependencies]
-plugged-in-uniffi = { path = "../plugged-in-uniffi" }
-
 [package.metadata.cargo_check_external_types]
 allowed_external_types = [
     "bytes::*",

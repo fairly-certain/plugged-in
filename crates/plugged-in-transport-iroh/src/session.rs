@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::{
-    Connection, ConnectionError, PathId, PathList, RecvStream, SendDatagramError,
+    Connection, ConnectionError, Path, PathId, PathList, RecvStream, SendDatagramError,
 };
 use iroh::{EndpointAddr, TransportAddr};
 use noq_proto::StreamAffinity;
@@ -165,6 +165,15 @@ fn path_id_tag(id: Option<PathId>) -> u64 {
             if h == 0 { u64::MAX } else { h }
         }
     }
+}
+
+/// Metrics extracted from the single selected (or first) path in one `PathList` snapshot.
+#[derive(Clone, Copy, Debug, Default)]
+struct SelectedPathMetrics {
+    rtt: Duration,
+    cwnd: u64,
+    congestion_events: u64,
+    current_mtu: u16,
 }
 
 #[derive(Debug)]
@@ -1120,6 +1129,93 @@ impl IrohSession {
         self.inner.path_gate.is_direct_allowed()
     }
 
+    /// Static route truth forced by offline or simulated direct-path-loss overrides, if active.
+    fn route_override(&self, capped: bool) -> Option<(NetworkPath, CarrierTier)> {
+        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
+            return Some((NetworkPath::Unavailable, CarrierTier::Unavailable));
+        }
+        if self
+            .inner
+            .path_gate
+            .direct_path_lost_override
+            .load(Ordering::Acquire)
+        {
+            return Some(self.relay_or_unavailable_route(capped));
+        }
+        None
+    }
+
+    /// Resolve the active media connection for route inspection, or the static route truth when
+    /// offline, simulated direct-path loss, or the direct-only lane is not active.
+    fn active_route_conn(&self, capped: bool) -> Result<Connection, (NetworkPath, CarrierTier)> {
+        if let Some(route) = self.route_override(capped) {
+            return Err(route);
+        }
+        match self.active_media_conn() {
+            Some(conn) => Ok(conn),
+            None => Err(self.relay_or_unavailable_route(capped)),
+        }
+    }
+
+    fn relay_or_unavailable_route(&self, capped: bool) -> (NetworkPath, CarrierTier) {
+        if self.inner.relay_configured {
+            (
+                NetworkPath::TailscaleDerp {
+                    region: "iroh-custom-relay".into(),
+                },
+                CarrierTier::IrohRelay {
+                    capped_recovery: capped,
+                },
+            )
+        } else {
+            (NetworkPath::Unavailable, CarrierTier::Unavailable)
+        }
+    }
+
+    /// Classify canonical route truth and extract selected-path metrics from ONE `conn.paths()`
+    /// snapshot. `stats()`, `network_path()`, and `carrier_tier()` all share this so a hot-path
+    /// poll acquires the iroh path snapshot at most once and only allocates a relay region
+    /// string when the selected path is actually relayed.
+    fn classify_path_snapshot(
+        &self,
+        paths: &PathList<'_>,
+        capped: bool,
+    ) -> (NetworkPath, CarrierTier, Option<SelectedPathMetrics>) {
+        let selected_path = paths.iter().find(Path::is_selected);
+        let (network_path, carrier_tier) = match selected_path.as_ref().map(Path::remote_addr) {
+            Some(TransportAddr::Ip(sock)) => {
+                let network_path = if PathKind::classify_ip(sock.ip()) == PathKind::Tailscale {
+                    NetworkPath::TailscaleDirect
+                } else {
+                    NetworkPath::DirectLan
+                };
+                (network_path, CarrierTier::IrohDirect)
+            }
+            Some(TransportAddr::Relay(url)) => (
+                NetworkPath::TailscaleDerp {
+                    region: format!("iroh-relay:{url}"),
+                },
+                CarrierTier::IrohRelay {
+                    capped_recovery: capped,
+                },
+            ),
+            Some(_) => (NetworkPath::Idle, CarrierTier::Idle),
+            None if paths.is_empty() => (NetworkPath::Unavailable, CarrierTier::Unavailable),
+            None => (NetworkPath::Idle, CarrierTier::Idle),
+        };
+        let metrics_path = selected_path.or_else(|| paths.iter().next());
+        let metrics = metrics_path.map(|path| {
+            let stats = path.stats();
+            SelectedPathMetrics {
+                rtt: stats.rtt,
+                cwnd: stats.cwnd,
+                congestion_events: stats.congestion_events,
+                current_mtu: stats.current_mtu,
+            }
+        });
+        (network_path, carrier_tier, metrics)
+    }
+
     /// Companion [`CarrierTier`] for this sovereign `iroh` leg:
     /// - [`CarrierTier::IrohDirect`] while a direct (hole-punched) UDP IP path is selected;
     /// - [`CarrierTier::IrohRelay`] while traffic flows through the sovereign `iroh-relay`
@@ -1129,53 +1225,12 @@ impl IrohSession {
     #[must_use]
     pub fn carrier_tier(&self) -> CarrierTier {
         let capped = self.inner.media_relay_policy.is_capped_recovery();
-        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
-            return CarrierTier::Unavailable;
-        }
-        if self
-            .inner
-            .path_gate
-            .direct_path_lost_override
-            .load(Ordering::Acquire)
-        {
-            return if self.inner.relay_configured {
-                CarrierTier::IrohRelay {
-                    capped_recovery: capped,
-                }
-            } else {
-                CarrierTier::Unavailable
-            };
-        }
-        let active_conn = if self.inner.direct_lane_required {
-            match self.active_media_conn() {
-                Some(conn) => conn,
-                None => {
-                    return if self.inner.relay_configured {
-                        CarrierTier::IrohRelay {
-                            capped_recovery: capped,
-                        }
-                    } else {
-                        CarrierTier::Unavailable
-                    };
-                }
+        match self.active_route_conn(capped) {
+            Ok(conn) => {
+                let paths = conn.paths();
+                self.classify_path_snapshot(&paths, capped).1
             }
-        } else {
-            self.inner.conn.clone()
-        };
-
-        let paths = active_conn.paths();
-        match paths
-            .iter()
-            .find(|p| p.is_selected())
-            .map(|p| p.remote_addr().clone())
-        {
-            Some(TransportAddr::Ip(_)) => CarrierTier::IrohDirect,
-            Some(TransportAddr::Relay(_)) => CarrierTier::IrohRelay {
-                capped_recovery: capped,
-            },
-            Some(_) => CarrierTier::Idle,
-            None if paths.is_empty() => CarrierTier::Unavailable,
-            None => CarrierTier::Idle,
+            Err((_, carrier_tier)) => carrier_tier,
         }
     }
 
@@ -1653,24 +1708,30 @@ impl TransportSession for IrohSession {
     }
 
     fn stats(&self) -> TransportStats {
+        let capped = self.inner.media_relay_policy.is_capped_recovery();
         let Some(conn) = self.active_media_conn() else {
+            let (network_path, carrier_tier) = self
+                .route_override(capped)
+                .unwrap_or_else(|| self.relay_or_unavailable_route(capped));
             return TransportStats {
                 path: TransportPathStats::default(),
                 udp_tx: TransportUdpStats::default(),
                 udp_rx: TransportUdpStats::default(),
-                network_path: self.network_path(),
-                carrier_tier: self.carrier_tier(),
+                network_path,
+                carrier_tier,
             };
         };
         let raw = conn.stats();
+        // Single `conn.paths()` snapshot drives path metrics AND both route classifiers.
         let paths = conn.paths();
-        let selected_path = paths
-            .iter()
-            .find(|p| p.is_selected())
-            .or_else(|| paths.iter().next())
-            .map(|p| p.stats());
+        let (mut network_path, mut carrier_tier, metrics) =
+            self.classify_path_snapshot(&paths, capped);
+        if let Some((override_path, override_tier)) = self.route_override(capped) {
+            network_path = override_path;
+            carrier_tier = override_tier;
+        }
 
-        let path_stats = match selected_path {
+        let path_stats = match metrics {
             Some(ps) => TransportPathStats {
                 rtt: ps.rtt,
                 cwnd: ps.cwnd,
@@ -1698,66 +1759,19 @@ impl TransportSession for IrohSession {
                 datagrams: raw.udp_rx.datagrams,
                 bytes: raw.udp_rx.bytes,
             },
-            network_path: self.network_path(),
-            carrier_tier: self.carrier_tier(),
+            network_path,
+            carrier_tier,
         }
     }
 
     fn network_path(&self) -> NetworkPath {
-        if self.inner.path_gate.mobile_offline.load(Ordering::Acquire) {
-            return NetworkPath::Unavailable;
-        }
-        if self
-            .inner
-            .path_gate
-            .direct_path_lost_override
-            .load(Ordering::Acquire)
-        {
-            return if self.inner.relay_configured {
-                NetworkPath::TailscaleDerp {
-                    region: "iroh-custom-relay".into(),
-                }
-            } else {
-                NetworkPath::Unavailable
-            };
-        }
-
-        let active_conn = if self.inner.direct_lane_required {
-            match self.active_media_conn() {
-                Some(conn) => conn,
-                None => {
-                    return if self.inner.relay_configured {
-                        NetworkPath::TailscaleDerp {
-                            region: "iroh-custom-relay".into(),
-                        }
-                    } else {
-                        NetworkPath::Unavailable
-                    };
-                }
+        let capped = self.inner.media_relay_policy.is_capped_recovery();
+        match self.active_route_conn(capped) {
+            Ok(conn) => {
+                let paths = conn.paths();
+                self.classify_path_snapshot(&paths, capped).0
             }
-        } else {
-            self.inner.conn.clone()
-        };
-
-        let paths = active_conn.paths();
-        if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
-            match selected.remote_addr() {
-                TransportAddr::Ip(sock) => {
-                    if PathKind::classify_ip(sock.ip()) == PathKind::Tailscale {
-                        NetworkPath::TailscaleDirect
-                    } else {
-                        NetworkPath::DirectLan
-                    }
-                }
-                TransportAddr::Relay(url) => NetworkPath::TailscaleDerp {
-                    region: format!("iroh-relay:{url}"),
-                },
-                _ => NetworkPath::Idle,
-            }
-        } else if paths.is_empty() {
-            NetworkPath::Unavailable
-        } else {
-            NetworkPath::Idle
+            Err((network_path, _)) => network_path,
         }
     }
 

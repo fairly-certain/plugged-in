@@ -8,13 +8,17 @@ cd "$ROOT_DIR"
 # Split into words so multi-word values like "cargo +ohm" execute cleanly.
 read -r -a CARGO_CMD_ARGS <<< "${CARGO_CMD:-${CARGO:-cargo}}"
 
+FAST=0
+if [[ "${1:-}" == "--fast" ]]; then
+  FAST=1
+fi
+
 echo "==> [1/7] Architecture, clean-room & safety invariants"
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-protocol/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-core/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-session/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport-iroh/src/lib.rs
-grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-uniffi/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat-client/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-agent/src/main.rs
@@ -39,8 +43,8 @@ if cargo tree -p plugged-in-session --no-default-features --edges normal | grep 
   echo "FAIL: plugged-in-session --no-default-features must not depend on iroh (iroh-wan opt-out)" >&2
   exit 1
 fi
-if cargo tree -p plugged-in-transport -p plugged-in-core -p plugged-in-wgpu -p plugged-in-uniffi --edges normal | grep -Eq '\biroh v'; then
-  echo "FAIL: default desktop/core/transport/uniffi crates must never depend on iroh" >&2
+if cargo tree -p plugged-in-transport -p plugged-in-core -p plugged-in-wgpu --edges normal | grep -Eq '\biroh v'; then
+  echo "FAIL: default desktop/core/transport crates must never depend on iroh" >&2
   exit 1
 fi
 # Ensure no non-test code in crates/ uses `seq = 0` for ReleaseAll or skips epoch fencing
@@ -569,6 +573,29 @@ fi
 echo "==> [2b/7] Formatting (cargo fmt --check)"
 cargo fmt --all -- --check
 
+if [[ "$FAST" == "1" ]]; then
+  if [[ "${CI:-}" == "1" || "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
+    "${CARGO_CMD_ARGS[@]}" clippy --workspace --all-targets --all-features -- -D warnings
+
+    echo "==> [4/7] Fast unit & integration tests (all features + explicit 6-test matrix guard)"
+    bash scripts/test-workspace.sh --fast --all-features
+    phase6_log="$(mktemp "${TMPDIR:-/tmp}/plugged-in-phase6-check.XXXXXX.log")"
+    trap 'rm -f "$phase6_log"' EXIT
+    "${CARGO_CMD_ARGS[@]}" test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2 | tee "$phase6_log"
+    grep -F "test result: ok. 6 passed; 0 failed;" "$phase6_log"
+    rm -f "$phase6_log"
+  else
+    echo "==> [3/7] Clippy (workspace excluding plugged-in-bench, all targets, -D warnings)"
+    "${CARGO_CMD_ARGS[@]}" clippy --workspace --exclude plugged-in-bench --all-targets -- -D warnings
+
+    echo "==> [4/7] Fast unit tests (workspace excluding plugged-in-bench)"
+    bash scripts/test-workspace.sh --fast
+  fi
+  echo "Fast check complete."
+  exit 0
+fi
+
 echo "==> [3/7] Clippy (all targets, all features, -D warnings)"
 "${CARGO_CMD_ARGS[@]}" clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -580,20 +607,15 @@ trap 'rm -f "$phase6_log"' EXIT
 grep -F "test result: ok. 6 passed; 0 failed;" "$phase6_log"
 rm -f "$phase6_log"
 
-if [[ "${1:-}" == "--fast" ]]; then
-  echo "Fast check complete."
-  exit 0
-fi
-
 DIST_CARGO_ENV=(env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR)
 
 echo "==> [5/7] Tier-1 + Realistic Workload Regression Suite"
-"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- suite
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --profile fast -p plugged-in-bench -- suite
 
 echo "==> [6/7] OPTv4 Network Diagnosis Gate"
-"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- diagnose
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --profile fast -p plugged-in-bench -- diagnose
 
 echo "==> [7/7] Domain-Randomized 4-Axis Fuzz Netem Gate (20 seeds)"
-"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --release -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
+"${DIST_CARGO_ENV[@]}" "${CARGO_CMD_ARGS[@]}" run --profile fast -p plugged-in-bench -- fuzz-netem --seeds 20 --duration-s 10 --gate
 
 echo "ALL CHECKS PASSED."

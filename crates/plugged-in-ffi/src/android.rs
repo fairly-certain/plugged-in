@@ -2137,13 +2137,27 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
         return 0;
     }
     let cam_slot = &mut *cam;
-    // SAFETY: Lengths were validated against `layout.y_min_len`. Abort immediately on JNI
-    // exception before issuing a second JNI call for the UV plane.
-    if !unsafe { copy_jbyte_array_prefix(env, y, layout.y_min_len, &mut cam_slot.scratch_y) } {
+    // Copy full `stride * rows` when the Java array provides it so `push_nv12` can pass the
+    // scratch slice straight through with zero repacking; otherwise copy the validated minimum
+    // strided length and let `push_nv12` pack it.
+    let h = layout.height as usize;
+    let y_copy_len = layout
+        .y_stride
+        .checked_mul(h)
+        .filter(|&full| full <= y_len)
+        .unwrap_or(layout.y_min_len);
+    let uv_copy_len = layout
+        .uv_stride
+        .checked_mul(h / 2)
+        .filter(|&full| full <= uv_len)
+        .unwrap_or(layout.uv_min_len);
+    // SAFETY: `y_copy_len <= y_len` and lengths were validated against `layout.y_min_len`.
+    // Abort immediately on JNI exception before issuing a second JNI call for the UV plane.
+    if !unsafe { copy_jbyte_array_prefix(env, y, y_copy_len, &mut cam_slot.scratch_y) } {
         return 0;
     }
-    // SAFETY: Lengths were validated against `layout.uv_min_len`.
-    if !unsafe { copy_jbyte_array_prefix(env, uv, layout.uv_min_len, &mut cam_slot.scratch_uv) } {
+    // SAFETY: `uv_copy_len <= uv_len` and lengths were validated against `layout.uv_min_len`.
+    if !unsafe { copy_jbyte_array_prefix(env, uv, uv_copy_len, &mut cam_slot.scratch_uv) } {
         return 0;
     }
     JBoolean::from(cam_slot.runtime.push_nv12(
@@ -2184,6 +2198,9 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     let (Ok(y_len), Ok(uv_len)) = (usize::try_from(y_len), usize::try_from(uv_len)) else {
         return 0;
     };
+    if y_len > isize::MAX as usize || uv_len > isize::MAX as usize {
+        return 0;
+    }
     // SAFETY: `env`, `y_buf`, and `uv_buf` are valid JNI arguments on this thread.
     let (Some((y_ptr, y_cap)), Some((uv_ptr, uv_cap))) =
         (unsafe { jdirect_buffer_parts(env, y_buf) }, unsafe {
@@ -2218,12 +2235,13 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     if !cam.runtime.is_push_eligible(layout.facing) {
         return 0;
     }
-    // SAFETY: `y_ptr` is non-null, `y_cap >= y_len`, and `validate_camera_nv12_ffi` verified
-    // `y_len >= layout.y_min_len <= isize::MAX`.
-    let y_slice = unsafe { std::slice::from_raw_parts(y_ptr, layout.y_min_len) };
-    // SAFETY: `uv_ptr` is non-null, `uv_cap >= uv_len`, and `validate_camera_nv12_ffi` verified
-    // `uv_len >= layout.uv_min_len <= isize::MAX`.
-    let uv_slice = unsafe { std::slice::from_raw_parts(uv_ptr, layout.uv_min_len) };
+    // SAFETY: `y_ptr` is non-null, `y_cap >= y_len`, `y_len <= isize::MAX`, and
+    // `validate_camera_nv12_ffi` verified `y_len >= layout.y_min_len`. Passing the full validated
+    // length lets `push_nv12` take its zero-copy full-stride path when available.
+    let y_slice = unsafe { std::slice::from_raw_parts(y_ptr, y_len) };
+    // SAFETY: `uv_ptr` is non-null, `uv_cap >= uv_len`, `uv_len <= isize::MAX`, and
+    // `validate_camera_nv12_ffi` verified `uv_len >= layout.uv_min_len`.
+    let uv_slice = unsafe { std::slice::from_raw_parts(uv_ptr, uv_len) };
     JBoolean::from(
         cam.runtime
             .push_nv12(y_slice, uv_slice, layout, capture_ts_us as u64),

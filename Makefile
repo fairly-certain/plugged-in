@@ -1,6 +1,9 @@
 # Plugged-In core workspace.
 
-.PHONY: check fmt clippy test codesign hooks
+SHELL := /usr/bin/env bash
+.SHELLFLAGS := -euo pipefail -c
+
+.PHONY: check check-full fmt clippy test bench-build codesign hooks
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -11,7 +14,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, codesign/hooks, and mixed
 # invocations containing any non-dev goal are left untouched.
-OHM_DEV_GOALS := check fmt clippy test
+OHM_DEV_GOALS := check check-full fmt clippy test bench-build
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -32,6 +35,9 @@ endif
 check:
 	CARGO="$(CARGO)" bash scripts/check.sh --fast
 
+check-full:
+	CARGO="$(CARGO)" bash scripts/check.sh
+
 fmt:
 	$(CARGO) fmt --all -- --check
 
@@ -40,6 +46,9 @@ clippy:
 
 test:
 	CARGO="$(CARGO)" bash scripts/test-workspace.sh --all-features
+
+bench-build:
+	$(DIST_CARGO_ENV) $(CARGO) build --profile fast -p plugged-in-bench --bin plugged-in-bench
 
 codesign:
 	python3 scripts/check-macos-codesign-contract.py

@@ -698,15 +698,58 @@ impl<E: CameraFrameEncoder> MobileCameraRuntime<E> {
         };
         let w = layout.width as usize;
         let h = layout.height as usize;
-        pack_strided_plane(y, w, h, layout.y_stride, &mut self.y_buf);
-        pack_strided_plane(uv, w, h / 2, layout.uv_stride, &mut self.uv_buf);
+        // Fail closed on malformed layouts instead of letting plane packing panic.
+        if layout.width < 2
+            || layout.height < 2
+            || !layout.width.is_multiple_of(2)
+            || !layout.height.is_multiple_of(2)
+        {
+            return false;
+        }
+        let (Some(y_min_len), Some(uv_min_len)) = (
+            min_strided_plane_len(layout.y_stride, w, h),
+            min_strided_plane_len(layout.uv_stride, w, h / 2),
+        ) else {
+            return false;
+        };
+        if y.len() < y_min_len || uv.len() < uv_min_len {
+            return false;
+        }
+        // Zero-copy fast path: when the borrowed planes already satisfy the encoder's
+        // full-stride geometry (`stride * rows`), submit them directly with their real strides
+        // instead of repacking into tightly packed scratch buffers.
+        let y_plane: &[u8];
+        let uv_plane: &[u8];
+        let y_stride_out: usize;
+        let uv_stride_out: usize;
+        match (
+            layout.y_stride.checked_mul(h),
+            layout.uv_stride.checked_mul(h / 2),
+        ) {
+            (Some(y_full_len), Some(uv_full_len))
+                if y.len() >= y_full_len && uv.len() >= uv_full_len =>
+            {
+                y_plane = &y[..y_full_len];
+                uv_plane = &uv[..uv_full_len];
+                y_stride_out = layout.y_stride;
+                uv_stride_out = layout.uv_stride;
+            }
+            _ => {
+                pack_strided_plane(y, w, h, layout.y_stride, &mut self.y_buf);
+                pack_strided_plane(uv, w, h / 2, layout.uv_stride, &mut self.uv_buf);
+                y_plane = &self.y_buf;
+                uv_plane = &self.uv_buf;
+                y_stride_out = w;
+                uv_stride_out = w;
+            }
+        }
         match self.ctrl.submit_nv12_frame(
-            &self.y_buf,
-            &self.uv_buf,
+            y_plane,
+            uv_plane,
             layout.width,
             layout.height,
-            w,
-            w,
+            y_stride_out,
+            uv_stride_out,
             layout.facing,
             layout.rotation,
             capture_instant,
@@ -1769,6 +1812,7 @@ mod tests {
         use plugged_in_session::camera::{
             CameraGrant, CameraTrack, TAG_UCF1, TAG_UCP1, TAG_UCQ1, TAG_UCX1, desktop_camera_track,
         };
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         /// Minimal valid Annex-B SPS + PPS + IDR payload accepted by `ViewerCameraController`.
@@ -1822,10 +1866,21 @@ mod tests {
             out
         }
 
+        #[derive(Clone, Copy, Debug)]
+        struct ObservedEncode {
+            y_ptr: usize,
+            y_len: usize,
+            y_stride: usize,
+            uv_ptr: usize,
+            uv_len: usize,
+            uv_stride: usize,
+        }
+
         struct MockEnc {
             alive: Arc<AtomicBool>,
             reset_calls: Arc<AtomicUsize>,
             encoded_frames: Arc<AtomicUsize>,
+            observed: Arc<Mutex<Vec<ObservedEncode>>>,
         }
 
         impl Drop for MockEnc {
@@ -1837,16 +1892,27 @@ mod tests {
         impl CameraFrameEncoder for MockEnc {
             fn encode_nv12(
                 &mut self,
-                _y: &[u8],
-                _uv: &[u8],
+                y: &[u8],
+                uv: &[u8],
                 width: u32,
                 height: u32,
-                _y_stride: usize,
-                _uv_stride: usize,
+                y_stride: usize,
+                uv_stride: usize,
                 capture_ts_us: u64,
                 _force_keyframe: bool,
             ) -> Result<Option<CameraEncodedFrame>, String> {
                 self.encoded_frames.fetch_add(1, Ordering::AcqRel);
+                self.observed
+                    .lock()
+                    .expect("observed lock")
+                    .push(ObservedEncode {
+                        y_ptr: y.as_ptr() as usize,
+                        y_len: y.len(),
+                        y_stride,
+                        uv_ptr: uv.as_ptr() as usize,
+                        uv_len: uv.len(),
+                        uv_stride,
+                    });
                 Ok(Some(CameraEncodedFrame {
                     data: fake_idr_access_unit(),
                     sps_pps: Vec::new(),
@@ -1871,6 +1937,7 @@ mod tests {
             alive: Arc<AtomicBool>,
             reset_calls: Arc<AtomicUsize>,
             encoded_frames: Arc<AtomicUsize>,
+            observed: Arc<Mutex<Vec<ObservedEncode>>>,
             created: Arc<AtomicUsize>,
             y: Vec<u8>,
             uv: Vec<u8>,
@@ -1882,11 +1949,13 @@ mod tests {
                 let reset_calls = Arc::new(AtomicUsize::new(0));
                 let encoded_frames = Arc::new(AtomicUsize::new(0));
                 let created = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::new(Mutex::new(Vec::new()));
 
                 let a = Arc::clone(&alive);
                 let r = Arc::clone(&reset_calls);
                 let e = Arc::clone(&encoded_frames);
                 let c = Arc::clone(&created);
+                let o = Arc::clone(&observed);
 
                 let track = desktop_camera_track(&[seed; 32]);
                 let (source, grant) = CameraSource::pending(track);
@@ -1899,6 +1968,7 @@ mod tests {
                             alive: Arc::clone(&a),
                             reset_calls: Arc::clone(&r),
                             encoded_frames: Arc::clone(&e),
+                            observed: Arc::clone(&o),
                         })
                     }),
                 );
@@ -1909,6 +1979,7 @@ mod tests {
                     alive,
                     reset_calls,
                     encoded_frames,
+                    observed,
                     created,
                     y: vec![16u8; 64 * 64],
                     uv: vec![128u8; 64 * 32],
@@ -2255,6 +2326,95 @@ mod tests {
             assert!(!revoke_rig.runtime.is_encoder_allocated());
             assert_eq!(revoke_rig.reset_calls.load(Ordering::Acquire), 0);
             revoke_rig.runtime.revoke_and_drop();
+        }
+
+        #[test]
+        fn push_nv12_zero_copy_passes_borrowed_strided_planes_through() {
+            let mut rig = TestRig::new(88);
+            assert!(rig.runtime.set_enabled(true));
+            assert!(rig.grant.handle_control(
+                &build_ucq1(rig.track, 1, CameraFacing::Front, 0),
+                Instant::now(),
+                true,
+            ));
+            assert_eq!(rig.runtime.state_code(), CAMERA_STATE_LIVE);
+            std::thread::sleep(Duration::from_millis(2));
+
+            let width = 64i32;
+            let height = 64i32;
+            let y_stride = 80usize;
+            let uv_stride = 80usize;
+            let y: Vec<u8> = (0..y_stride * height as usize)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let uv: Vec<u8> = (0..uv_stride * (height as usize / 2))
+                .map(|i| (i % 241) as u8)
+                .collect();
+            let facing_code = i32::from(camera_facing_code(CameraFacing::Front));
+            let layout = validate_camera_nv12_ffi(
+                width,
+                height,
+                y_stride as i32,
+                uv_stride as i32,
+                y.len(),
+                uv.len(),
+                facing_code,
+                0,
+            )
+            .expect("layout");
+            assert!(rig.runtime.push_nv12(&y, &uv, layout, now_monotonic_us()));
+            {
+                let obs = rig.observed.lock().expect("observed lock");
+                assert_eq!(obs.len(), 1);
+                let o = obs[0];
+                assert_eq!(o.y_stride, y_stride);
+                assert_eq!(o.uv_stride, uv_stride);
+                assert_eq!(o.y_len, y.len());
+                assert_eq!(o.uv_len, uv.len());
+                assert_eq!(
+                    o.y_ptr,
+                    y.as_ptr() as usize,
+                    "zero-copy must pass the borrowed Y plane"
+                );
+                assert_eq!(
+                    o.uv_ptr,
+                    uv.as_ptr() as usize,
+                    "zero-copy must pass the borrowed UV plane"
+                );
+            }
+
+            // Trimmed-tail planes (only minimum strided length) still pack safely.
+            let y_min = y_stride * (height as usize - 1) + width as usize;
+            let uv_min = uv_stride * (height as usize / 2 - 1) + width as usize;
+            let y_trim = &y[..y_min];
+            let uv_trim = &uv[..uv_min];
+            let trim_layout = validate_camera_nv12_ffi(
+                width,
+                height,
+                y_stride as i32,
+                uv_stride as i32,
+                y_trim.len(),
+                uv_trim.len(),
+                facing_code,
+                0,
+            )
+            .expect("trim layout");
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(
+                rig.runtime
+                    .push_nv12(y_trim, uv_trim, trim_layout, now_monotonic_us())
+            );
+            {
+                let obs = rig.observed.lock().expect("observed lock");
+                assert_eq!(obs.len(), 2);
+                let o = obs[1];
+                assert_eq!(o.y_stride, width as usize);
+                assert_eq!(o.uv_stride, width as usize);
+                assert_eq!(o.y_len, width as usize * height as usize);
+                assert_eq!(o.uv_len, width as usize * (height as usize / 2));
+                assert_ne!(o.y_ptr, y_trim.as_ptr() as usize);
+            }
+            rig.runtime.revoke_and_drop();
         }
 
         #[test]

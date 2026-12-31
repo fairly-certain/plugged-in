@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use plugged_in_protocol::{
-    ControlMessage, InputEvent, InputKind, MobileNetworkAction, MobileNetworkKind, NetworkPath,
+    ControlMessage, InputEvent, InputKind, MobileNetworkAction, MobileNetworkBridge,
+    MobileNetworkKind, NetworkPath,
 };
 use plugged_in_transport::{
     BulkYieldPolicy, PathKind, PerPathBulkYielder, SessionRole, TransportEndpoint, TransportError,
@@ -25,7 +26,6 @@ use plugged_in_transport_iroh::{
     IrohEndpointConfig, IrohRelayConfig, MediaDatagramOutcome, MediaRelayPolicy,
     build_pq_crypto_provider, validate_sovereign_relay_url_str,
 };
-use plugged_in_uniffi::MobileNetworkBridge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -864,7 +864,7 @@ async fn exit_gate_4_tls12_pre_grant_rejection_and_mobile_rebind_recovery() {
     )
     .expect("dual session for mobile recovery");
 
-    // Drive UniFFI MobileNetworkBridge alongside IrohDualRig::on_mobile_network_change.
+    // Drive MobileNetworkBridge alongside IrohDualRig::on_mobile_network_change.
     let bridge = MobileNetworkBridge::with_debounce_ms(MobileNetworkKind::Wifi, 15);
     let b_off = bridge.on_android_network_lost();
     assert_eq!(b_off.action, MobileNetworkAction::SuspendMedia);

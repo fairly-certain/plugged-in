@@ -66,7 +66,7 @@ pub use key_translator::{
     KeyAction, KeyTranslator, KeyboardProfile, TranslatedKeys, TranslatedKeysIter,
 };
 pub use mobile::{
-    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkKind,
+    DEFAULT_MOBILE_REBIND_DEBOUNCE_MS, MobileNetworkAction, MobileNetworkBridge, MobileNetworkKind,
     MobileNetworkStateMachine, MobileNetworkTransition,
 };
 pub use permissions::{PermissionEntry, PermissionKind, PermissionReport, PermissionStatus};

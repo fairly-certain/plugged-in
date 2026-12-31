@@ -624,16 +624,17 @@ pub fn decode_pifs_stream_header(header: &[u8]) -> Result<u8, PifsCodecError> {
 /// [`PIFS_MAX_FRAME_BYTES`] and all message safety invariants.
 pub fn encode_pifs_frame(msg: &PifsMessage) -> Result<Vec<u8>, PifsCodecError> {
     msg.validate()?;
-    let payload = postcard::to_allocvec(msg)?;
-    if payload.len() > PIFS_MAX_FRAME_BYTES {
+    let mut out = Vec::with_capacity(PIFS_LENGTH_PREFIX_LEN + 256);
+    out.extend_from_slice(&[0u8; PIFS_LENGTH_PREFIX_LEN]);
+    out = postcard::to_extend(msg, out)?;
+    let payload_len = out.len() - PIFS_LENGTH_PREFIX_LEN;
+    if payload_len > PIFS_MAX_FRAME_BYTES {
         return Err(PifsCodecError::FrameTooLarge {
-            len: payload.len(),
+            len: payload_len,
             max: PIFS_MAX_FRAME_BYTES,
         });
     }
-    let mut out = Vec::with_capacity(PIFS_LENGTH_PREFIX_LEN + payload.len());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
+    out[..PIFS_LENGTH_PREFIX_LEN].copy_from_slice(&(payload_len as u32).to_le_bytes());
     Ok(out)
 }
 
@@ -935,6 +936,17 @@ mod tests {
 
         for msg in messages {
             let encoded = encode_pifs_frame(&msg).expect("encode");
+            let payload = postcard::to_allocvec(&msg).expect("postcard reference encode");
+            assert_eq!(
+                &encoded[..PIFS_LENGTH_PREFIX_LEN],
+                &(payload.len() as u32).to_le_bytes(),
+                "length prefix must match payload length"
+            );
+            assert_eq!(
+                &encoded[PIFS_LENGTH_PREFIX_LEN..],
+                payload.as_slice(),
+                "wire payload must match postcard encoding"
+            );
             let decoded = decode_pifs_frame(&encoded).expect("decode");
             assert_eq!(decoded, msg);
         }

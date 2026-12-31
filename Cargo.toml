@@ -13,7 +13,6 @@ members = [
     "crates/plugged-in-agent",
     "crates/plugged-in-wgpu",
     "crates/plugged-in-ffi",
-    "crates/plugged-in-uniffi",
     "crates/plugged-in-bench",
 ]
 

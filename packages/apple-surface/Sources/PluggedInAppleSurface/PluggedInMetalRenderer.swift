@@ -507,6 +507,17 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
     private var cachedTileVertexBuffer: MTLBuffer?
     private var cachedTileVertexVersion: UInt64 = 0
     private var cachedTileVertexCount = 0
+
+    /// Bounded descriptor reuse keyed only by pixel format and dimensions. Never keyed by
+    /// `IOSurfaceID`: surfaces can be recycled after deallocation, so texture caching must stay
+    /// tied to the live `UseCountedIOSurface` retained alongside each `MTLTexture`.
+    private struct TextureDescriptorKey: Equatable {
+        let pixelFormat: UInt
+        let width: Int
+        let height: Int
+    }
+    private var cachedYTextureDescriptor: (key: TextureDescriptorKey, descriptor: MTLTextureDescriptor)?
+    private var cachedUVTextureDescriptor: (key: TextureDescriptorKey, descriptor: MTLTextureDescriptor)?
     private var staticRedrawPending = false
     private var drainScheduled = false
     private var currentVideoSize: CGSize = .zero
@@ -1678,6 +1689,31 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
         }
     }
 
+    private static func cachedTextureDescriptor(
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        cache: inout (key: TextureDescriptorKey, descriptor: MTLTextureDescriptor)?
+    ) -> MTLTextureDescriptor {
+        let key = TextureDescriptorKey(
+            pixelFormat: pixelFormat.rawValue,
+            width: width,
+            height: height
+        )
+        if let cached = cache, cached.key == key {
+            return cached.descriptor
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = .shaderRead
+        cache = (key, descriptor)
+        return descriptor
+    }
+
     private func bindTextures(
         surface: UseCountedIOSurface,
         width: Int,
@@ -1733,21 +1769,18 @@ final class PluggedInMetalRenderer: @unchecked Sendable {
             colorParams = SIMD4<Float>(0.0, 1.0, 128.0 / 255.0, 1.0)
         }
 
-        let yDesc = MTLTextureDescriptor.texture2DDescriptor(
+        let yDesc = Self.cachedTextureDescriptor(
             pixelFormat: is10Bit ? .r16Unorm : .r8Unorm,
             width: width,
             height: height,
-            mipmapped: false
+            cache: &cachedYTextureDescriptor
         )
-        yDesc.usage = .shaderRead
-
-        let uvDesc = MTLTextureDescriptor.texture2DDescriptor(
+        let uvDesc = Self.cachedTextureDescriptor(
             pixelFormat: is10Bit ? .rg16Unorm : .rg8Unorm,
             width: max(1, width / uvWidthDiv),
             height: max(1, height / uvHeightDiv),
-            mipmapped: false
+            cache: &cachedUVTextureDescriptor
         )
-        uvDesc.usage = .shaderRead
 
         guard let yTex = device.makeTexture(descriptor: yDesc, iosurface: surface.surface, plane: 0),
               let uvTex = device.makeTexture(descriptor: uvDesc, iosurface: surface.surface, plane: 1)

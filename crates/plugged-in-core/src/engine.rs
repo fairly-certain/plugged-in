@@ -1738,6 +1738,8 @@ async fn run_receiver_loop(
                                             applied_x,
                                             applied_y,
                                         );
+                                        // 2x UDP loss redundancy: same-seq datagram sent twice before the
+                                        // reliable stream backup; receiver commit_leave is epoch-idempotent.
                                         let _ = session.send_input_datagram(&leave_ev);
                                         let _ = session.send_input_datagram(&leave_ev);
                                         let _ = ctrl_tx

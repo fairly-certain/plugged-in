@@ -2789,7 +2789,6 @@ dependencies = [
  "noq-proto",
  "plugged-in-protocol",
  "plugged-in-transport",
- "plugged-in-uniffi",
  "postcard",
  "rand 0.9.5",
  "rustls",
@@ -2800,13 +2799,6 @@ dependencies = [
  "tokio",
  "url",
  "zeroize",
-]
-
-[[package]]
-name = "plugged-in-uniffi"
-version = "0.2.0"
-dependencies = [
- "plugged-in-protocol",
 ]
 
 [[package]]
