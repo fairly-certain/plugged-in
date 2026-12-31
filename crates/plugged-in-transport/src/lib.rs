@@ -2,6 +2,8 @@
 //! - `bulk`: Strictly per-session adaptive bulk chunking & yield pacing (`PerPathBulkYielder`)
 //! - `traits`: Carrier-agnostic `TransportSession` / `TransportEndpoint` traits & `TransportStats`
 //! - `identity`: Native `ML-DSA-65` RFC 7250 Raw Public Key `DeviceIdentity` + `IdentityStore`
+//! - `quic_tuning`: Canonical QUIC tuning constants shared by `quinn` and `iroh`
+//! - `clipboard_header`: Canonical bulk clipboard stream header codec shared by both transports
 //! - `quic`: Real `quinn` QUIC (TLS 1.3 RPK, BBR, RFC 9221 datagrams, 1232/1452 MTU, `rebind()`)
 //! - `tailscale`: Tailscale LocalAPI + CLI peer discovery & canonical 6-state `NetworkPath` truth
 //! - `sim`: Zero-allocation deterministic in-memory fault-injection simulator & `SimSession`
@@ -24,10 +26,12 @@ use quinn_udp as _;
 
 pub mod bulk;
 pub mod candidates;
+pub mod clipboard_header;
 pub mod identity;
 pub mod lifecycle;
 pub mod pifs;
 pub mod quic;
+pub mod quic_tuning;
 pub mod sim;
 pub mod tailscale;
 pub mod traits;

@@ -8,9 +8,9 @@
 //! - Exclusive (`O_CREAT | O_EXCL`) unique `0o600` temp file + `sync_all` + atomic rename.
 //! - Symlink and foreign-owner rejection on read, write, and removal.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,27 +59,20 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
             "refusing to use shared system directory for portal tokens",
         ));
     }
-    if !dir.exists() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "portal token state path is not a regular directory",
-        ));
-    }
-    let euid = current_euid();
-    if meta.uid() != euid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "portal token state directory is not owned by the current user",
-        ));
-    }
-    if (meta.mode() & 0o777) != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    crate::traits::ensure_private_dir(dir, "portal token state").map_err(|err| match err {
+        crate::traits::PlatformError::Io(e) => e,
+        crate::traits::PlatformError::PermissionDenied(_) => match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "portal token state path is not a regular directory",
+            ),
+            _ => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "portal token state directory is not owned by the current user",
+            ),
+        },
+        crate::traits::PlatformError::Unavailable(msg) => std::io::Error::other(msg),
+    })
 }
 
 /// Read a non-empty persisted portal token if present, opening once with `O_NOFOLLOW`
@@ -271,7 +264,7 @@ mod tests {
     }
 
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn unique_test_dir(label: &str) -> PathBuf {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);

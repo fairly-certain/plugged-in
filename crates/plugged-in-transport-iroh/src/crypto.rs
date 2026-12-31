@@ -2,10 +2,17 @@
 //! tuning (`Bbr3Config`, `VO`/`VI` datagram queues), and constant-time comparisons.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use iroh::endpoint::{AckFrequencyConfig, MtuDiscoveryConfig, QuicTransportConfig, VarInt};
 use noq_proto::congestion::Bbr3Config;
+use plugged_in_transport::quic_tuning::{
+    DIRECT_LAN_MAX_MTU, INITIAL_MTU, INPUT_ACK_ELICITING_THRESHOLD, INPUT_ACK_MAX_DELAY,
+    INPUT_ACK_REORDERING_THRESHOLD, INPUT_KEEP_ALIVE_INTERVAL, INPUT_MAX_IDLE_TIMEOUT,
+    INPUT_SEND_BUF, MEDIA_ACK_ELICITING_THRESHOLD, MEDIA_ACK_MAX_DELAY,
+    MEDIA_ACK_REORDERING_THRESHOLD, MEDIA_KEEP_ALIVE_INTERVAL, MEDIA_MAX_IDLE_TIMEOUT,
+    MEDIA_PACKET_THRESHOLD, MEDIA_TIME_THRESHOLD, RECV_BUF, initial_rtt,
+    media_datagram_send_buffer_size,
+};
 use plugged_in_transport::{PathKind, SessionRole};
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 
@@ -71,56 +78,47 @@ fn bbr3_config(path: PathKind) -> Bbr3Config {
 /// Build the role-specific `iroh` [`QuicTransportConfig`] preserving Invariant #1:
 /// - `Bbr3Config` congestion control (never bare Cubic)
 /// - `SessionRole::Input` (`VO`): `1 MiB` datagram send buffer, 2 ms immediate ACK, 1s/4s liveness
-/// - `SessionRole::Media` (`VI`): `128 KiB` LAN / `256 KiB` Tailscale datagram send buffer,
+/// - `SessionRole::Media` (`VI`): `512 KiB` LAN / `256 KiB` Tailscale datagram send buffer,
 ///   relaxed reorder (`24` / `1.75`), batched ACK (`8` / `10 ms`), 5s/15s liveness
 /// - `PathKind::DirectLan`: DPLPMTUD up to `1452` bytes; `PathKind::Tailscale`: `1200` capped
 pub(crate) fn build_iroh_transport_config(
     path: PathKind,
     role: SessionRole,
 ) -> QuicTransportConfig {
-    let init_rtt = match path {
-        PathKind::DirectLan => Duration::from_millis(5),
-        PathKind::Tailscale => Duration::from_millis(25),
-    };
-
     let mut builder = QuicTransportConfig::builder()
         .congestion_controller_factory(Arc::new(bbr3_config(path)))
-        .initial_rtt(init_rtt)
-        .datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        .initial_rtt(initial_rtt(path))
+        .datagram_receive_buffer_size(Some(RECV_BUF));
 
     builder = match role {
         SessionRole::Input => {
             let mut ack = AckFrequencyConfig::default();
-            ack.ack_eliciting_threshold(VarInt::from_u32(0));
-            ack.max_ack_delay(Some(Duration::from_millis(2)));
-            ack.reordering_threshold(VarInt::from_u32(1));
+            ack.ack_eliciting_threshold(VarInt::from_u32(INPUT_ACK_ELICITING_THRESHOLD));
+            ack.max_ack_delay(Some(INPUT_ACK_MAX_DELAY));
+            ack.reordering_threshold(VarInt::from_u32(INPUT_ACK_REORDERING_THRESHOLD));
             builder
-                .datagram_send_buffer_size(1024 * 1024)
+                .datagram_send_buffer_size(INPUT_SEND_BUF)
                 .ack_frequency_config(Some(ack))
-                .keep_alive_interval(Duration::from_secs(1))
+                .keep_alive_interval(INPUT_KEEP_ALIVE_INTERVAL)
                 .max_idle_timeout(Some(
-                    Duration::from_secs(4)
+                    INPUT_MAX_IDLE_TIMEOUT
                         .try_into()
                         .expect("valid input idle timeout"),
                 ))
         }
         SessionRole::Media => {
             let mut ack = AckFrequencyConfig::default();
-            ack.ack_eliciting_threshold(VarInt::from_u32(8));
-            ack.max_ack_delay(Some(Duration::from_millis(10)));
-            ack.reordering_threshold(VarInt::from_u32(0));
-            let media_send_buf = match path {
-                PathKind::DirectLan => 128 * 1024,
-                PathKind::Tailscale => 256 * 1024,
-            };
+            ack.ack_eliciting_threshold(VarInt::from_u32(MEDIA_ACK_ELICITING_THRESHOLD));
+            ack.max_ack_delay(Some(MEDIA_ACK_MAX_DELAY));
+            ack.reordering_threshold(VarInt::from_u32(MEDIA_ACK_REORDERING_THRESHOLD));
             builder
-                .datagram_send_buffer_size(media_send_buf)
-                .packet_threshold(24)
-                .time_threshold(1.75)
+                .datagram_send_buffer_size(media_datagram_send_buffer_size(path))
+                .packet_threshold(MEDIA_PACKET_THRESHOLD)
+                .time_threshold(MEDIA_TIME_THRESHOLD)
                 .ack_frequency_config(Some(ack))
-                .keep_alive_interval(Duration::from_secs(5))
+                .keep_alive_interval(MEDIA_KEEP_ALIVE_INTERVAL)
                 .max_idle_timeout(Some(
-                    Duration::from_secs(15)
+                    MEDIA_MAX_IDLE_TIMEOUT
                         .try_into()
                         .expect("valid media idle timeout"),
                 ))
@@ -128,11 +126,13 @@ pub(crate) fn build_iroh_transport_config(
     };
 
     builder = match path {
-        PathKind::Tailscale => builder.initial_mtu(1200).mtu_discovery_config(None),
+        PathKind::Tailscale => builder.initial_mtu(INITIAL_MTU).mtu_discovery_config(None),
         PathKind::DirectLan => {
             let mut mtu = MtuDiscoveryConfig::default();
-            mtu.upper_bound(1452);
-            builder.initial_mtu(1200).mtu_discovery_config(Some(mtu))
+            mtu.upper_bound(DIRECT_LAN_MAX_MTU);
+            builder
+                .initial_mtu(INITIAL_MTU)
+                .mtu_discovery_config(Some(mtu))
         }
     };
 
@@ -195,6 +195,40 @@ mod tests {
                 &rustls::version::TLS13,
                 "non-TLS1.3 cipher suite found: {:?}",
                 suite.suite()
+            );
+        }
+    }
+
+    #[test]
+    fn iroh_media_send_buffer_matches_canonical_transport_tuning() {
+        use plugged_in_transport::quic_tuning::{
+            MEDIA_SEND_BUF_DIRECT_LAN, MEDIA_SEND_BUF_TAILSCALE,
+        };
+
+        assert_eq!(MEDIA_SEND_BUF_DIRECT_LAN, 512 * 1024);
+        assert_eq!(MEDIA_SEND_BUF_TAILSCALE, 256 * 1024);
+        for (path, expected) in [
+            (PathKind::DirectLan, 524_288usize),
+            (PathKind::Tailscale, 262_144usize),
+        ] {
+            assert_eq!(
+                media_datagram_send_buffer_size(path),
+                match path {
+                    PathKind::DirectLan => MEDIA_SEND_BUF_DIRECT_LAN,
+                    PathKind::Tailscale => MEDIA_SEND_BUF_TAILSCALE,
+                }
+            );
+            let media = build_iroh_transport_config(path, SessionRole::Media);
+            let media_debug = format!("{media:?}");
+            assert!(
+                media_debug.contains(&format!("datagram_send_buffer_size: {expected}")),
+                "built Media TransportConfig for {path:?} should carry a {expected}-byte send buffer, got {media_debug}"
+            );
+            let input = build_iroh_transport_config(path, SessionRole::Input);
+            let input_debug = format!("{input:?}");
+            assert!(
+                input_debug.contains(&format!("datagram_send_buffer_size: {INPUT_SEND_BUF}")),
+                "built Input TransportConfig for {path:?} should carry a {INPUT_SEND_BUF}-byte send buffer, got {input_debug}"
             );
         }
     }

@@ -428,6 +428,9 @@ struct TapSharedState {
     window_is_key: AtomicBool,
     os_tap_enabled: AtomicBool,
     stopping: AtomicBool,
+    /// Live `(run_loop_raw, tap_port_raw)` handles published by the tap thread and cleared before
+    /// it releases `port`/`source`, so `Drop` never touches destroyed CoreFoundation objects.
+    live_handles: Mutex<Option<(usize, usize)>>,
 }
 
 impl TapSharedState {
@@ -437,6 +440,7 @@ impl TapSharedState {
             window_is_key: AtomicBool::new(false),
             os_tap_enabled: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            live_handles: Mutex::new(None),
         }
     }
 
@@ -659,7 +663,6 @@ unsafe extern "C" fn viewer_tap_callback(
 /// `QOS_CLASS_USER_INTERACTIVE` runloop thread (`plugged-in-viewer-tap`).
 pub struct MacViewerInputTap {
     shared: Arc<TapSharedState>,
-    run_loop: usize,
     tap_port: usize,
     /// Serializes rare OS `CGEventTapEnable` transitions on control threads; NEVER touched by the
     /// RT callback thread.
@@ -696,7 +699,7 @@ impl MacViewerInputTap {
         let shared = Arc::new(TapSharedState::new());
         let shared_thread = Arc::clone(&shared);
         let latency_guard = LatencyCriticalGuard::acquire();
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, usize), PlatformError>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<usize, PlatformError>>();
 
         let handle = thread::Builder::new()
             .name("plugged-in-viewer-tap".into())
@@ -727,64 +730,91 @@ impl MacViewerInputTap {
 
                 let ctx_ptr: *mut c_void = (&mut *ctx as *mut ViewerTapContext).cast();
                 // SAFETY: `ctx_ptr` points to our pinned `Box<ViewerTapContext>` which outlives
-                // the `CFRunLoop` and `CFMachPort` invalidated/released below.
-                let port = unsafe {
-                    CGEventTapCreate(
+                // the `CFRunLoop` and `CFMachPort` dropped below, and `CGEventTapCreate` returns
+                // a +1 owned `CFMachPortRef` (or null) with no other owner.
+                let Some(port) = (unsafe {
+                    CfMachPort::new(CGEventTapCreate(
                         kCGHIDEventTap,
                         kCGHeadInsertEventTap,
                         kCGEventTapOptionDefault,
                         mask,
                         viewer_tap_callback,
                         ctx_ptr,
-                    )
-                };
-                if port.is_null() {
+                    ))
+                }) else {
                     let _ = tx.send(Err(PlatformError::PermissionDenied(
                         "CGEventTapCreate returned null (grant Accessibility permission)".into(),
                     )));
                     return;
-                }
-                ctx.tap_port = port;
+                };
+                ctx.tap_port = port.as_raw();
 
-                // SAFETY: `port` is non-null; create a runloop source, keep the tap initially
-                // disabled until the viewer activates capture, then service the runloop until
-                // `Drop` sets `stopping` and calls `CFRunLoopStop`.
-                unsafe {
-                    let src = CFMachPortCreateRunLoopSource(ptr::null(), port, 0);
-                    if src.is_null() {
-                        CFMachPortInvalidate(port);
-                        CFRelease(port.cast());
-                        let _ = tx.send(Err(PlatformError::Unavailable(
-                            "CFMachPortCreateRunLoopSource returned null".into(),
-                        )));
-                        return;
-                    }
+                // SAFETY: `port` is non-null; `CFMachPortCreateRunLoopSource` returns a +1 owned
+                // run-loop source (or null) with no other owner.
+                let Some(source) = (unsafe {
+                    CfRunLoopSource::new(CFMachPortCreateRunLoopSource(
+                        ptr::null(),
+                        port.as_raw(),
+                        0,
+                    ))
+                }) else {
+                    let _ = tx.send(Err(PlatformError::Unavailable(
+                        "CFMachPortCreateRunLoopSource returned null".into(),
+                    )));
+                    return;
+                };
+
+                // SAFETY: `port` and `source` are non-null; keep the tap initially disabled
+                // until the viewer activates capture, then service the runloop until `Drop`
+                // sets `stopping` and calls `CFRunLoopStop`.
+                let rl = unsafe {
                     let rl = CFRunLoopGetCurrent();
-                    CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-                    CGEventTapEnable(port, false);
-                    let _ = tx.send(Ok((rl as usize, port as usize)));
-
-                    while !shared_thread.stopping.load(Ordering::Acquire) {
-                        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
-                    }
-
-                    CGEventTapEnable(port, false);
-                    CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
-                    CFMachPortInvalidate(port);
-                    CFRelease(src.cast());
-                    CFRelease(port.cast());
+                    CFRunLoopAddSource(rl, source.as_raw(), kCFRunLoopCommonModes);
+                    CGEventTapEnable(port.as_raw(), false);
+                    rl
+                };
+                // Publish live handles before signalling startup, while both `port` and `rl` are
+                // guaranteed alive. `Drop` reads them under this lock before stopping the runloop.
+                *shared_thread
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((rl as usize, port.as_raw() as usize));
+                let _ = tx.send(Ok(port.as_raw() as usize));
+                while !shared_thread.stopping.load(Ordering::Acquire) {
+                    // SAFETY: Services the current thread's run loop for a bounded interval.
+                    let _ = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false) };
                 }
+
+                // Clear the published handles under the lock before touching `port`/`source` so
+                // `Drop` cannot race with their destruction.
+                {
+                    let mut live = shared_thread
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *live = None;
+                }
+
+                // SAFETY: `port` and `source` are still live; detach from the run loop before
+                // invalidating and releasing in the original order.
+                unsafe {
+                    CGEventTapEnable(port.as_raw(), false);
+                    CFRunLoopRemoveSource(rl, source.as_raw(), kCFRunLoopCommonModes);
+                }
+                port.invalidate();
+                drop(source);
+                drop(port);
                 drop(ctx);
             })
             .map_err(PlatformError::Io)?;
 
-        let (run_loop, tap_port) = rx
+        let tap_port = rx
             .recv()
             .map_err(|_| PlatformError::Unavailable("viewer tap thread exited early".into()))??;
 
         Ok(Self {
             shared,
-            run_loop,
             tap_port,
             tap_enable_lock: Mutex::new(()),
             _latency_guard: latency_guard,
@@ -839,8 +869,9 @@ impl MacViewerInputTap {
             .unwrap_or_else(|e| e.into_inner());
         let want = self.shared.is_active();
         if self.shared.os_tap_enabled.swap(want, Ordering::AcqRel) != want && self.tap_port != 0 {
-            // SAFETY: `self.tap_port` remains valid until `Drop` stops and joins the runloop
-            // thread, and `&self` cannot overlap `Drop(&mut self)`.
+            // SAFETY: `&self` cannot overlap `Drop(&mut self)`, and the tap worker thread only
+            // drops `port` after observing `stopping == true` (set in `Drop`), so `self.tap_port`
+            // is still alive here.
             unsafe {
                 CGEventTapEnable(self.tap_port as CFMachPortRef, want);
             }
@@ -854,21 +885,28 @@ impl Drop for MacViewerInputTap {
             .mode
             .store(MacViewerTapMode::Disabled as u8, Ordering::Release);
         self.shared.window_is_key.store(false, Ordering::Release);
-        self.shared.stopping.store(true, Ordering::Release);
-        if self.tap_port != 0 {
-            self.shared.os_tap_enabled.store(false, Ordering::Release);
-            // SAFETY: `self.tap_port` remains valid until `self.handle.join()` completes below.
-            unsafe {
-                CGEventTapEnable(self.tap_port as CFMachPortRef, false);
-            }
-        }
-        if self.run_loop != 0 {
-            // SAFETY: `CFRunLoopStop` and `CFRunLoopWakeUp` are thread-safe per Apple docs, and
-            // the runloop remains alive until `self.handle.join()` completes below.
-            unsafe {
-                let rl = self.run_loop as CFRunLoopRef;
-                CFRunLoopStop(rl);
-                CFRunLoopWakeUp(rl);
+        {
+            let live = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.shared.stopping.store(true, Ordering::Release);
+            if let Some((rl_raw, port_raw)) = *live {
+                self.shared.os_tap_enabled.store(false, Ordering::Release);
+                // SAFETY: The tap worker cannot clear `live_handles` or drop `port`/`source`
+                // until it acquires this lock, so both handles remain alive while held. The lock
+                // is released before `handle.join()` below.
+                unsafe {
+                    if port_raw != 0 {
+                        CGEventTapEnable(port_raw as CFMachPortRef, false);
+                    }
+                    if rl_raw != 0 {
+                        let rl = rl_raw as CFRunLoopRef;
+                        CFRunLoopStop(rl);
+                        CFRunLoopWakeUp(rl);
+                    }
+                }
             }
         }
         if let Some(handle) = self.handle.take() {

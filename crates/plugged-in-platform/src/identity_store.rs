@@ -10,9 +10,9 @@
 //! - Writes use an exclusive (`O_CREAT | O_EXCL`) unique `0o600` temp file + `sync_all` + atomic
 //!   rename. Secret bytes read back are held in [`Zeroizing`] buffers.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -117,30 +117,19 @@ pub fn ensure_private_identity_dir(dir: &Path) -> Result<(), PlatformError> {
             dir.display()
         )));
     }
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            fs::symlink_metadata(dir)?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(invalid(format!(
-            "identity directory {} is not a regular directory",
-            dir.display()
-        )));
-    }
-    if meta.uid() != current_euid() {
-        return Err(denied(format!(
-            "identity directory {} is not owned by the current user",
-            dir.display()
-        )));
-    }
-    if (meta.mode() & 0o777) != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    crate::traits::ensure_private_dir(dir, "identity").map_err(|err| match err {
+        PlatformError::PermissionDenied(_) => match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => invalid(format!(
+                "identity directory {} is not a regular directory",
+                dir.display()
+            )),
+            _ => denied(format!(
+                "identity directory {} is not owned by the current user",
+                dir.display()
+            )),
+        },
+        other => other,
+    })
 }
 
 fn parent_dir(path: &Path) -> Result<&Path, PlatformError> {
@@ -356,6 +345,7 @@ pub fn remove_private_secret_file(path: &Path) -> Result<(), PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
 
     fn unique_test_dir(label: &str) -> PathBuf {

@@ -104,8 +104,9 @@ unsafe impl Encode for NsSize {
 
 /// True per-display backing scale (`pixel width / logical width`), `1.0` on any failure.
 fn display_mode_backing_scale(display: CGDirectDisplayID) -> f32 {
-    // SAFETY: Returns a +1 `CGDisplayModeRef` (or null) for any display id.
-    let Some(mode) = CgDisplayMode::new(unsafe { CGDisplayCopyDisplayMode(display) }) else {
+    // SAFETY: `CGDisplayCopyDisplayMode` returns a +1 `CGDisplayModeRef` (or null) with no
+    // other owner.
+    let Some(mode) = (unsafe { CgDisplayMode::new(CGDisplayCopyDisplayMode(display)) }) else {
         return 1.0;
     };
     // SAFETY: `mode.0` is a valid, non-null `CGDisplayModeRef` kept alive by the guard.

@@ -23,6 +23,10 @@ use plugged_in_protocol::{
     CarrierTier, ControlMessage, INPUT_EVENT_WIRE_LEN, InputEvent, NetworkPath,
 };
 use plugged_in_transport::bulk::BULK_POLICY_CANCEL_CODE;
+use plugged_in_transport::clipboard_header::{
+    BULK_HEADER_PREFIX_LEN, bulk_header_mime_len, bulk_header_total_len, decode_bulk_header,
+    encode_bulk_header,
+};
 use plugged_in_transport::{
     BulkTransferStats, BulkYieldPolicy, ConnectionFailure, DatagramSendFailure, PathKind,
     PerPathBulkYielder, SessionRole, StreamReadFailure, StreamWriteFailure, TransportError,
@@ -33,11 +37,6 @@ use crate::config::{ALPN_VI_DIRECT, ClipboardRelayPolicy, IrohEndpointId, MediaR
 use crate::crypto::negotiated_key_exchange_group;
 use crate::endpoint::DirectMediaHub;
 use crate::grant::{DirectMediaOffer, SessionGrant, exchange_grant_client, verify_grant_server};
-
-/// Cap on a received bulk clipboard payload (matching `plugged-in-transport`).
-const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
-/// Cap on a received bulk clipboard MIME type.
-const MAX_CLIPBOARD_MIME_BYTES: usize = 256;
 
 /// Typed result for media datagram emission under [`MediaRelayPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2054,50 +2053,14 @@ fn send_datagram_checked(conn: &Connection, payload: Bytes) -> Result<(), Transp
     })
 }
 
-/// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE]`.
-fn encode_bulk_header(
-    offer_id: u64,
-    mime_type: &str,
-    data_len: usize,
-) -> Result<Vec<u8>, TransportError> {
-    let mime_bytes = mime_type.as_bytes();
-    let mime_len = u32::try_from(mime_bytes.len())
-        .map_err(|_| TransportError::Config("clipboard mime_type exceeds u32".into()))?;
-    let data_len = u32::try_from(data_len)
-        .map_err(|_| TransportError::Config("clipboard payload exceeds u32 length".into()))?;
-    let mut header = Vec::with_capacity(16 + mime_bytes.len());
-    header.extend_from_slice(&offer_id.to_le_bytes());
-    header.extend_from_slice(&mime_len.to_le_bytes());
-    header.extend_from_slice(mime_bytes);
-    header.extend_from_slice(&data_len.to_le_bytes());
-    Ok(header)
-}
-
 async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize), TransportError> {
-    let mut head = [0u8; 12];
-    read_bulk_exact(stream, &mut head).await?;
-    let mut offer_bytes = [0u8; 8];
-    offer_bytes.copy_from_slice(&head[0..8]);
-    let mut mime_len_bytes = [0u8; 4];
-    mime_len_bytes.copy_from_slice(&head[8..12]);
-    let offer_id = u64::from_le_bytes(offer_bytes);
-    let mime_len = u32::from_le_bytes(mime_len_bytes) as usize;
-    if mime_len > MAX_CLIPBOARD_MIME_BYTES {
-        return Err(TransportError::Config("clipboard mime_type > 256B".into()));
-    }
-    let mut mime_buf = vec![0u8; mime_len];
-    read_bulk_exact(stream, &mut mime_buf).await?;
-    let mime = String::from_utf8(mime_buf)
-        .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
-    let mut len_buf = [0u8; 4];
-    read_bulk_exact(stream, &mut len_buf).await?;
-    let data_len = u32::from_le_bytes(len_buf) as usize;
-    if data_len > MAX_CLIPBOARD_BYTES {
-        return Err(TransportError::Config(
-            "clipboard payload exceeds 32 MiB cap".into(),
-        ));
-    }
-    Ok((offer_id, mime, data_len))
+    let mut prefix = [0u8; BULK_HEADER_PREFIX_LEN];
+    read_bulk_exact(stream, &mut prefix).await?;
+    let mime_len = bulk_header_mime_len(&prefix)?;
+    let mut full = vec![0u8; bulk_header_total_len(mime_len)];
+    full[..BULK_HEADER_PREFIX_LEN].copy_from_slice(&prefix);
+    read_bulk_exact(stream, &mut full[BULK_HEADER_PREFIX_LEN..]).await?;
+    decode_bulk_header(&full)
 }
 
 #[cfg(test)]

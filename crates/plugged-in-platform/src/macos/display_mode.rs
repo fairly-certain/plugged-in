@@ -94,10 +94,11 @@ fn ensure_cg_initialized() {
 #[must_use]
 pub fn display_uuid_for_id(display: CGDirectDisplayID) -> Option<String> {
     ensure_cg_initialized();
-    // SAFETY: Returns a +1 CFUUID (or null) for any display id.
-    let uuid = CfOwned::new(unsafe { CGDisplayCreateUUIDFromDisplayID(display) })?;
-    // SAFETY: `uuid.0` is a valid CFUUID; returns a +1 CFString (or null).
-    let s = CfOwned::new(unsafe { CFUUIDCreateString(std::ptr::null(), uuid.0) })?;
+    // SAFETY: `CGDisplayCreateUUIDFromDisplayID` returns a +1 CFUUID (or null) with no other
+    // owner, and `uuid.0` is a valid CFUUID.
+    let uuid = unsafe { CfOwned::new(CGDisplayCreateUUIDFromDisplayID(display)) }?;
+    // SAFETY: `CFUUIDCreateString` returns a +1 CFString (or null) with no other owner.
+    let s = unsafe { CfOwned::new(CFUUIDCreateString(std::ptr::null(), uuid.0)) }?;
     cfstring_to_string(s.0)
 }
 
@@ -127,16 +128,17 @@ pub fn online_display_uuids() -> Vec<String> {
 pub fn display_id_for_uuid(display_uuid: &str) -> Option<CGDirectDisplayID> {
     ensure_cg_initialized();
     let c = std::ffi::CString::new(display_uuid).ok()?;
-    // SAFETY: `c` is a valid NUL-terminated UTF-8 C string.
-    let s = CfOwned::new(unsafe {
-        crate::macos::ffi::CFStringCreateWithCString(
+    // SAFETY: `c` is a valid NUL-terminated UTF-8 C string; `CFStringCreateWithCString`
+    // returns a +1 CFString (or null) with no other owner.
+    let s = unsafe {
+        CfOwned::new(crate::macos::ffi::CFStringCreateWithCString(
             std::ptr::null(),
             c.as_ptr(),
             kCFStringEncodingUTF8,
-        )
-    })?;
-    // SAFETY: `s.0` is a valid CFString; returns a +1 CFUUID or null for a malformed string.
-    let uuid = CfOwned::new(unsafe { CFUUIDCreateFromString(std::ptr::null(), s.0) })?;
+        ))
+    }?;
+    // SAFETY: `CFUUIDCreateFromString` returns a +1 CFUUID (or null) with no other owner.
+    let uuid = unsafe { CfOwned::new(CFUUIDCreateFromString(std::ptr::null(), s.0)) }?;
     // SAFETY: `uuid.0` is a valid CFUUID.
     let id = unsafe { CGDisplayGetDisplayIDFromUUID(uuid.0) };
     (id != 0 && online_display_ids().contains(&id)).then_some(id)
@@ -177,6 +179,7 @@ fn copy_all_modes(display: CGDirectDisplayID) -> Option<CfOwned<CFTypeRef>> {
     unsafe {
         let keys = [kCGDisplayShowDuplicateLowResolutionModes.cast::<c_void>()];
         let values = [kCFBooleanTrue];
+        // SAFETY: `CFDictionaryCreate` returns a +1 CFDictionary (or null) with no other owner.
         let options = CfOwned::new(CFDictionaryCreate(
             std::ptr::null(),
             keys.as_ptr(),
@@ -186,6 +189,8 @@ fn copy_all_modes(display: CGDirectDisplayID) -> Option<CfOwned<CFTypeRef>> {
             (&raw const kCFTypeDictionaryValueCallBacks).cast(),
         ));
         let options_ptr = options.as_ref().map_or(std::ptr::null(), |o| o.0);
+        // SAFETY: `CGDisplayCopyAllDisplayModes` returns a +1 CFArray (or null) with no other
+        // owner.
         CfOwned::new(CGDisplayCopyAllDisplayModes(display, options_ptr))
     }
 }
@@ -211,8 +216,8 @@ impl DisplayModeBackend for MacDisplayModeBackend {
         let Some(display) = display_id_for_uuid(display_id) else {
             return Ok(None);
         };
-        // SAFETY: Returns a +1 mode (or null) for a valid display id.
-        let Some(mode) = CgDisplayMode::new(unsafe { CGDisplayCopyDisplayMode(display) }) else {
+        // SAFETY: `CGDisplayCopyDisplayMode` returns a +1 mode (or null) with no other owner.
+        let Some(mode) = (unsafe { CgDisplayMode::new(CGDisplayCopyDisplayMode(display)) }) else {
             return Ok(None);
         };
         Ok(Some(snapshot_of(

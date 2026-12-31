@@ -24,6 +24,9 @@ grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat-client/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-agent/src/main.rs
 # Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
 python3 scripts/check-external-types.py
+# Bidirectional C-header + JNI symbol drift guard (self-test then repository check)
+python3 scripts/check-ffi-symbols.py --self-test
+python3 scripts/check-ffi-symbols.py
 # macOS seat.sock code-signing identifier & certificate priority contract guard
 python3 scripts/check-macos-codesign-contract.py
 if cargo tree -p plugged-in-core --edges normal | grep -Eq '\b(wgpu|winit|rune)\b'; then

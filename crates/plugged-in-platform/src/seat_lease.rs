@@ -20,7 +20,7 @@ use crate::traits::PlatformError;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Diagnostic metadata stored inside the locked `seat.lock` inode.
 ///
@@ -106,39 +106,7 @@ fn current_euid() -> u32 {
 
 /// Create and validate a user-owned `0o700` directory, rejecting symlinks and foreign owners.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
-    #[cfg(unix)]
-    {
-        if !dir.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let meta = fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(PlatformError::PermissionDenied(format!(
-                "refusing non-directory or symlink seat runtime path {}",
-                dir.display()
-            )));
-        }
-        let euid = current_euid();
-        if meta.uid() != euid {
-            return Err(PlatformError::PermissionDenied(format!(
-                "seat runtime dir {} owned by uid {}, expected {euid}",
-                dir.display(),
-                meta.uid()
-            )));
-        }
-        if (meta.mode() & 0o777) != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)?;
-        Ok(())
-    }
+    crate::traits::ensure_private_dir(dir, "seat runtime")
 }
 
 /// Kernel-backed exclusive seat ownership token. Dropping this releases the `flock` lock.
@@ -1876,6 +1844,8 @@ pub fn cleanup_stale_bench_processes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]

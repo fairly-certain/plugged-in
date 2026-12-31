@@ -468,21 +468,25 @@ fn split_stem_ext(name: &str) -> (&str, &str) {
 }
 
 /// Create `dir` (and parents) as a private `0o700` directory owned by the current user,
-/// refusing symlinks and non-directories.
-pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
+/// refusing symlinks and non-directories. `label` names the directory purpose in errors.
+pub(crate) fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        if !dir.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let meta = fs::symlink_metadata(dir)?;
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                fs::symlink_metadata(dir)?
+            }
+            Err(e) => return Err(e.into()),
+        };
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(PlatformError::PermissionDenied(format!(
-                "refusing non-directory or symlink clipboard staging path {}",
+                "refusing non-directory or symlink {label} path {}",
                 dir.display()
             )));
         }
@@ -490,7 +494,7 @@ pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
             return Err(PlatformError::PermissionDenied(format!(
-                "clipboard staging dir {} owned by uid {}, expected {euid}",
+                "{label} dir {} owned by uid {}, expected {euid}",
                 dir.display(),
                 meta.uid()
             )));
@@ -501,9 +505,16 @@ pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
     }
     #[cfg(not(unix))]
     {
+        let _ = label;
         fs::create_dir_all(dir)?;
     }
     Ok(())
+}
+
+/// Create `dir` (and parents) as a private `0o700` directory owned by the current user,
+/// refusing symlinks and non-directories.
+pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), PlatformError> {
+    ensure_private_dir(dir, "clipboard staging")
 }
 
 /// Maximum numeric collision suffix tried before giving up.

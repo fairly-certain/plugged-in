@@ -43,7 +43,12 @@ pub struct CfOwned<T: CfPointer>(pub T);
 
 impl<T: CfPointer> CfOwned<T> {
     /// Wrap a +1 owned CoreFoundation pointer, returning `None` when it is null.
-    pub fn new(ptr: T) -> Option<Self> {
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must be a +1 owned CoreFoundation object that is not
+    /// aliased by another owner; this wrapper releases it on drop.
+    pub unsafe fn new(ptr: T) -> Option<Self> {
         if ptr.is_null_ptr() {
             None
         } else {
@@ -70,7 +75,9 @@ impl CfString {
         let r = unsafe {
             CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), kCFStringEncodingUTF8)
         };
-        CfOwned::new(r).map(Self)
+        // SAFETY: `CFStringCreateWithCString` returns a +1 owned CFString (or null) with no
+        // other owner.
+        unsafe { CfOwned::new(r) }.map(Self)
     }
 
     /// Borrow the underlying `CFStringRef`.
@@ -84,7 +91,12 @@ pub struct CgDisplayMode(pub CGDisplayModeRef);
 
 impl CgDisplayMode {
     /// Wrap a +1 display mode, returning `None` when it is null.
-    pub fn new(ptr: CGDisplayModeRef) -> Option<Self> {
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must be a +1 owned `CGDisplayModeRef` not aliased by another
+    /// owner; this wrapper releases it on drop.
+    pub unsafe fn new(ptr: CGDisplayModeRef) -> Option<Self> {
         if ptr.is_null() { None } else { Some(Self(ptr)) }
     }
 }
@@ -93,6 +105,69 @@ impl Drop for CgDisplayMode {
     fn drop(&mut self) {
         // SAFETY: `CGDisplayModeRelease` accepts the mode we own from `CGDisplayCopyDisplayMode`.
         unsafe { CGDisplayModeRelease(self.0) };
+    }
+}
+
+/// Owned `CFMachPortRef` (+1 from `CGEventTapCreate`), invalidated and released on drop.
+pub struct CfMachPort(CFMachPortRef);
+
+impl CfMachPort {
+    /// Wrap a +1 event tap port, returning `None` when it is null.
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must be a +1 owned `CFMachPortRef` not aliased by another
+    /// owner; this wrapper invalidates and releases it on drop.
+    pub unsafe fn new(ptr: CFMachPortRef) -> Option<Self> {
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+
+    /// Borrow the underlying `CFMachPortRef`.
+    pub fn as_raw(&self) -> CFMachPortRef {
+        self.0
+    }
+
+    /// Invalidate the port so it stops delivering events (drop invalidates again, harmlessly).
+    pub fn invalidate(&self) {
+        // SAFETY: `self.0` is a non-null `CFMachPortRef` owned by this wrapper.
+        unsafe { CFMachPortInvalidate(self.0) };
+    }
+}
+
+impl Drop for CfMachPort {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null `CFMachPortRef` we own via `CGEventTapCreate`.
+        unsafe {
+            CFMachPortInvalidate(self.0);
+            CFRelease(self.0.cast());
+        }
+    }
+}
+
+/// Owned `CFRunLoopSourceRef` (+1 from `CFMachPortCreateRunLoopSource`), released on drop.
+pub struct CfRunLoopSource(CFRunLoopSourceRef);
+
+impl CfRunLoopSource {
+    /// Wrap a +1 run-loop source, returning `None` when it is null.
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must be a +1 owned `CFRunLoopSourceRef` not aliased by another
+    /// owner; this wrapper releases it on drop.
+    pub unsafe fn new(ptr: CFRunLoopSourceRef) -> Option<Self> {
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+
+    /// Borrow the underlying `CFRunLoopSourceRef`.
+    pub fn as_raw(&self) -> CFRunLoopSourceRef {
+        self.0
+    }
+}
+
+impl Drop for CfRunLoopSource {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null CF object we own via `CFMachPortCreateRunLoopSource`.
+        unsafe { CFRelease(self.0.cast()) };
     }
 }
 
@@ -459,7 +534,12 @@ mod tests {
 
     #[test]
     fn null_pointers_produce_none_without_releasing() {
-        assert!(CfOwned::<CFTypeRef>::new(std::ptr::null()).is_none());
-        assert!(CgDisplayMode::new(std::ptr::null_mut()).is_none());
+        // SAFETY: Null pointers are never dereferenced or released.
+        unsafe {
+            assert!(CfOwned::<CFTypeRef>::new(std::ptr::null()).is_none());
+            assert!(CgDisplayMode::new(std::ptr::null_mut()).is_none());
+            assert!(CfMachPort::new(std::ptr::null_mut()).is_none());
+            assert!(CfRunLoopSource::new(std::ptr::null_mut()).is_none());
+        }
     }
 }

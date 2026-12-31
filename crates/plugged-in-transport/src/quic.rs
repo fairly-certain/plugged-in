@@ -37,7 +37,19 @@ use thiserror::Error;
 use crate::bulk::{
     BulkTransferStats, BulkYieldPolicy, PerPathBulkYielder, ResetOnDropSend, StopOnDropRecv,
 };
+use crate::clipboard_header::{
+    BULK_HEADER_PREFIX_LEN, bulk_header_mime_len, bulk_header_total_len, decode_bulk_header,
+    encode_bulk_header,
+};
 use crate::identity::{DeviceIdentity, is_valid_ml_dsa_65_spki_der};
+use crate::quic_tuning::{
+    DIRECT_LAN_MAX_MTU, INITIAL_MTU, INPUT_ACK_ELICITING_THRESHOLD, INPUT_ACK_MAX_DELAY,
+    INPUT_ACK_REORDERING_THRESHOLD, INPUT_KEEP_ALIVE_INTERVAL, INPUT_MAX_IDLE_TIMEOUT,
+    INPUT_SEND_BUF, MEDIA_ACK_ELICITING_THRESHOLD, MEDIA_ACK_MAX_DELAY,
+    MEDIA_ACK_REORDERING_THRESHOLD, MEDIA_KEEP_ALIVE_INTERVAL, MEDIA_MAX_IDLE_TIMEOUT,
+    MEDIA_PACKET_THRESHOLD, MEDIA_TIME_THRESHOLD, PEER_SILENT_AFTER, RECV_BUF, initial_rtt,
+    media_datagram_send_buffer_size, media_min_window,
+};
 // Linked only to feature-unify `__rustls-post-quantum-test` onto quinn's `quinn-proto`
 // (exposes `HandshakeData::negotiated_key_exchange_group`; see Cargo.toml).
 use crate::traits::{
@@ -484,16 +496,6 @@ fn ensure_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-const MEDIA_SEND_BUF_DIRECT_LAN: usize = 512 * 1024;
-const MEDIA_SEND_BUF_TAILSCALE: usize = 256 * 1024;
-
-fn media_datagram_send_buffer_size(path: PathKind) -> usize {
-    match path {
-        PathKind::DirectLan => MEDIA_SEND_BUF_DIRECT_LAN,
-        PathKind::Tailscale => MEDIA_SEND_BUF_TAILSCALE,
-    }
-}
-
 /// Large window returned while closing so `quinn-proto` cannot block `CONNECTION_CLOSE` behind
 /// queued outgoing datagrams or pacing (exceeds `u32::MAX`, which disables `quinn-proto`'s pacer).
 const CLOSING_BYPASS_WINDOW: u64 = 1 << 40;
@@ -601,26 +603,6 @@ impl Controller for CloseBypassBbr {
     }
 }
 
-/// A peer on a LAN acknowledges within 10 ms or so, also while BBR drains the connection.
-const PEER_SILENT_AFTER: Duration = Duration::from_millis(100);
-
-/// The least that live video on a LAN may have in flight, whatever BBR makes of the link.
-///
-/// BBR drains the connection for 200 ms whenever ten seconds pass without a new lowest round trip,
-/// and reads a sender that mostly waits for its next frame as a slow link. Measured on Wi-Fi with
-/// no delay over 55 ms, that cut the window to 5 KB every ten seconds or so and held it near 45 KB
-/// for seventeen seconds. A P-frame is given up on after 75 ms, so each time cost several frames
-/// and a full picture. `LiveVideoAbr` already keeps the bitrate within what the link carries.
-///
-/// 1 MiB is a full picture at 35 Mbps. Slower paths keep BBR's own window: there it is what stops
-/// video from filling a queue it shares.
-const fn media_min_window(path: PathKind, role: SessionRole) -> u64 {
-    match (path, role) {
-        (PathKind::DirectLan, SessionRole::Media) => 1024 * 1024,
-        (PathKind::DirectLan, SessionRole::Input) | (PathKind::Tailscale, _) => 0,
-    }
-}
-
 struct CloseBypassBbrFactory {
     bbr: Arc<BbrConfig>,
     min_window: u64,
@@ -658,20 +640,16 @@ fn build_transport_config(
         endpoint_closing,
     }));
     // Path-aware initial_rtt: 5ms on Direct LAN, 25ms on Tailscale (avoids premature WAN PTOs).
-    let init_rtt = match path {
-        PathKind::DirectLan => Duration::from_millis(5),
-        PathKind::Tailscale => Duration::from_millis(25),
-    };
-    cfg.initial_rtt(init_rtt);
+    cfg.initial_rtt(initial_rtt(path));
 
     match role {
         SessionRole::Input => {
-            cfg.datagram_send_buffer_size(1024 * 1024);
+            cfg.datagram_send_buffer_size(INPUT_SEND_BUF);
             // Force immediate peer ACK within 2ms to slash control/auth PTO tail by ~23ms.
             let mut ack = AckFrequencyConfig::default();
-            ack.ack_eliciting_threshold(VarInt::from_u32(0));
-            ack.max_ack_delay(Some(Duration::from_millis(2)));
-            ack.reordering_threshold(VarInt::from_u32(1));
+            ack.ack_eliciting_threshold(VarInt::from_u32(INPUT_ACK_ELICITING_THRESHOLD));
+            ack.max_ack_delay(Some(INPUT_ACK_MAX_DELAY));
+            ack.reordering_threshold(VarInt::from_u32(INPUT_ACK_REORDERING_THRESHOLD));
             cfg.ack_frequency_config(Some(ack));
         }
         SessionRole::Media => {
@@ -680,36 +658,35 @@ fn build_transport_config(
             // Tailscale/WAN covers 1 BDP at 35 Mbps x 55 ms (~241 KiB) and absorbs ~205 KB startup
             // IDRs without stalling `media_send` (stale P-frames stay bounded by `media_send`'s
             // adaptive deadline and ABR queue control).
-            let media_send_buf = media_datagram_send_buffer_size(path);
-            cfg.datagram_send_buffer_size(media_send_buf);
+            cfg.datagram_send_buffer_size(media_datagram_send_buffer_size(path));
             // Unreliable video datagrams are never retransmitted: relax reorder thresholds so
             // wireless jitter does not trigger false BBR loss/Conservation, and cut reverse ACK
             // airtime ~4x.
-            cfg.packet_threshold(24);
-            cfg.time_threshold(1.75);
+            cfg.packet_threshold(MEDIA_PACKET_THRESHOLD);
+            cfg.time_threshold(MEDIA_TIME_THRESHOLD);
             let mut ack = AckFrequencyConfig::default();
-            ack.ack_eliciting_threshold(VarInt::from_u32(8));
-            ack.max_ack_delay(Some(Duration::from_millis(10)));
-            ack.reordering_threshold(VarInt::from_u32(0));
+            ack.ack_eliciting_threshold(VarInt::from_u32(MEDIA_ACK_ELICITING_THRESHOLD));
+            ack.max_ack_delay(Some(MEDIA_ACK_MAX_DELAY));
+            ack.reordering_threshold(VarInt::from_u32(MEDIA_ACK_REORDERING_THRESHOLD));
             cfg.ack_frequency_config(Some(ack));
         }
     }
 
-    cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    cfg.datagram_receive_buffer_size(Some(RECV_BUF));
     match role {
         SessionRole::Input => {
             // Fast dead-peer detection (<=4s even on hard crash/SIGKILL) while costing <100 B/s.
-            cfg.keep_alive_interval(Some(Duration::from_secs(1)));
+            cfg.keep_alive_interval(Some(INPUT_KEEP_ALIVE_INTERVAL));
             cfg.max_idle_timeout(Some(
-                Duration::from_secs(4)
+                INPUT_MAX_IDLE_TIMEOUT
                     .try_into()
                     .expect("valid idle timeout"),
             ));
         }
         SessionRole::Media => {
-            cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+            cfg.keep_alive_interval(Some(MEDIA_KEEP_ALIVE_INTERVAL));
             cfg.max_idle_timeout(Some(
-                Duration::from_secs(15)
+                MEDIA_MAX_IDLE_TIMEOUT
                     .try_into()
                     .expect("valid idle timeout"),
             ));
@@ -719,13 +696,13 @@ fn build_transport_config(
     match path {
         PathKind::Tailscale => {
             // Tailscale's 1280 MTU floor: disable DPLPMTUD probes above 1200 to prevent drops.
-            cfg.initial_mtu(1200);
+            cfg.initial_mtu(INITIAL_MTU);
             cfg.mtu_discovery_config(None);
         }
         PathKind::DirectLan => {
-            cfg.initial_mtu(1200);
+            cfg.initial_mtu(INITIAL_MTU);
             let mut mtu = MtuDiscoveryConfig::default();
-            mtu.upper_bound(1452);
+            mtu.upper_bound(DIRECT_LAN_MAX_MTU);
             cfg.mtu_discovery_config(Some(mtu));
         }
     }
@@ -2593,11 +2570,6 @@ impl PeerSession {
     }
 }
 
-/// Cap on a received bulk clipboard payload.
-const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
-/// Cap on a received bulk clipboard MIME type.
-const MAX_CLIPBOARD_MIME_BYTES: usize = 256;
-
 /// Payload source for the shared paced bulk send loop.
 enum BulkSource<'a, F> {
     /// Write borrowed slices of a caller-owned payload.
@@ -2626,60 +2598,21 @@ async fn expect_bulk_eof(stream: &mut StopOnDropRecv) -> Result<(), TransportErr
     }
 }
 
-/// `[offer_id: u64 LE][mime_len: u32 LE][mime][data_len: u32 LE]`.
-fn encode_bulk_header(
-    offer_id: u64,
-    mime_type: &str,
-    data_len: usize,
-) -> Result<Vec<u8>, TransportError> {
-    let mime_bytes = mime_type.as_bytes();
-    let mime_len = u32::try_from(mime_bytes.len())
-        .map_err(|_| TransportError::Config("clipboard mime_type exceeds u32".into()))?;
-    let data_len = u32::try_from(data_len)
-        .map_err(|_| TransportError::Config("clipboard payload exceeds u32 length".into()))?;
-    let mut header = Vec::with_capacity(16 + mime_bytes.len());
-    header.extend_from_slice(&offer_id.to_le_bytes());
-    header.extend_from_slice(&mime_len.to_le_bytes());
-    header.extend_from_slice(mime_bytes);
-    header.extend_from_slice(&data_len.to_le_bytes());
-    Ok(header)
-}
-
 /// Read and validate a bulk clipboard header, returning `(offer_id, mime, data_len)`.
 async fn read_bulk_header(stream: &mut RecvStream) -> Result<(u64, String, usize), TransportError> {
-    let mut head = [0u8; 12];
+    let mut header = [0u8; BULK_HEADER_PREFIX_LEN];
     stream
-        .read_exact(&mut head)
+        .read_exact(&mut header)
         .await
         .map_err(TransportError::from_bulk_read_exact_error)?;
-    let mut offer_bytes = [0u8; 8];
-    offer_bytes.copy_from_slice(&head[0..8]);
-    let mut mime_len_bytes = [0u8; 4];
-    mime_len_bytes.copy_from_slice(&head[8..12]);
-    let offer_id = u64::from_le_bytes(offer_bytes);
-    let mime_len = u32::from_le_bytes(mime_len_bytes) as usize;
-    if mime_len > MAX_CLIPBOARD_MIME_BYTES {
-        return Err(TransportError::Config("clipboard mime_type > 256B".into()));
-    }
-    let mut mime_buf = vec![0u8; mime_len];
+    let mime_len = bulk_header_mime_len(&header)?;
+    let mut full = vec![0u8; bulk_header_total_len(mime_len)];
+    full[..BULK_HEADER_PREFIX_LEN].copy_from_slice(&header);
     stream
-        .read_exact(&mut mime_buf)
+        .read_exact(&mut full[BULK_HEADER_PREFIX_LEN..])
         .await
         .map_err(TransportError::from_bulk_read_exact_error)?;
-    let mime = String::from_utf8(mime_buf)
-        .map_err(|e| TransportError::Config(format!("invalid clipboard mime utf8: {e}")))?;
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(TransportError::from_bulk_read_exact_error)?;
-    let data_len = u32::from_le_bytes(len_buf) as usize;
-    if data_len > MAX_CLIPBOARD_BYTES {
-        return Err(TransportError::Config(
-            "clipboard payload exceeds 32 MiB cap".into(),
-        ));
-    }
-    Ok((offer_id, mime, data_len))
+    decode_bulk_header(&full)
 }
 
 impl TransportSession for PeerSession {

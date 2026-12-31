@@ -1271,36 +1271,52 @@ impl MacInputCapture {
                     | (1 << kCGEventScrollWheel);
 
                 let ctx_ptr: *mut c_void = (&mut *ctx as *mut TapContext).cast();
-                // SAFETY: `ctx_ptr` remains valid for the entire `CFRunLoopRun` lifetime.
-                let port = unsafe {
-                    CGEventTapCreate(
+                // SAFETY: `ctx_ptr` remains valid for the entire `CFRunLoopRun` lifetime, and
+                // `CGEventTapCreate` returns a +1 owned `CFMachPortRef` (or null) with no other
+                // owner.
+                let Some(port) = (unsafe {
+                    CfMachPort::new(CGEventTapCreate(
                         kCGHIDEventTap,
                         kCGHeadInsertEventTap,
                         kCGEventTapOptionDefault,
                         mask,
                         event_tap_callback,
                         ctx_ptr,
-                    )
-                };
-                if port.is_null() {
+                    ))
+                }) else {
                     let _ = tx.send(Err(PlatformError::PermissionDenied(
                         "CGEventTapCreate returned null (grant Accessibility permission)".into(),
                     )));
                     return;
-                }
-                ctx.tap_port = port;
+                };
+                ctx.tap_port = port.as_raw();
 
-                // SAFETY: `port` is non-null; attach to current thread's `CFRunLoop` and run.
+                // SAFETY: `port` is non-null; `CFMachPortCreateRunLoopSource` returns a +1 owned
+                // run-loop source (or null) with no other owner.
+                let Some(source) = (unsafe {
+                    CfRunLoopSource::new(CFMachPortCreateRunLoopSource(
+                        ptr::null(),
+                        port.as_raw(),
+                        0,
+                    ))
+                }) else {
+                    let _ = tx.send(Err(PlatformError::Unavailable(
+                        "CFMachPortCreateRunLoopSource returned null".into(),
+                    )));
+                    return;
+                };
+
+                // SAFETY: `port` and `source` are non-null; attach to current thread's
+                // `CFRunLoop` and run until stopped.
                 unsafe {
-                    let src = CFMachPortCreateRunLoopSource(ptr::null(), port, 0);
                     let rl = CFRunLoopGetCurrent();
-                    CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-                    CGEventTapEnable(port, true);
+                    CFRunLoopAddSource(rl, source.as_raw(), kCFRunLoopCommonModes);
+                    CGEventTapEnable(port.as_raw(), true);
                     let _ = tx.send(Ok(rl as usize));
                     CFRunLoopRun();
-                    CFRelease(src.cast());
-                    CFRelease(port.cast());
                 }
+                drop(source);
+                drop(port);
                 drop(ctx);
             })
             .map_err(PlatformError::Io)?;
