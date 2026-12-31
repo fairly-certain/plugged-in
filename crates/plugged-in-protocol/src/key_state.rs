@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hid::HidKey;
+use crate::wire::{ByteReader, ByteWriter};
 
 /// 256-bit pressed key bitset covering all USB HID Usage Page 0x07 scancodes (0..=255).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,20 +155,24 @@ impl KeyStateSnapshot {
     /// Encode directly into a 42-byte little-endian stack buffer (zero allocations).
     #[inline]
     pub fn encode(&self, out: &mut [u8; KEY_STATE_SNAPSHOT_WIRE_LEN]) {
-        out[0..8].copy_from_slice(&self.seq.to_le_bytes());
-        out[8..40].copy_from_slice(&self.held_keys.to_le_bytes());
-        out[40..42].copy_from_slice(&self.held_buttons.to_le_bytes());
+        let mut w = ByteWriter::<KEY_STATE_SNAPSHOT_WIRE_LEN>::new();
+        let _ = w.write_u64_le(self.seq);
+        let _ = w.write_bytes(&self.held_keys.to_le_bytes());
+        let _ = w.write_u16_le(self.held_buttons);
+        *out = w.into_array();
     }
 
     /// Decode from an exact 42-byte slice with zero heap allocations.
     #[inline]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != KEY_STATE_SNAPSHOT_WIRE_LEN {
+        let mut r = ByteReader::new(bytes);
+        r.expect_len(KEY_STATE_SNAPSHOT_WIRE_LEN)?;
+        let seq = r.read_u64_le()?;
+        let key_bytes: [u8; 32] = r.read_bytes(32)?.try_into().ok()?;
+        let held_buttons = r.read_u16_le()?;
+        if !r.is_empty() {
             return None;
         }
-        let seq = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-        let key_bytes: [u8; 32] = bytes[8..40].try_into().ok()?;
-        let held_buttons = u16::from_le_bytes(bytes[40..42].try_into().ok()?);
         Some(Self {
             seq,
             held_keys: PressedKeys::from_le_bytes(&key_bytes),
@@ -178,10 +183,12 @@ impl KeyStateSnapshot {
     /// Encode a complete 46-byte `PIKS` datagram (`MAGIC_PIKS` + payload) on the stack.
     #[inline]
     pub fn encode_datagram(&self, out: &mut [u8; KEY_STATE_SNAPSHOT_DATAGRAM_LEN]) {
-        out[0..4].copy_from_slice(&MAGIC_PIKS);
         let mut body = [0u8; KEY_STATE_SNAPSHOT_WIRE_LEN];
         self.encode(&mut body);
-        out[4..].copy_from_slice(&body);
+        let mut w = ByteWriter::<KEY_STATE_SNAPSHOT_DATAGRAM_LEN>::new();
+        let _ = w.write_magic(MAGIC_PIKS);
+        let _ = w.write_bytes(&body);
+        *out = w.into_array();
     }
 
     /// Encode a 50-byte epoch-tagged `PIKS` datagram (`MAGIC_PIKS` + payload + non-zero
@@ -192,33 +199,40 @@ impl KeyStateSnapshot {
         order_epoch: u32,
         out: &mut [u8; KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN],
     ) {
-        out[0..4].copy_from_slice(&MAGIC_PIKS);
         let mut body = [0u8; KEY_STATE_SNAPSHOT_WIRE_LEN];
         self.encode(&mut body);
-        out[4..KEY_STATE_SNAPSHOT_DATAGRAM_LEN].copy_from_slice(&body);
-        out[KEY_STATE_SNAPSHOT_DATAGRAM_LEN..].copy_from_slice(&order_epoch.to_le_bytes());
+        let mut w = ByteWriter::<KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN>::new();
+        let _ = w.write_magic(MAGIC_PIKS);
+        let _ = w.write_bytes(&body);
+        let _ = w.write_u32_le(order_epoch);
+        *out = w.into_array();
     }
 
     /// Decode a tagged 46-byte or 50-byte `PIKS` datagram, returning `(snapshot, order_epoch)`
     /// (`order_epoch == 0` for legacy 46-byte frames; `0` is rejected on 50-byte frames).
     #[inline]
     pub fn decode_datagram_with_epoch(dgram: &[u8]) -> Option<(Self, u32)> {
-        if dgram.len() == KEY_STATE_SNAPSHOT_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
-            return Self::decode(&dgram[4..]).map(|snap| (snap, 0));
+        let len = dgram.len();
+        if len != KEY_STATE_SNAPSHOT_DATAGRAM_LEN && len != KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN {
+            return None;
         }
-        if dgram.len() == KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN && dgram[0..4] == MAGIC_PIKS {
-            let order_epoch = u32::from_le_bytes(
-                dgram[KEY_STATE_SNAPSHOT_DATAGRAM_LEN..KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN]
-                    .try_into()
-                    .ok()?,
-            );
-            if order_epoch == 0 {
+        let mut r = ByteReader::new(dgram);
+        r.expect_magic(MAGIC_PIKS)?;
+        let payload = r.read_bytes(KEY_STATE_SNAPSHOT_WIRE_LEN)?;
+        let order_epoch = if len == KEY_STATE_SNAPSHOT_EPOCH_DATAGRAM_LEN {
+            let epoch = r.read_u32_le()?;
+            if epoch == 0 {
                 return None;
             }
-            return Self::decode(&dgram[4..KEY_STATE_SNAPSHOT_DATAGRAM_LEN])
-                .map(|snap| (snap, order_epoch));
+            epoch
+        } else {
+            0
+        };
+        if !r.is_empty() {
+            return None;
         }
-        None
+        let snap = Self::decode(payload)?;
+        Some((snap, order_epoch))
     }
 
     /// Decode a tagged 46-byte or 50-byte `PIKS` datagram (`None` if magic or length does not

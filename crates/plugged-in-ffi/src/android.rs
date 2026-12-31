@@ -677,16 +677,6 @@ struct AndroidViewerHandle {
     default_flight_path: Option<PathBuf>,
 }
 
-fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
-    if let Ok(sa) = raw.parse::<SocketAddr>() {
-        return Ok(sa);
-    }
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, default_port));
-    }
-    Err(format!("invalid dial_host '{raw}'"))
-}
-
 /// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints for the requested
 /// dial direction (`0` = `ViewerDialsHost`, `1` = `HostDialsViewer`) and return an opaque prepared
 /// handle. Query the `PINNED_READY` JSON via `nativeGetPreparedReadyJson(handle)`.
@@ -1067,7 +1057,7 @@ pub unsafe extern "C" fn Java_dev_pluggedin_surface_PluggedInNativeBridge_native
     cfg.use_noop_injector = true;
 
     if let Some(ref dial) = dial_str {
-        match parse_dial_addr(dial, port) {
+        match crate::parse_dial_addr(dial, port) {
             Ok(addr) => {
                 cfg = cfg.with_viewer_dial_target(addr);
             }

@@ -194,50 +194,47 @@ impl CallbackGate {
 }
 
 #[derive(Clone)]
-struct RegisteredFrameWithGenCallback {
-    cb: IosFrameWithGenCallback,
-    ctx: SendCtx,
+struct CallbackSlot<F: Copy> {
+    cb: F,
+    ctx: usize,
     gate: Arc<CallbackGate>,
 }
 
-#[derive(Clone)]
-struct RegisteredCursorCallback {
-    cb: IosCursorCallback,
-    ctx: SendCtx,
-    gate: Arc<CallbackGate>,
+impl<F: Copy> CallbackSlot<F> {
+    fn new(cb: F, ctx: usize) -> Self {
+        Self {
+            cb,
+            ctx,
+            gate: Arc::new(CallbackGate::new(true)),
+        }
+    }
+
+    fn enter(&self, f: impl FnOnce(F, *mut c_void)) {
+        self.gate
+            .with_active(|| f(self.cb, self.ctx as *mut c_void));
+    }
+
+    fn disable_and_drain(&self) {
+        self.gate.disable_and_drain();
+    }
 }
 
-#[derive(Clone)]
-struct RegisteredDisplayGeometryCallback {
-    cb: IosDisplayGeometryCallback,
-    ctx: SendCtx,
-    gate: Arc<CallbackGate>,
-}
-
-#[derive(Clone)]
-struct RegisteredPortalRectCallback {
-    cb: IosPortalRectCallback,
-    ctx: SendCtx,
-    gate: Arc<CallbackGate>,
-}
-
-#[derive(Clone)]
-struct RegisteredPortalFrameCallback {
-    cb: IosPortalFrameCallback,
-    ctx: SendCtx,
-    gate: Arc<CallbackGate>,
-}
-
-#[derive(Clone)]
-struct RegisteredStaticTileCallback {
-    cb: IosStaticTileCallback,
-    ctx: SendCtx,
-    gate: Arc<CallbackGate>,
+fn replace_callback_slot<F: Copy>(
+    slot: &Mutex<Option<CallbackSlot<F>>>,
+    next: Option<CallbackSlot<F>>,
+) {
+    let old = slot
+        .lock()
+        .ok()
+        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+    if let Some(old) = old {
+        old.disable_and_drain();
+    }
 }
 
 struct AppleStaticTileSink {
     active: Arc<AtomicBool>,
-    tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>>,
+    tile_cb: Arc<Mutex<Option<CallbackSlot<IosStaticTileCallback>>>>,
 }
 
 impl StaticTileReceiverSink for AppleStaticTileSink {
@@ -247,7 +244,7 @@ impl StaticTileReceiverSink for AppleStaticTileSink {
         }
         let registered = self.tile_cb.lock().ok().and_then(|guard| guard.clone());
         if let Some(reg) = registered {
-            reg.gate.with_active(|| {
+            reg.enter(|cb, ctx| {
                 if !self.active.load(Ordering::Acquire) {
                     return;
                 }
@@ -256,8 +253,8 @@ impl StaticTileReceiverSink for AppleStaticTileSink {
                 } else {
                     (tile.rgba.as_ptr(), tile.rgba.len())
                 };
-                (reg.cb)(
-                    reg.ctx.0,
+                cb(
+                    ctx,
                     tile.frame_id,
                     tile.stream_gen,
                     tile.x,
@@ -432,8 +429,8 @@ fn new_portal_decode_states() -> Arc<Mutex<PortalDecodeTracker>> {
 
 struct ApplePortalSink {
     active: Arc<AtomicBool>,
-    rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>>,
-    frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>>,
+    rect_cb: Arc<Mutex<Option<CallbackSlot<IosPortalRectCallback>>>>,
+    frame_cb: Arc<Mutex<Option<CallbackSlot<IosPortalFrameCallback>>>>,
     decode_states: Arc<Mutex<PortalDecodeTracker>>,
     state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>>,
 }
@@ -493,12 +490,12 @@ impl PortalReceiverSink for ApplePortalSink {
             None
         };
         let mut accepted = false;
-        reg.gate.with_active(|| {
+        reg.enter(|cb, ctx| {
             if !self.can_dispatch_rect(rect.visible) {
                 return;
             }
-            accepted = (reg.cb)(
-                reg.ctx.0,
+            accepted = cb(
+                ctx,
                 rect.stream_id,
                 rect.norm_x,
                 rect.norm_y,
@@ -521,7 +518,7 @@ impl PortalReceiverSink for ApplePortalSink {
         }
         let registered = self.frame_cb.lock().ok().and_then(|guard| guard.clone());
         if let Some(reg) = registered {
-            reg.gate.with_active(|| {
+            reg.enter(|cb, ctx| {
                 if !self.active.load(Ordering::Acquire) {
                     return;
                 }
@@ -543,8 +540,8 @@ impl PortalReceiverSink for ApplePortalSink {
                         None => (ptr::null(), 0, ptr::null(), 0, ptr::null(), 0),
                     };
                 let (hvcc_ptr, hvcc_len) = slice_ptr_len(&frame.hvcc_payload);
-                (reg.cb)(
-                    reg.ctx.0,
+                cb(
+                    ctx,
                     stream_id,
                     frame.frame_id,
                     frame.width,
@@ -610,12 +607,12 @@ struct AppleProbeHost {
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
     frame_cb: Option<IosFrameCallback>,
-    frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>>,
+    frame_with_gen_cb: Arc<Mutex<Option<CallbackSlot<IosFrameWithGenCallback>>>>,
     decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>>,
     frame_gate: Arc<CallbackGate>,
     cb_ctx: SendCtx,
-    cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
-    display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>>,
+    cursor_cb: Arc<Mutex<Option<CallbackSlot<IosCursorCallback>>>>,
+    display_geometry_cb: Arc<Mutex<Option<CallbackSlot<IosDisplayGeometryCallback>>>>,
 }
 
 impl ScreenShareHost for AppleProbeHost {
@@ -652,7 +649,7 @@ impl ScreenShareHost for AppleProbeHost {
                             }
                         })
                         .unwrap_or(0);
-                    reg.gate.with_active(|| {
+                    reg.enter(|cb, ctx| {
                         if !self.active.load(Ordering::Acquire) {
                             return;
                         }
@@ -667,8 +664,8 @@ impl ScreenShareHost for AppleProbeHost {
                                 Ordering::AcqRel,
                                 Ordering::Relaxed,
                             );
-                            (reg.cb)(
-                                reg.ctx.0,
+                            cb(
+                                ctx,
                                 frame.frame_id,
                                 stream_gen,
                                 frame.width,
@@ -895,12 +892,12 @@ impl ScreenShareHost for AppleProbeHost {
         }
         let registered = self.cursor_cb.lock().ok().and_then(|guard| guard.clone());
         if let Some(reg) = registered {
-            reg.gate.with_active(|| {
+            reg.enter(|cb, ctx| {
                 if !self.active.load(Ordering::Acquire) {
                     return;
                 }
-                (reg.cb)(
-                    reg.ctx.0,
+                cb(
+                    ctx,
                     u8::from(snap.visible),
                     snap.norm_x,
                     snap.norm_y,
@@ -923,12 +920,12 @@ impl ScreenShareHost for AppleProbeHost {
             .ok()
             .and_then(|guard| guard.clone());
         if let Some(reg) = registered {
-            reg.gate.with_active(|| {
+            reg.enter(|cb, ctx| {
                 if !self.active.load(Ordering::Acquire) {
                     return;
                 }
-                (reg.cb)(
-                    reg.ctx.0,
+                cb(
+                    ctx,
                     geom.display_id,
                     geom.generation,
                     u32::from(geom.logical_w),
@@ -957,14 +954,14 @@ struct IosViewerHandle {
     connected_us: Arc<AtomicU64>,
     first_frame_us: Arc<AtomicU64>,
     frame_gate: Arc<CallbackGate>,
-    frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>>,
-    cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>>,
-    display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>>,
-    portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>>,
-    portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>>,
+    frame_with_gen_cb: Arc<Mutex<Option<CallbackSlot<IosFrameWithGenCallback>>>>,
+    cursor_cb: Arc<Mutex<Option<CallbackSlot<IosCursorCallback>>>>,
+    display_geometry_cb: Arc<Mutex<Option<CallbackSlot<IosDisplayGeometryCallback>>>>,
+    portal_rect_cb: Arc<Mutex<Option<CallbackSlot<IosPortalRectCallback>>>>,
+    portal_frame_cb: Arc<Mutex<Option<CallbackSlot<IosPortalFrameCallback>>>>,
     portal_decode_states: Arc<Mutex<PortalDecodeTracker>>,
     portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>>,
-    static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>>,
+    static_tile_cb: Arc<Mutex<Option<CallbackSlot<IosStaticTileCallback>>>>,
     input_seq: AtomicU64,
     meta_ctx: Option<MobileSessionMetaContext>,
     default_flight_path: Option<PathBuf>,
@@ -991,16 +988,6 @@ fn alloc_c_string(text: &str) -> *mut c_char {
         Ok(cstr) => cstr.into_raw(),
         Err(_) => ptr::null_mut(),
     }
-}
-
-fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
-    if let Ok(sa) = raw.parse::<SocketAddr>() {
-        return Ok(sa);
-    }
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, default_port));
-    }
-    Err(format!("invalid dial_host '{raw}'"))
 }
 
 /// Bind dual-channel (`VO` + `VI`) Seat v2 mutually-pinned viewer endpoints for the requested
@@ -1158,20 +1145,20 @@ pub unsafe extern "C" fn plugged_in_ios_start_pinned_viewer(
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
-    let frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>> =
+    let frame_with_gen_cb: Arc<Mutex<Option<CallbackSlot<IosFrameWithGenCallback>>>> =
         Arc::new(Mutex::new(None));
     let decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>> = Arc::new(Mutex::new(None));
-    let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
-    let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
+    let cursor_cb: Arc<Mutex<Option<CallbackSlot<IosCursorCallback>>>> = Arc::new(Mutex::new(None));
+    let display_geometry_cb: Arc<Mutex<Option<CallbackSlot<IosDisplayGeometryCallback>>>> =
         Arc::new(Mutex::new(None));
-    let portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>> =
+    let portal_rect_cb: Arc<Mutex<Option<CallbackSlot<IosPortalRectCallback>>>> =
         Arc::new(Mutex::new(None));
-    let portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>> =
+    let portal_frame_cb: Arc<Mutex<Option<CallbackSlot<IosPortalFrameCallback>>>> =
         Arc::new(Mutex::new(None));
     let portal_decode_states = new_portal_decode_states();
     let portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>> =
         Arc::new(Mutex::new(None));
-    let static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>> =
+    let static_tile_cb: Arc<Mutex<Option<CallbackSlot<IosStaticTileCallback>>>> =
         Arc::new(Mutex::new(None));
     cfg = cfg.with_portal_receiver(Arc::new(ApplePortalSink {
         active: Arc::clone(&active),
@@ -1318,20 +1305,20 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
     let connected_us = Arc::new(AtomicU64::new(0));
     let first_frame_us = Arc::new(AtomicU64::new(0));
     let frame_gate = Arc::new(CallbackGate::new(true));
-    let frame_with_gen_cb: Arc<Mutex<Option<RegisteredFrameWithGenCallback>>> =
+    let frame_with_gen_cb: Arc<Mutex<Option<CallbackSlot<IosFrameWithGenCallback>>>> =
         Arc::new(Mutex::new(None));
     let decoded_frame_gen: Arc<Mutex<Option<Arc<AtomicU64>>>> = Arc::new(Mutex::new(None));
-    let cursor_cb: Arc<Mutex<Option<RegisteredCursorCallback>>> = Arc::new(Mutex::new(None));
-    let display_geometry_cb: Arc<Mutex<Option<RegisteredDisplayGeometryCallback>>> =
+    let cursor_cb: Arc<Mutex<Option<CallbackSlot<IosCursorCallback>>>> = Arc::new(Mutex::new(None));
+    let display_geometry_cb: Arc<Mutex<Option<CallbackSlot<IosDisplayGeometryCallback>>>> =
         Arc::new(Mutex::new(None));
-    let portal_rect_cb: Arc<Mutex<Option<RegisteredPortalRectCallback>>> =
+    let portal_rect_cb: Arc<Mutex<Option<CallbackSlot<IosPortalRectCallback>>>> =
         Arc::new(Mutex::new(None));
-    let portal_frame_cb: Arc<Mutex<Option<RegisteredPortalFrameCallback>>> =
+    let portal_frame_cb: Arc<Mutex<Option<CallbackSlot<IosPortalFrameCallback>>>> =
         Arc::new(Mutex::new(None));
     let portal_decode_states = new_portal_decode_states();
     let portal_state_wakeup: Arc<Mutex<Option<Arc<PortalStateNotify>>>> =
         Arc::new(Mutex::new(None));
-    let static_tile_cb: Arc<Mutex<Option<RegisteredStaticTileCallback>>> =
+    let static_tile_cb: Arc<Mutex<Option<CallbackSlot<IosStaticTileCallback>>>> =
         Arc::new(Mutex::new(None));
 
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -1342,7 +1329,7 @@ pub unsafe extern "C" fn plugged_in_ios_start_viewer(
     cfg.use_noop_injector = true;
 
     if let Some(ref dial) = dial_str {
-        match parse_dial_addr(dial, port) {
+        match crate::parse_dial_addr(dial, port) {
             Ok(addr) => {
                 cfg = cfg.with_viewer_dial_target(addr);
             }
@@ -1443,22 +1430,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_cursor_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cursor_cb.map(|cb| RegisteredCursorCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cursor_cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .cursor_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.cursor_cb, next);
 }
 
 /// Register or clear the explicit display geometry callback.
@@ -1478,22 +1454,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_display_geometry_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cb.map(|cb| RegisteredDisplayGeometryCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .display_geometry_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.display_geometry_cb, next);
 }
 
 /// Register or clear the secondary Portal layout callback (`MAGIC_PRCT`).
@@ -1513,22 +1478,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_portal_rect_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cb.map(|cb| RegisteredPortalRectCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .portal_rect_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.portal_rect_cb, next);
     notify_apple_portal_ready_if_complete(viewer);
     wake_apple_portal_state(viewer);
 }
@@ -1576,22 +1530,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_portal_frame_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cb.map(|cb| RegisteredPortalFrameCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .portal_frame_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.portal_frame_cb, next);
     notify_apple_portal_ready_if_complete(viewer);
     wake_apple_portal_state(viewer);
 }
@@ -1616,22 +1559,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_frame_with_gen_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cb.map(|cb| RegisteredFrameWithGenCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .frame_with_gen_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.frame_with_gen_cb, next);
 }
 
 /// Request an immediate recovery IDR keyframe for a portal stream (`MAGIC_PKFR` on `VO`).
@@ -1711,22 +1643,11 @@ pub unsafe extern "C" fn plugged_in_ios_set_static_tile_callback(
     // SAFETY: Caller guarantees `handle` is a live `IosViewerHandle` pointer.
     let viewer = unsafe { &*handle.cast::<IosViewerHandle>() };
     let next = if viewer.active.load(Ordering::Acquire) {
-        cb.map(|cb| RegisteredStaticTileCallback {
-            cb,
-            ctx: SendCtx(cb_ctx),
-            gate: Arc::new(CallbackGate::new(true)),
-        })
+        cb.map(|cb| CallbackSlot::new(cb, cb_ctx as usize))
     } else {
         None
     };
-    let old = viewer
-        .static_tile_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| std::mem::replace(&mut *slot, next));
-    if let Some(old) = old {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.static_tile_cb, next);
 }
 
 /// Attribute a frame coalesced in the Swift `MetalVideoRenderer` latest-frame-wins slot so
@@ -3034,46 +2955,11 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     viewer.active.store(false, Ordering::Release);
     wake_apple_portal_state(&viewer);
     viewer.frame_gate.disable_and_drain();
-    let old_frame_with_gen = viewer
-        .frame_with_gen_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_frame_with_gen {
-        old.gate.disable_and_drain();
-    }
-    let old_cursor = viewer
-        .cursor_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_cursor {
-        old.gate.disable_and_drain();
-    }
-    let old_display_geometry = viewer
-        .display_geometry_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_display_geometry {
-        old.gate.disable_and_drain();
-    }
-    let old_portal_rect = viewer
-        .portal_rect_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_portal_rect {
-        old.gate.disable_and_drain();
-    }
-    let old_portal_frame = viewer
-        .portal_frame_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_portal_frame {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.frame_with_gen_cb, None);
+    replace_callback_slot(&viewer.cursor_cb, None);
+    replace_callback_slot(&viewer.display_geometry_cb, None);
+    replace_callback_slot(&viewer.portal_rect_cb, None);
+    replace_callback_slot(&viewer.portal_frame_cb, None);
     if let Ok(mut tracker) = viewer.portal_decode_states.lock() {
         tracker.reset_all();
     }
@@ -3082,14 +2968,7 @@ pub unsafe extern "C" fn plugged_in_ios_stop_viewer(handle: *mut c_void) {
     {
         w.notify_one();
     }
-    let old_static_tile = viewer
-        .static_tile_cb
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(old) = old_static_tile {
-        old.gate.disable_and_drain();
-    }
+    replace_callback_slot(&viewer.static_tile_cb, None);
 
     if let Some(mic_mu) = viewer.mic.take() {
         if let Ok(mic) = mic_mu.lock() {
@@ -3289,16 +3168,18 @@ mod tests {
 
         let log: Mutex<Vec<(u8, u8, u32)>> = Mutex::new(Vec::new());
         let active = Arc::new(AtomicBool::new(true));
-        let rect_cb = Arc::new(Mutex::new(Some(super::RegisteredPortalRectCallback {
-            cb: record_rect_cb,
-            ctx: super::SendCtx(std::ptr::from_ref(&log).cast_mut().cast()),
-            gate: Arc::new(CallbackGate::new(true)),
-        })));
-        let frame_cb = Arc::new(Mutex::new(Some(super::RegisteredPortalFrameCallback {
-            cb: noop_frame_cb,
-            ctx: super::SendCtx(std::ptr::null_mut()),
-            gate: Arc::new(CallbackGate::new(true)),
-        })));
+        let rect_cb = Arc::new(Mutex::new(Some(super::CallbackSlot::<
+            super::IosPortalRectCallback,
+        >::new(
+            record_rect_cb,
+            std::ptr::from_ref(&log).cast_mut().cast::<c_void>() as usize,
+        ))));
+        let frame_cb = Arc::new(Mutex::new(Some(super::CallbackSlot::<
+            super::IosPortalFrameCallback,
+        >::new(
+            noop_frame_cb,
+            std::ptr::null_mut::<c_void>() as usize,
+        ))));
         let sink = super::ApplePortalSink {
             active: Arc::clone(&active),
             rect_cb: Arc::clone(&rect_cb),
@@ -3391,16 +3272,18 @@ mod tests {
         let decode_states = super::new_portal_decode_states();
         let sink = super::ApplePortalSink {
             active: Arc::new(AtomicBool::new(true)),
-            rect_cb: Arc::new(Mutex::new(Some(super::RegisteredPortalRectCallback {
-                cb: accept_rect_cb,
-                ctx: super::SendCtx(std::ptr::null_mut()),
-                gate: Arc::new(CallbackGate::new(true)),
-            }))),
-            frame_cb: Arc::new(Mutex::new(Some(super::RegisteredPortalFrameCallback {
-                cb: noop_frame_cb,
-                ctx: super::SendCtx(std::ptr::null_mut()),
-                gate: Arc::new(CallbackGate::new(true)),
-            }))),
+            rect_cb: Arc::new(Mutex::new(Some(super::CallbackSlot::<
+                super::IosPortalRectCallback,
+            >::new(
+                accept_rect_cb,
+                std::ptr::null_mut::<c_void>() as usize,
+            )))),
+            frame_cb: Arc::new(Mutex::new(Some(super::CallbackSlot::<
+                super::IosPortalFrameCallback,
+            >::new(
+                noop_frame_cb,
+                std::ptr::null_mut::<c_void>() as usize,
+            )))),
             decode_states: Arc::clone(&decode_states),
             state_wakeup: Arc::new(Mutex::new(None)),
         };

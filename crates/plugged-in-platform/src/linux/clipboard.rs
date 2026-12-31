@@ -24,6 +24,7 @@ const FALLBACK_OBSERVE_INTERVAL: Duration = Duration::from_secs(2);
 const PASSWORD_HINT_TIMEOUT: Duration = Duration::from_millis(500);
 const PASSWORD_HINT_MAX_BYTES: usize = 1024;
 
+use crate::linux::uri_list::{file_uri, first_local_file};
 use crate::traits::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_TEXT_UTF8, CLIPBOARD_MIME_URI_LIST, ClipboardGeneration,
     ClipboardMeta, ClipboardProvider, ClipboardReadError, MAX_CLIPBOARD_PAYLOAD_BYTES,
@@ -917,52 +918,6 @@ fn run_capped(mut cmd: Command) -> Result<Vec<u8>, PlatformError> {
         return Err(PlatformError::Unavailable("clipboard read failed".into()));
     }
     Ok(out)
-}
-
-/// First local `file://` path in an RFC 2483 `text/uri-list` (comments skipped).
-fn first_local_file(list: &str) -> Option<PathBuf> {
-    list.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .find_map(|l| {
-            let rest = l.strip_prefix("file://")?;
-            // `file:///path` or `file://localhost/path`.
-            let path = rest.strip_prefix("localhost").unwrap_or(rest);
-            path.starts_with('/')
-                .then(|| percent_decode(path))
-                .flatten()
-                .map(PathBuf::from)
-        })
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// `file://` URI for an absolute local path (RFC 8089, percent-encoding non-unreserved bytes).
-fn file_uri(path: &Path) -> String {
-    let mut out = String::from("file://");
-    for &b in path.to_string_lossy().as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]

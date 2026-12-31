@@ -29,9 +29,8 @@ use plugged_in_protocol::{
 use crate::cursor::HostCursorSampler;
 use crate::macos::ffi::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth,
-    CGDisplayModeGetWidth, CGDisplayModeRef, CGDisplayModeRelease,
-    CGDisplayRegisterReconfigurationCallback, CGDisplayRotation, CGGetOnlineDisplayList,
-    CGMainDisplayID, current_cursor_seed, is_cursor_visible,
+    CGDisplayModeGetWidth, CGDisplayRegisterReconfigurationCallback, CGDisplayRotation,
+    CGGetOnlineDisplayList, CGMainDisplayID, CgDisplayMode, current_cursor_seed, is_cursor_visible,
 };
 use crate::macos::inject::current_cursor_pos;
 
@@ -103,25 +102,12 @@ unsafe impl Encode for NsSize {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
 }
 
-/// Releases a `CGDisplayModeRef` on drop (including early returns).
-struct DisplayModeGuard(CGDisplayModeRef);
-
-impl Drop for DisplayModeGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is a non-null +1 mode from `CGDisplayCopyDisplayMode`, released once.
-            unsafe { CGDisplayModeRelease(self.0) };
-        }
-    }
-}
-
 /// True per-display backing scale (`pixel width / logical width`), `1.0` on any failure.
 fn display_mode_backing_scale(display: CGDirectDisplayID) -> f32 {
     // SAFETY: Returns a +1 `CGDisplayModeRef` (or null) for any display id.
-    let mode = DisplayModeGuard(unsafe { CGDisplayCopyDisplayMode(display) });
-    if mode.0.is_null() {
+    let Some(mode) = CgDisplayMode::new(unsafe { CGDisplayCopyDisplayMode(display) }) else {
         return 1.0;
-    }
+    };
     // SAFETY: `mode.0` is a valid, non-null `CGDisplayModeRef` kept alive by the guard.
     let (logical_w, pixel_w) = unsafe {
         (

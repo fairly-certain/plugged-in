@@ -13,13 +13,12 @@ use std::ffi::c_void;
 
 use crate::display_mode::{DisplayModeBackend, DisplayModeSnapshot, normalize_orientation_deg};
 use crate::macos::ffi::{
-    CFAllocatorRef, CFDictionaryCreate, CFRelease, CFStringRef, CFTypeRef, CGDirectDisplayID,
-    CGError, CGGetOnlineDisplayList, kCFBooleanTrue, kCFStringEncodingUTF8,
-    kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
+    CFAllocatorRef, CFDictionaryCreate, CFStringRef, CFTypeRef, CGDirectDisplayID,
+    CGDisplayModeRef, CGError, CGGetOnlineDisplayList, CfOwned, CgDisplayMode, kCFBooleanTrue,
+    kCFStringEncodingUTF8, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
 };
 use crate::traits::PlatformError;
 
-type CGDisplayModeRef = *mut c_void;
 type CFArrayRef = *const c_void;
 type CFUUIDRef = *const c_void;
 type CFIndex = isize;
@@ -34,7 +33,6 @@ unsafe extern "C" {
         mode: CGDisplayModeRef,
         options: CFTypeRef,
     ) -> CGError;
-    fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
     fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
     fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
@@ -61,32 +59,6 @@ unsafe extern "C" {
     ) -> u8;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
-}
-
-/// Owned CoreFoundation object, `CFRelease`d on drop.
-struct CfOwned(CFTypeRef);
-
-impl CfOwned {
-    fn new(ptr: CFTypeRef) -> Option<Self> {
-        (!ptr.is_null()).then_some(Self(ptr))
-    }
-}
-
-impl Drop for CfOwned {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a non-null CF object we own via a `Create`/`Copy` call.
-        unsafe { CFRelease(self.0) };
-    }
-}
-
-/// Owned `CGDisplayModeRef`, released on drop.
-struct ModeOwned(CGDisplayModeRef);
-
-impl Drop for ModeOwned {
-    fn drop(&mut self) {
-        // SAFETY: `CGDisplayModeRelease` accepts the mode we own from `CGDisplayCopyDisplayMode`.
-        unsafe { CGDisplayModeRelease(self.0) };
-    }
 }
 
 fn cfstring_to_string(s: CFStringRef) -> Option<String> {
@@ -199,7 +171,7 @@ fn orientation_of(display: CGDirectDisplayID) -> u16 {
 }
 
 /// `CGDisplayCopyAllDisplayModes` including HiDPI duplicate low-resolution modes.
-fn copy_all_modes(display: CGDirectDisplayID) -> Option<CfOwned> {
+fn copy_all_modes(display: CGDirectDisplayID) -> Option<CfOwned<CFTypeRef>> {
     // SAFETY: Builds a +1 CFDictionary from valid CF constants with the standard CFType
     // callbacks, then copies the display's mode array (+1) before releasing the dictionary.
     unsafe {
@@ -240,11 +212,9 @@ impl DisplayModeBackend for MacDisplayModeBackend {
             return Ok(None);
         };
         // SAFETY: Returns a +1 mode (or null) for a valid display id.
-        let mode = unsafe { CGDisplayCopyDisplayMode(display) };
-        if mode.is_null() {
+        let Some(mode) = CgDisplayMode::new(unsafe { CGDisplayCopyDisplayMode(display) }) else {
             return Ok(None);
-        }
-        let mode = ModeOwned(mode);
+        };
         Ok(Some(snapshot_of(
             display_id,
             mode.0,

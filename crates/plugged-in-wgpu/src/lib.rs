@@ -877,17 +877,33 @@ impl Nv12Renderer {
         }
 
         frame.with_nv12_planes(|planes| {
-            self.upload_nv12(device, queue, planes);
+            // `VideoFrame.matrix` is authoritative: the backing buffer's own `matrix` may
+            // disagree (e.g. a reused `Nv12Buffer` whose metadata was not updated), and the
+            // caller's frame metadata must win without cloning the planes.
+            self.upload_nv12_with_matrix(device, queue, planes, frame.matrix);
         })?;
         Ok(false)
     }
 
-    /// Upload biplanar Y & UV planes directly into GPU textures (preserving arbitrary row stride).
+    /// Upload biplanar Y & UV planes directly into GPU textures (preserving arbitrary row stride),
+    /// using the planes' own `matrix` for colour conversion.
     pub fn upload_nv12(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         planes: Nv12PlanesRef<'_>,
+    ) {
+        self.upload_nv12_with_matrix(device, queue, planes, planes.matrix);
+    }
+
+    /// Upload biplanar Y & UV planes directly into GPU textures using an explicit
+    /// [`ColorMatrix`] (authoritative frame metadata) for colour conversion.
+    pub fn upload_nv12_with_matrix(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: Nv12PlanesRef<'_>,
+        matrix: ColorMatrix,
     ) {
         #[cfg(target_os = "macos")]
         {
@@ -902,7 +918,7 @@ impl Nv12Renderer {
         }
         self.on_new_frame_bound(planes.width, planes.height);
         self.ensure_textures(device, planes.width, planes.height, planes.pixel_format);
-        self.write_color_params(queue, planes.pixel_format, planes.matrix);
+        self.write_color_params(queue, planes.pixel_format, matrix);
         let uv_width = planes.width / planes.pixel_format.chroma_width_div();
         let uv_height = planes.height / planes.pixel_format.chroma_height_div();
 
@@ -2570,6 +2586,61 @@ mod tests {
             (126..=129).contains(&rgba[0]),
             "full grey level out of range: {:?}",
             &rgba[..4]
+        );
+    }
+
+    #[test]
+    fn frame_matrix_overrides_nv12_buffer_matrix_without_cloning() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut renderer = rt
+            .block_on(HeadlessVideoRenderer::new())
+            .expect("init headless wgpu Metal/Vulkan renderer");
+
+        // Build a solid NV12 buffer whose metadata claims full range, with Y = 16.
+        // Under Bt709Full, Y=16 maps to ~16; under Bt709Video, Y=16 maps to 0 (video black).
+        let mut buf = plugged_in_media::Nv12Buffer::new(16, 16, ColorMatrix::Bt709Full);
+        buf.y_plane.fill(16);
+        buf.uv_plane.fill(128);
+        let frame = VideoFrame {
+            frame_id: 1,
+            width: 16,
+            height: 16,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Video,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(buf),
+        };
+
+        let timing = renderer.render_frame(&frame).expect("render NV12 on GPU");
+        assert!(!timing.used_zero_copy);
+        let rgba = renderer.readback_rgba().expect("readback NV12 frame");
+        assert!(
+            rgba[0] <= 1 && rgba[1] <= 1 && rgba[2] <= 1,
+            "VideoFrame.matrix Bt709Video must make Y=16 black, got {:?}",
+            &rgba[..4]
+        );
+
+        // Direct uniform key check: frame.matrix (Bt709Video) must be the active colour key,
+        // not the Nv12Buffer's stale Bt709Full matrix.
+        let key = renderer
+            .core
+            .with_gpu_on(
+                native_teardown_registry(),
+                TEARDOWN_BUDGET,
+                |gpu, _health, _last_err| Ok(gpu.nv12.last_color_key),
+                |gpu| gpu.nv12.mark_retired(),
+                retire_gpu_state,
+            )
+            .expect("inspect color key");
+        assert_eq!(
+            key,
+            Some((PixelFormat::Nv12, ColorMatrix::Bt709Video)),
+            "bind_frame must honour VideoFrame.matrix over Nv12Buffer.matrix"
         );
     }
 

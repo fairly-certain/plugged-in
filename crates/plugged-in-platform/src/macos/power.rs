@@ -13,9 +13,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::macos::ffi::{
-    CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRunInMode,
-    CFRunLoopSourceRef, CFRunLoopStop, CFStringCreateWithCString, CFStringRef,
-    kCFRunLoopDefaultMode, kCFStringEncodingUTF8,
+    CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRunInMode, CFRunLoopSourceRef,
+    CFRunLoopStop, CFStringRef, CfString, kCFRunLoopDefaultMode,
 };
 use crate::power::{PowerBackend, PowerEventSink};
 use crate::traits::PlatformError;
@@ -93,27 +92,6 @@ unsafe extern "C" {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Owned `CFStringRef`, released on drop.
-struct CfString(CFStringRef);
-
-impl CfString {
-    fn new(s: &str) -> Option<Self> {
-        let c = CString::new(s.replace('\0', "")).ok()?;
-        // SAFETY: `c` is a valid NUL-terminated UTF-8 C string for the duration of the call.
-        let r = unsafe {
-            CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), kCFStringEncodingUTF8)
-        };
-        (!r.is_null()).then_some(Self(r))
-    }
-}
-
-impl Drop for CfString {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a non-null CFString we own via a `Create` call.
-        unsafe { CFRelease(self.0) };
-    }
 }
 
 /// Truncate to Apple's documented 128-character assertion-name limit.
@@ -437,7 +415,12 @@ impl PowerBackend for MacPowerBackend {
         let mut new_id = kIOPMNullAssertionID;
         // SAFETY: Valid CFStrings and a valid out-pointer for the new assertion ID.
         let rc = unsafe {
-            IOPMAssertionCreateWithName(kind.0, kIOPMAssertionLevelOn, name.0, &raw mut new_id)
+            IOPMAssertionCreateWithName(
+                kind.as_raw(),
+                kIOPMAssertionLevelOn,
+                name.as_raw(),
+                &raw mut new_id,
+            )
         };
         if rc != kIOReturnSuccess || new_id == kIOPMNullAssertionID {
             return Err(PlatformError::Unavailable(format!(
@@ -465,7 +448,7 @@ impl PowerBackend for MacPowerBackend {
         let mut in_out = *id;
         // SAFETY: Valid CFString name and a valid in/out assertion-ID pointer.
         let rc = unsafe {
-            IOPMAssertionDeclareUserActivity(name.0, kIOPMUserActiveLocal, &raw mut in_out)
+            IOPMAssertionDeclareUserActivity(name.as_raw(), kIOPMUserActiveLocal, &raw mut in_out)
         };
         if rc != kIOReturnSuccess {
             return Err(PlatformError::Unavailable(format!(

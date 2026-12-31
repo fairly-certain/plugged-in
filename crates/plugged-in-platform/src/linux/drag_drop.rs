@@ -1,15 +1,15 @@
 //! Clean-room Linux `text/uri-list` (RFC 2483 / RFC 3986) encoder, decoder, and desktop
 //! clipboard file-URI helpers for Wayland (`wl-copy`/`wl-paste`) and X11 (`xclip`).
 
-use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub use super::uri_list::{decode_uri_list, encode_uri_list};
 
 const URI_LIST_MIME: &str = "text/uri-list";
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -18,62 +18,6 @@ const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const CHILD_REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_CLIPBOARD_URI_LIST_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
-
-/// Encode absolute local paths into an RFC 2483 `text/uri-list` (`\r\n`-separated with trailing
-/// `\r\n`), percent-encoding every byte outside RFC 3986 unreserved characters plus `/`.
-///
-/// Rejects empty slices, empty paths, relative paths, and paths containing embedded NUL bytes.
-pub fn encode_uri_list(paths: &[PathBuf]) -> Result<String, String> {
-    if paths.is_empty() {
-        return Err("no file paths provided for URI list encoding".to_string());
-    }
-    let mut out = String::new();
-    for path in paths {
-        let bytes = path.as_os_str().as_bytes();
-        if bytes.is_empty() {
-            return Err("file path must not be empty".to_string());
-        }
-        if !bytes.starts_with(b"/") {
-            return Err(format!("file path must be absolute: {}", path.display()));
-        }
-        if bytes.contains(&0) {
-            return Err(format!(
-                "file path must not contain NUL byte: {}",
-                path.display()
-            ));
-        }
-        out.push_str("file://");
-        for &b in bytes {
-            if is_unreserved_or_slash(b) {
-                out.push(b as char);
-            } else {
-                let _ = write!(&mut out, "%{b:02X}");
-            }
-        }
-        out.push_str("\r\n");
-    }
-    Ok(out)
-}
-
-/// Decode an RFC 2483 `text/uri-list` into local absolute paths.
-///
-/// Skips blank lines and `#` comment lines, accepts `file:///` and `file://localhost/`, preserves
-/// raw percent-decoded bytes on Unix, and rejects non-local hosts, invalid percent escapes,
-/// non-absolute paths, and embedded NUL bytes.
-#[must_use]
-pub fn decode_uri_list(raw: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(path) = parse_local_file_uri(trimmed) {
-            out.push(path);
-        }
-    }
-    out
-}
 
 /// Canonicalise existing local `paths`, encode them as `text/uri-list`, and publish them to the
 /// user's desktop clipboard via `wl-copy` (Wayland) or `xclip` (X11 fallback).
@@ -111,71 +55,6 @@ pub fn publish_file_uris_to_clipboard(paths: &[PathBuf]) -> Result<(), String> {
 pub fn read_file_uris_from_clipboard() -> Result<Vec<PathBuf>, String> {
     let (program, args) = select_clipboard_reader()?;
     read_uri_list_with_command(program, args, CLIPBOARD_CMD_TIMEOUT)
-}
-
-#[inline]
-fn is_unreserved_or_slash(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
-}
-
-fn parse_local_file_uri(uri: &str) -> Option<PathBuf> {
-    // RFC 3986 scheme names are ASCII case-insensitive.
-    let rest = strip_prefix_ignore_ascii_case(uri, "file://")?;
-    let path_part = if let Some(after_host) = strip_prefix_ignore_ascii_case(rest, "localhost") {
-        if !after_host.starts_with('/') {
-            return None;
-        }
-        after_host
-    } else if rest.starts_with('/') {
-        rest
-    } else {
-        // Non-local authority (e.g. `file://evil.host/etc/passwd`).
-        return None;
-    };
-    let decoded = percent_decode_bytes_no_nul(path_part)?;
-    if !decoded.starts_with(b"/") {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_vec(decoded)))
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &s[prefix.len()..])
-}
-
-fn percent_decode_bytes_no_nul(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let decoded = if b == b'%' {
-            let hi = decode_hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = decode_hex_nibble(*bytes.get(i + 2)?)?;
-            i += 3;
-            (hi << 4) | lo
-        } else {
-            i += 1;
-            b
-        };
-        if decoded == 0 {
-            return None;
-        }
-        out.push(decoded);
-    }
-    Some(out)
-}
-
-#[inline]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn has_non_empty_env(name: &str) -> bool {
@@ -578,6 +457,9 @@ fn map_spawn_error(program: &str, err: &std::io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
     use super::*;
 
     #[test]

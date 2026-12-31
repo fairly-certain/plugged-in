@@ -2,6 +2,8 @@
 //! and zero-copy hardware decoders (`VideoToolbox`/`IOSurface` on iPadOS, `AMediaCodec`/
 //! `ANativeWindow` on Android) into mobile apps.
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1463,10 +1465,62 @@ pub fn mobile_network_kind_from_code(code: i32) -> plugged_in_protocol::MobileNe
     }
 }
 
+/// Parse a viewer `dial_host` string into a socket address, accepting either `host:port` /
+/// `[ipv6]:port` or a bare IPv4/IPv6 literal combined with `default_port`.
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(crate) fn parse_dial_addr(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
+    if let Ok(sa) = raw.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    Err(format!("invalid dial_host '{raw}'"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use plugged_in_protocol::CursorOwner;
+
+    #[test]
+    fn parse_dial_addr_accepts_ipv4_and_ipv6_with_or_without_ports() {
+        assert_eq!(
+            parse_dial_addr("192.168.1.5:9443", 24940).expect("ipv4 with port"),
+            "192.168.1.5:9443".parse().expect("expected addr")
+        );
+        assert_eq!(
+            parse_dial_addr("192.168.1.5", 24940).expect("ipv4 default port"),
+            "192.168.1.5:24940".parse().expect("expected addr")
+        );
+        assert_eq!(
+            parse_dial_addr("[fd00::1]:9443", 24940).expect("ipv6 with port"),
+            "[fd00::1]:9443".parse().expect("expected addr")
+        );
+        assert_eq!(
+            parse_dial_addr("fd00::1", 24940).expect("ipv6 default port"),
+            "[fd00::1]:24940".parse().expect("expected addr")
+        );
+    }
+
+    #[test]
+    fn parse_dial_addr_validates_ports() {
+        assert_eq!(
+            parse_dial_addr("127.0.0.1:65535", 24940).expect("max port"),
+            "127.0.0.1:65535".parse().expect("expected addr")
+        );
+        assert!(parse_dial_addr("127.0.0.1:65536", 24940).is_err());
+        assert!(parse_dial_addr("[::1]:65536", 24940).is_err());
+        assert!(parse_dial_addr("127.0.0.1:notaport", 24940).is_err());
+    }
+
+    #[test]
+    fn parse_dial_addr_rejects_invalid_addresses() {
+        assert!(parse_dial_addr("", 24940).is_err());
+        assert!(parse_dial_addr("not a host", 24940).is_err());
+        assert!(parse_dial_addr("example.com:24940", 24940).is_err());
+        assert!(parse_dial_addr("::1:24940", 24940).is_err());
+    }
 
     #[test]
     fn touch_down_move_up_translates_to_clamped_mouse_abs_and_button() {

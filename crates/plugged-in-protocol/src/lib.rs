@@ -20,6 +20,7 @@ pub mod seat;
 pub mod text_commit;
 pub mod tile;
 pub mod wan;
+pub(crate) mod wire;
 
 pub use barrier::{Edge, EdgeBarrier, EdgeBarrierConfig};
 pub use control::{

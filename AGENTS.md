@@ -12,7 +12,7 @@
 
 ## Architecture & Performance Invariants
 Before modifying transport, protocol, or media code, read [the measured invariants](https://github.com/fairly-certain/fairly-certain-internal/blob/main/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md). Key non-negotiables:
-- `plugged-in-protocol` and `plugged-in-core` public APIs stay `#![forbid(unsafe_code)]`; isolate all `unsafe` in `plugged-in-platform`, `plugged-in-media`, `plugged-in-ffi`, and `plugged-in-uniffi`.
+- `plugged-in-protocol` and `plugged-in-core` public APIs stay `#![forbid(unsafe_code)]`; isolate all `unsafe` in `plugged-in-platform`, `plugged-in-media`, and `plugged-in-ffi`. Mobile network transition handling (`MobileNetworkBridge`) lives in `plugged-in-protocol`.
 - Never add `wgpu`, `winit`, or `rune` dependencies to `plugged-in-core` or `plugged-in-session` (keeps embedding into `somewhere-desktop` conflict-free).
 - Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media`).
 - Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`, `SeqWindow`, `PressedKeys`).

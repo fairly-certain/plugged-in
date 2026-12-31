@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::input::{InputEvent, InputKind};
+use crate::wire::{ByteReader, ByteWriter};
 
 /// Maximum number of concurrent portal streams tracked by [`PortalInputRouter`].
 pub const MAX_PORTAL_STREAMS: usize = 8;
@@ -388,11 +389,11 @@ fn remap_mouse_abs(mut event: InputEvent, local: (f32, f32)) -> InputEvent {
 #[inline]
 #[must_use]
 pub fn encode_portal_keyframe_request(stream_id: u8, stream_gen: u32) -> [u8; 9] {
-    let mut out = [0u8; PORTAL_KEYFRAME_REQUEST_WIRE_LEN];
-    out[0..4].copy_from_slice(&MAGIC_PKFR);
-    out[4] = stream_id;
-    out[5..9].copy_from_slice(&stream_gen.to_le_bytes());
-    out
+    let mut w = ByteWriter::<PORTAL_KEYFRAME_REQUEST_WIRE_LEN>::new();
+    let _ = w.write_magic(MAGIC_PKFR);
+    let _ = w.write_u8(stream_id);
+    let _ = w.write_u32_le(stream_gen);
+    w.into_array()
 }
 
 /// Decodes a `PKFR` portal keyframe request datagram, validating exact length, magic, and
@@ -400,14 +401,14 @@ pub fn encode_portal_keyframe_request(stream_id: u8, stream_gen: u32) -> [u8; 9]
 #[inline]
 #[must_use]
 pub fn decode_portal_keyframe_request(buf: &[u8]) -> Option<(u8, u32)> {
-    if buf.len() != PORTAL_KEYFRAME_REQUEST_WIRE_LEN || buf[0..4] != MAGIC_PKFR {
-        return None;
-    }
-    let stream_id = buf[4];
+    let mut r = ByteReader::new(buf);
+    r.expect_len(PORTAL_KEYFRAME_REQUEST_WIRE_LEN)?;
+    r.expect_magic(MAGIC_PKFR)?;
+    let stream_id = r.read_u8()?;
     if !(PORTAL_STREAM_ID_MIN..=PORTAL_STREAM_ID_MAX).contains(&stream_id) {
         return None;
     }
-    let stream_gen = u32::from_le_bytes(buf[5..9].try_into().ok()?);
+    let stream_gen = r.read_u32_le()?;
     Some((stream_id, stream_gen))
 }
 
@@ -415,11 +416,11 @@ pub fn decode_portal_keyframe_request(buf: &[u8]) -> Option<(u8, u32)> {
 #[inline]
 #[must_use]
 pub fn encode_portal_rect_ack(stream_id: u8, generation: u32) -> [u8; PORTAL_RECT_ACK_WIRE_LEN] {
-    let mut out = [0u8; PORTAL_RECT_ACK_WIRE_LEN];
-    out[0..4].copy_from_slice(&MAGIC_PRCA);
-    out[4] = stream_id;
-    out[5..9].copy_from_slice(&generation.to_le_bytes());
-    out
+    let mut w = ByteWriter::<PORTAL_RECT_ACK_WIRE_LEN>::new();
+    let _ = w.write_magic(MAGIC_PRCA);
+    let _ = w.write_u8(stream_id);
+    let _ = w.write_u32_le(generation);
+    w.into_array()
 }
 
 /// Decodes a `PRCA` portal layout acknowledgement datagram, validating exact length, magic, and
@@ -427,14 +428,14 @@ pub fn encode_portal_rect_ack(stream_id: u8, generation: u32) -> [u8; PORTAL_REC
 #[inline]
 #[must_use]
 pub fn decode_portal_rect_ack(buf: &[u8]) -> Option<(u8, u32)> {
-    if buf.len() != PORTAL_RECT_ACK_WIRE_LEN || buf[0..4] != MAGIC_PRCA {
-        return None;
-    }
-    let stream_id = buf[4];
+    let mut r = ByteReader::new(buf);
+    r.expect_len(PORTAL_RECT_ACK_WIRE_LEN)?;
+    r.expect_magic(MAGIC_PRCA)?;
+    let stream_id = r.read_u8()?;
     if !(PORTAL_STREAM_ID_MIN..=PORTAL_STREAM_ID_MAX).contains(&stream_id) {
         return None;
     }
-    let generation = u32::from_le_bytes(buf[5..9].try_into().ok()?);
+    let generation = r.read_u32_le()?;
     Some((stream_id, generation))
 }
 

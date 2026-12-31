@@ -2,7 +2,7 @@
 //!
 //! ## Architectural Invariants
 //! 1. **Isolated sibling crate:** Never linked by `plugged-in-transport`, `plugged-in-core`,
-//!    `plugged-in-wgpu`, or `plugged-in-uniffi`. `plugged-in-session` links it only behind its
+//!    `plugged-in-wgpu`; `MobileNetworkBridge` lives in `plugged-in-protocol`. `plugged-in-session` links it only behind its
 //!    default-on `iroh-wan` feature (Tier 3 `LegPair::Iroh`); `default-features = false`
 //!    callers stay iroh-free.
 //! 2. **Dual `VO`/`VI` QUIC Split (Invariant #1):** `SessionRole::Input` (`VO`,

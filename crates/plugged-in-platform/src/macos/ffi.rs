@@ -3,7 +3,7 @@
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 
 pub type CFTypeRef = *const c_void;
 pub type CFAllocatorRef = *const c_void;
@@ -21,6 +21,80 @@ pub type CGKeyCode = u16;
 pub type CGEventFlags = u64;
 pub type CGEventMask = u64;
 pub type CGDisplayModeRef = *mut c_void;
+
+/// Raw CoreFoundation pointer type that can be null-checked and passed to `CFRelease`.
+pub trait CfPointer: Copy {
+    fn is_null_ptr(self) -> bool;
+    fn as_cf_type_ref(self) -> CFTypeRef;
+}
+
+impl CfPointer for CFTypeRef {
+    fn is_null_ptr(self) -> bool {
+        self.is_null()
+    }
+
+    fn as_cf_type_ref(self) -> CFTypeRef {
+        self
+    }
+}
+
+/// Owned CoreFoundation object (`Create`/`Copy` +1 reference), `CFRelease`d on drop.
+pub struct CfOwned<T: CfPointer>(pub T);
+
+impl<T: CfPointer> CfOwned<T> {
+    /// Wrap a +1 owned CoreFoundation pointer, returning `None` when it is null.
+    pub fn new(ptr: T) -> Option<Self> {
+        if ptr.is_null_ptr() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+}
+
+impl<T: CfPointer> Drop for CfOwned<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null CF object we own via a `Create`/`Copy` call.
+        unsafe { CFRelease(self.0.as_cf_type_ref()) };
+    }
+}
+
+/// Owned `CFStringRef` created from UTF-8, released on drop.
+pub struct CfString(CfOwned<CFStringRef>);
+
+impl CfString {
+    /// Create a UTF-8 `CFString` from `s` (interior NUL bytes stripped), or `None` on failure.
+    pub fn new(s: &str) -> Option<Self> {
+        let c = CString::new(s.replace('\0', "")).ok()?;
+        // SAFETY: `c` is a valid NUL-terminated UTF-8 C string for the duration of the call.
+        let r = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), kCFStringEncodingUTF8)
+        };
+        CfOwned::new(r).map(Self)
+    }
+
+    /// Borrow the underlying `CFStringRef`.
+    pub fn as_raw(&self) -> CFStringRef {
+        self.0.0
+    }
+}
+
+/// Owned `CGDisplayModeRef` (+1 from `CGDisplayCopyDisplayMode`), released on drop.
+pub struct CgDisplayMode(pub CGDisplayModeRef);
+
+impl CgDisplayMode {
+    /// Wrap a +1 display mode, returning `None` when it is null.
+    pub fn new(ptr: CGDisplayModeRef) -> Option<Self> {
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+}
+
+impl Drop for CgDisplayMode {
+    fn drop(&mut self) {
+        // SAFETY: `CGDisplayModeRelease` accepts the mode we own from `CGDisplayCopyDisplayMode`.
+        unsafe { CGDisplayModeRelease(self.0) };
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -377,4 +451,15 @@ pub fn is_secure_event_input_enabled() -> bool {
     }
     // SAFETY: Pure read-only public Carbon HIToolbox query with no preconditions.
     unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_pointers_produce_none_without_releasing() {
+        assert!(CfOwned::<CFTypeRef>::new(std::ptr::null()).is_none());
+        assert!(CgDisplayMode::new(std::ptr::null_mut()).is_none());
+    }
 }

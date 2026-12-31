@@ -22,7 +22,7 @@ kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
 fact = "plugged-in-protocol and plugged-in-core stay #![forbid(unsafe_code)], and plugged-in-core / plugged-in-session never depend on wgpu, winit, or rune."
-fix = "Isolate unsafe in platform/media/ffi/uniffi and keep GPU/UI crates confined to plugged-in-wgpu and desktop apps."
+fix = "Isolate unsafe in platform/media/ffi and keep GPU/UI crates confined to plugged-in-wgpu and desktop apps."
 path_globs = ["crates/plugged-in-protocol/**", "crates/plugged-in-core/**", "crates/plugged-in-session/**"]
 trust = "human-authored"
 

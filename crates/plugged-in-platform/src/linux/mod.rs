@@ -14,6 +14,7 @@ pub mod screencast;
 pub mod uhid;
 pub mod uhid_touchpad;
 pub mod uinput;
+mod uri_list;
 
 pub use capture::{LinuxCaptureControl, run_wayland_capture};
 pub use clipboard::LinuxClipboard;
