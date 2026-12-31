@@ -1,45 +1,75 @@
 # Agent Guidelines for `plugged-in`
 
-## Shared Working Tree & Orientation
-- Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage ONLY explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
-- Note: `fairly-certain/plugged-in` is a symlink to `~/plugged-in`, so opening it directly misses the workspace `AGENTS.md`. For suite routing, remote builds (`SOMEWHERE_CONTEXT=default sw compute brief` / `sw provider list`), and workspace health checks, see `~/Development/fairly-certain/AGENTS.md` (and `~/Development/fairly-certain/fairly-certain-internal/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md`).
+Suite routing, git staging, remote builds (`sw`), and Ohm policy live in `../AGENTS.md`; read
+it first. This repo is a symlink to `~/plugged-in`. Measured invariants:
+`fairly-certain-internal/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md`.
 
-## Clean-Room IP Hygiene (Non-Negotiable)
-- This repository is licensed under **`Apache-2.0`** (see `LICENSE`).
-- **NEVER** copy, translate, or reference source code, struct names, wire opcodes, or lookup tables from GPL/LGPL projects (Deskflow, Synergy, Input Leap, Lan Mouse).
-- Derive OS integrations solely from official SDK documentation (Apple Quartz/ScreenCaptureKit/VideoToolbox, Wayland `libei`/`xdg-desktop-portal`, USB HID Usage Tables 1.4, IETF QUIC RFC 9000/9221).
-- All dependencies must pass `deny.toml` (permissive licenses only; zero GPL/LGPL/AGPL).
+## Clean-room IP hygiene (non-negotiable)
+- Licensed **Apache-2.0** (`LICENSE`). Zero GPL/LGPL/AGPL, enforced by `deny.toml`.
+- **Never** copy, translate, or reference source, struct names, wire opcodes, or tables from
+  Deskflow, Synergy, Input Leap, or Lan Mouse.
+- Derive OS integrations only from official SDK docs (Apple Quartz/ScreenCaptureKit/
+  VideoToolbox, Wayland `libei`/`xdg-desktop-portal`, USB HID Usage Tables 1.4, RFC 9000/9221).
 
-## Architecture & Performance Invariants
-Before modifying transport, protocol, or media code, read [the measured invariants](https://github.com/fairly-certain/fairly-certain-internal/blob/main/products/plugged-in/docs/LESSONS_AND_INVARIANTS.md). Key non-negotiables:
-- `plugged-in-protocol` and `plugged-in-core` public APIs stay `#![forbid(unsafe_code)]`; isolate all `unsafe` in `plugged-in-platform`, `plugged-in-media`, and `plugged-in-ffi`. Mobile network transition handling (`MobileNetworkBridge`) lives in `plugged-in-protocol`.
-- Never add `wgpu`, `winit`, or `rune` dependencies to `plugged-in-core` or `plugged-in-session` (keeps embedding into `somewhere-desktop` conflict-free).
-- Keep Input and Media on **separate QUIC connections** (`SessionRole::Input` vs `SessionRole::Media`).
-- Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`, `SeqWindow`, `PressedKeys`).
-- **Mechanical boundaries & contracts:** `clippy.toml` bans ambient `rand::random`/`rand::rng`, hot-path `File::sync_all`/`sync_data`, `std::thread::yield_now`, and `tokio::process::Command::new` outside marked `home(...)` sites (verified by `bash lint/planted/check.sh`). See `.offcut/contracts.toml` for canonical owners (`plugged-in-media::wire`, `plugged-in-core::clipboard::test_support`).
+## Architecture invariants
+- `plugged-in-protocol` and `plugged-in-core` stay `#![forbid(unsafe_code)]`; all `unsafe` is
+  isolated in `plugged-in-platform`, `plugged-in-media`, `plugged-in-ffi`. Mobile network
+  transitions (`MobileNetworkBridge`) live in `plugged-in-protocol`.
+- Never add `wgpu`, `winit`, or `rune` to `plugged-in-core` or `plugged-in-session` (keeps
+  embedding into `somewhere-desktop` conflict-free). Both are checked in `scripts/check.sh`.
+- Input and Media ride **separate QUIC connections** (`SessionRole::Input` vs `Media`).
+- Zero heap allocations on the input hot path (`rtrb` SPSC rings, 32B `InputEvent`,
+  `SeqWindow`, `PressedKeys`).
 
-## Multi-Speed Media & 120 Hz Hill-Climb Invariants (Cycles 1–11)
-- **All 6 network tiers must stay green together:** Every ABR, FEC, reassembler, or TX-pacing change must keep `cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2` (`6/6` passing: Gigabit LAN 120 Hz zero-FEC, Fast WAN 55 ms burst-FEC matched `burst <= fec`, Constrained 4G/LTE 20 ms jitter `60 fps`, Near-3G `< 1.2 Mbps` actual emitted wire+FEC budget with `<= 5 s` recovery, plus the remaining matrix cases).
-- **Single source of truth for sender/receiver predicates:** Keep `uses_deferred_parity` (`1–2` data slices with any parity, `3–4` data slices with full 1:1 parity) and `DEFAULT_REORDER_GRACE_US` in `plugged-in-media::wire` (never duplicate thresholds or hardcode numeric grace values in `plugged-in-session`).
-- **Recovery-IDR protection & eviction deduplication:** `FrameReassembler` must protect in-flight keyframes against eviction by dependent P-frames (including while `needs_keyframe == true`), allow FEC-aware reorder grace up to `fec_slices.max(2)`, and keep monotonic `evicted_through` accounting so late slices never inflate VACK loss.
-- **Buffer alignment:** Keep `MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (`10` at 120 Hz) so a recovered IDR plus buffered dependent P-frames never overflows the decode queue.
-- **Platform encoder defaults:** Keep Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF (explicit `{fps}/1` for `PipeWireVirtual`) and macOS VideoToolbox `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER <= 1.5`. Never reintroduce hardcoded `60 fps` ceilings on negotiated paths (legacy fallback only when receiver omits `max_fps`).
+## Multi-speed media & 120 Hz hill-climb (cycles 1–11)
+- All 6 network tiers stay green together: every ABR/FEC/reassembler/TX-pacing change must keep
+  `cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2`
+  at 6/6 (Gigabit LAN 120 Hz zero-FEC, Fast WAN 55 ms burst-FEC with `burst <= fec`,
+  Constrained 4G 20 ms jitter 60 fps, Near-3G `< 1.2 Mbps` emitted wire+FEC budget with
+  `<= 5 s` recovery, plus the remaining cases).
+- `FrameReassembler` must protect in-flight keyframes from eviction by dependent P-frames
+  (including while `needs_keyframe`), allow FEC-aware reorder grace up to `fec_slices.max(2)`,
+  and keep monotonic `evicted_through` accounting so late slices never inflate VACK loss.
+- Keep `MAX_DECODE_QUEUE_FRAMES >= REASSEMBLER_MAX_IN_FLIGHT_FRAMES` (10 at 120 Hz), asserted at
+  compile time in `pinned/viewer.rs`.
+- Platform encoder defaults: Linux physical PipeWire monitors on `max-framerate=0/1` DMA-BUF
+  (explicit `{fps}/1` for `PipeWireVirtual`); macOS `VT_DATA_RATE_LIMIT_DEFAULT_MULTIPLIER`
+  in `(1.0, 1.5]`. Never reintroduce a hardcoded 60 fps ceiling on a negotiated path.
 
-## Local Rust Builds (Ohm)
-- Use `RUSTUP_TOOLCHAIN=ohm make check` for local development `check`, `clippy`, `fmt`, and `test` loops (the `Makefile` exports `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir`, and `RUSTFLAGS=` on Linux `x86_64` so Ohm uses `wild` cleanly).
-- For direct cargo calls on Linux `x86_64`, run `RUSTFLAGS="" cargo +ohm <cmd>`.
-- Use stock `cargo` (`1.100.0`) for `--release` benchmarks (`plugged-in-bench`), release installs, and CI.
+## Canonical owners
+| Concern | Owner |
+|---|---|
+| FEC/reorder predicates (`uses_deferred_parity`, `DEFAULT_REORDER_GRACE_US`) | `plugged-in-media::wire` |
+| Reassembler construction (`new_viewer_reassembler`) | `plugged-in-session::viewer` |
+| CoreFoundation ownership (`CfOwned`, `CgDisplayMode`, `CfMachPort`) | `plugged-in-platform::macos::ffi` |
+| Clipboard test doubles | `plugged-in-core::clipboard::test_support` |
+| Boundary bans (rand/fsync/yield/subprocess) | `clippy.toml` + `lint/planted/check.sh` |
 
-## Required Verification Before Committing
-Run `make check` (`scripts/check.sh --fast`, with Linux `LD_LIBRARY_PATH` when `/usr/lib/x86_64-linux-gnu` exists and `RUST_MIN_STACK=8388608` exported automatically) and `make hooks` once to activate `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for staged-snapshot codesign, external-types, and `rustfmt --edition 2024 --check` on staged `.rs` files only.
-On Linux hosts with AMD/Intel VA-API, also use a temporary `GST_REGISTRY` (removed on exit) and `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention:
+Never duplicate a threshold or hardcode a numeric grace value in `plugged-in-session`.
+
+## Checks
 ```sh
-make check
+RUSTUP_TOOLCHAIN=ohm make check     # scripts/check.sh --fast; also make fmt/clippy/test
+make lint-planted                   # clippy.toml paths still fire
+make ast-grep                       # lint/ast-grep rules + unused suppressions
+make deny                           # licenses, advisories, bans, sources
+make hooks                          # once: core.hooksPath=.githooks
 cargo test -p plugged-in-session --test phase6_multispeed_hillclimb -- --test-threads=2
-cargo run --release -p plugged-in-bench -- suite
-cargo run --release -p plugged-in-bench -- diagnose
+cargo run --release -p plugged-in-bench -- suite      # and `diagnose`
 ```
-For live hardware traces, verify with `plugged-in-bench analyze-trace <host.jsonl> <viewer.jsonl> --gate <loopback-120|wan-120|wan-60>`.
-Add `--perfetto-out <file.json>` (and optional `--rune-trace <rune.json>`) to diagnose in `ui.perfetto.dev` or query with PerfettoSQL (see the `perfetto-trace` skill).
-`scripts/hillclimb-session.py --perfetto` exports `<run_dir>/session.perfetto.json` on every run and auto-exports it on failure, `telemetry_gap`, or flight-recorder dumps. After macOS app bundle installs, run `python3 scripts/check-macos-codesign-contract.py --verify-installed`.
-Every hard regression gate (`hot_allocs == 0`, `stuck_keys == 0`, `mouse_drift == (0, 0)`, `roam_rebind_ms < 250ms`, and tightened `diagnose` loss/P99 budgets) must pass with zero warnings.
+- `scripts/hillclimb-session.py --perfetto` exports `<run_dir>/session.perfetto.json` on every
+  run and on failure/`telemetry_gap`/flight-recorder dumps; query in `ui.perfetto.dev`.
+- `plugged-in-bench analyze-trace <host.jsonl> <viewer.jsonl> --gate <loopback-120|wan-120|wan-60>`
+  for live hardware traces; add `--perfetto-out <file.json>`.
+- Linux hosts with AMD/Intel VA-API: use a temporary `GST_REGISTRY` (removed on exit) and
+  `--test-threads=4` for `plugged-in-session --lib` to avoid parallel VCN teardown contention.
+- After macOS app bundle installs: `python3 scripts/check-macos-codesign-contract.py --verify-installed`.
+
+## Non-mechanical traps
+- Every hard regression gate (`hot_allocs == 0`, `stuck_keys == 0`, `mouse_drift == (0, 0)`,
+  `roam_rebind_ms < 250 ms`, tightened `diagnose` loss/P99 budgets) must pass with zero warnings.
+- `plugged-in-agent.socket` binds to `graphical-session.target` and the service must never set
+  `ConditionEnvironment=`; the pair otherwise hits systemd's trigger limit and unlinks
+  `seat.sock` on GNOME logout/re-login (guarded in `scripts/check.sh`).
+- `ReleaseAll` never uses `seq = 0`; epoch fencing is mandatory.
+- Production viewers build `FrameReassembler` only via `new_viewer_reassembler()`.

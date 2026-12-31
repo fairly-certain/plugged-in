@@ -1,0 +1,105 @@
+id: no-unlocked-ffi-release-in-drop
+valid:
+  # The real shape in `MacViewerInputTap::drop`: the `live_handles` guard is taken before the
+  # teardown and stays held across every FFI call.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            let live = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((rl_raw, port_raw)) = *live {
+                unsafe {
+                    if port_raw != 0 {
+                        CGEventTapEnable(port_raw as CFMachPortRef, false);
+                    }
+                    if rl_raw != 0 {
+                        let rl = rl_raw as CFRunLoopRef;
+                        CFRunLoopStop(rl);
+                        CFRunLoopWakeUp(rl);
+                    }
+                }
+            }
+        }
+    }
+  # A guard taken in an `if let` condition covers its body.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            if let Ok(mut live) = self.shared.live_handles.lock() {
+                unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+                *live = None;
+            }
+        }
+    }
+  # Same block, no nesting: the guard is a preceding sibling statement.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            let _guard = self.shared.live_handles.lock().unwrap();
+            unsafe { CFRunLoopStop(self.run_loop as CFRunLoopRef) };
+        }
+    }
+  - |
+    fn drop_unrelated(self) {
+        CGEventTapEnable(ptr::null_mut(), false);
+    }
+  - |
+    fn stop(&self) {
+        let _guard = self.tap_enable_lock.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+    }
+invalid:
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            unsafe {
+                CGEventTapEnable(self.tap_port as CFMachPortRef, false);
+                CFRunLoopStop(self.run_loop as CFRunLoopRef);
+            }
+        }
+    }
+  - |
+    impl Drop for CfOwner {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+  # `clock()` is not `lock()`: a substring match must never count as the guard.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            let t = clock();
+            unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+            let _ = t;
+        }
+    }
+  # A lock acquired *after* the release does not cover it.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+            let live = self.shared.live_handles.lock().unwrap();
+            let _ = live;
+        }
+    }
+  # A release before the guard stays reported even when a second call follows the guard.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+            let live = self.shared.live_handles.lock().unwrap();
+            unsafe { CFRunLoopStop(self.run_loop as CFRunLoopRef) };
+            let _ = live;
+        }
+    }
+  # Some other mutex is not the `live_handles` guard.
+  - |
+    impl Drop for MacViewerInputTap {
+        fn drop(&mut self) {
+            let _guard = self.tap_enable_lock.lock().unwrap();
+            unsafe { CGEventTapEnable(self.tap_port as CFMachPortRef, false) };
+        }
+    }

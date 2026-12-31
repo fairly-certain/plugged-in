@@ -1,0 +1,45 @@
+# A bare `CFRelease($P)` / `CGDisplayModeRelease($P)` outside an `impl Drop` is an
+# ownership transfer the borrow checker cannot see: any early `return`, `?`, or panic
+# between the `Create`/`Copy` (+1) call and the release leaks the object, and a second
+# release over-releases it. Wrap the +1 pointer in `CfOwned`/`CgDisplayMode`/`CfMachPort`
+# (crates/plugged-in-platform/src/macos/ffi.rs) so `Drop` performs the single release, or
+# move the release into a scoped guard.
+#
+# Scope: bare `CFRelease(...)` / `CGDisplayModeRelease(...)` calls only. Qualified paths such as
+# `ffi::CFRelease(...)` still escape this rule and are the next slice of debt to shrink.
+#
+# Existing debt is allowlisted per file below (shrink-only: never add a new file here).
+id: no-raw-cf-release
+language: rust
+severity: error
+message: bare `$FUNC(...)` outside `impl Drop` leaks or double-releases a CoreFoundation object; use an RAII owner (`CfOwned`/`CgDisplayMode`/`CfMachPort`) or a scoped guard
+note: "Wrap the +1 `Create`/`Copy` pointer in `CfOwned`/`CgDisplayMode`/`CfMachPort` and let `Drop` release it, or release through a scoped guard. A deliberate one-off release may be suppressed with `// ast-grep-ignore: no-raw-cf-release -- <why>`."
+files:
+  - "**/*.rs"
+ignores:
+  # Shrink debt: one-shot `Create` -> use -> `CFRelease` sequences inside a single
+  # function. Each becomes leak-prone on an early return; convert to `CfOwned` when touched.
+  - "crates/plugged-in-platform/src/macos/inject.rs"
+  - "crates/plugged-in-platform/src/macos/driver.rs"
+  - "crates/plugged-in-platform/src/macos/ffi.rs"
+  - "crates/plugged-in-platform/src/macos/viewer_tap.rs"
+  - "crates/plugged-in-platform/src/net_monitor.rs"
+  - "crates/plugged-in-platform/src/permissions.rs"
+  - "crates/plugged-in-platform/src/source_probe.rs"
+  - "crates/plugged-in-media/src/apple/mic_capture.rs"
+  - "crates/plugged-in-media/src/macos/virtual_cam.rs"
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: identifier
+        regex: "^(CFRelease|CGDisplayModeRelease)$"
+    - not:
+        inside:
+          stopBy: end
+          kind: impl_item
+          has:
+            field: trait
+            kind: type_identifier
+            regex: "^Drop$"

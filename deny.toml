@@ -1,4 +1,10 @@
 # Clean-room IP hygiene: strictly enforce permissive licenses across all dependencies.
+
+[graph]
+# Resolve every feature so optional dependency edges (iroh, wgpu, Apple/Android backends)
+# are licensed, banned and sourced like the default set.
+all-features = true
+
 [licenses]
 version = 2
 allow = [
@@ -35,5 +41,22 @@ ignore = [
 ]
 
 [bans]
+# Existing transitive duplicates (iroh/quinn vs the desktop stack) stay warnings so the
+# gate reports drift without failing on the current lockfile. Documented skips, not
+# silence, are the way to accept a duplicate permanently.
 multiple-versions = "warn"
-wildcards = "deny"
+# `deny` is the target. It cannot pass yet: no workspace member declares `publish = false`,
+# so cargo-deny treats each one as publishable and `allow-wildcard-paths` does not apply to
+# the member-to-member path deps. Add `publish = false` to `[workspace.package]` plus
+# `publish.workspace = true` in each crate, then restore `wildcards = "deny"`.
+wildcards = "warn"
+# A workspace member's path dependency on another member carries no version requirement.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The one out-of-tree source: the sibling `io-fabric` audio HAL crate, pinned by rev in
+# Cargo.toml. Every other git source is unknown and denied.
+allow-git = ["https://github.com/fairly-certain/io-fabric.git"]

@@ -3,7 +3,7 @@
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -euo pipefail -c
 
-.PHONY: check check-full fmt clippy test bench-build codesign hooks
+.PHONY: check check-full fmt clippy test bench-build codesign hooks lint-planted ast-grep deny
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -52,6 +52,18 @@ bench-build:
 
 codesign:
 	python3 scripts/check-macos-codesign-contract.py
+
+# Proof that every clippy.toml disallowed-methods path fires on a planted crate.
+lint-planted:
+	bash lint/planted/check.sh
+
+# Structural guards: rule self-tests, then a scan with unused suppressions as errors.
+ast-grep:
+	bash scripts/ast-grep.sh
+
+# License, advisory, ban and source hygiene; stale exceptions and undetected advisories fail.
+deny:
+	cargo deny check --deny advisory-not-detected --deny unnecessary-skip
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

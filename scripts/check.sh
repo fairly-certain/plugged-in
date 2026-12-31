@@ -22,6 +22,16 @@ grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-transport-iroh/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-seat-client/src/lib.rs
 grep -q '#!\[forbid(unsafe_code)\]' crates/plugged-in-agent/src/main.rs
+# Planted proof that every active clippy.toml disallowed-methods path resolves and fires
+# (a typo or dropped dependency there otherwise fails silently).
+bash lint/planted/check.sh
+# Path dependencies must stay inside this checkout; --self-test plants an escaping path dep
+# and a local file:// git source and proves both are rejected.
+python3 scripts/check-path-deps.py --self-test
+python3 scripts/check-path-deps.py
+# ast-grep structural guards (rule self-tests + scan with unused suppressions as errors).
+# Skips with a warning when ast-grep is absent locally; hard-fails whenever CI is set.
+bash scripts/ast-grep.sh
 # Offline public-API leak guard (no quinn/noq/iroh/tokio types in transport/protocol/lean-core signatures)
 python3 scripts/check-external-types.py
 # Bidirectional C-header + JNI symbol drift guard (self-test then repository check)
@@ -563,9 +573,12 @@ check_pifs_lazy_caches_prod(
 PY
 echo "    OK: forbid(unsafe_code), external-types guard, lean core split, zero UI/GPU deps in core+session, aws-lc-rs/TLS1.3-only, clean ReleaseAll seq, hill-climb invariants"
 
-echo "==> [2/7] License & advisory hygiene (cargo-deny)"
+echo "==> [2/7] License, advisory, ban & source hygiene (cargo-deny)"
 if command -v cargo-deny >/dev/null 2>&1; then
-  cargo deny check licenses advisories
+  # All four checks, with stale `skip`/`ignore` entries and advisories that the database no
+  # longer reports promoted to errors, so a fixed advisory or wildcard cannot linger as an
+  # unexamined exception.
+  cargo deny check --deny advisory-not-detected --deny unnecessary-skip
 elif [[ "${CI:-}" == "1" || "${CI:-}" == "true" ]]; then
   echo "FAIL: cargo-deny is required when CI is set" >&2
   exit 1

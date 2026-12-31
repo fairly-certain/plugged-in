@@ -1,0 +1,50 @@
+name: Advisory Schedule
+
+# Daily advisory, ban and source sweep for the dependency graph.
+#
+# `cargo-deny check advisories` only reports a new RUSTSEC advisory when something runs it,
+# so the pull-request gate alone leaves a quiet repository exposed between merges. This
+# scheduled run fails the workflow (and notifies the default branch) as soon as a yanked
+# crate, an unsound/unmaintained dependency, an unknown registry or an unapproved git source
+# appears in Cargo.lock.
+#
+# `--deny unnecessary-skip` also fails on an `ignore`/`skip` entry that no longer matches
+# anything, so accepted exceptions cannot outlive the advisory they were written for.
+# `--deny advisory-not-detected` fails when an advisory an `ignore` entry names is no longer
+# reported at all (withdrawn or re-published under a new id), so the exception list cannot
+# silently drift away from the database.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  deny:
+    name: cargo-deny advisories, bans & sources
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - name: Install cargo-deny
+        run: |
+          set -euo pipefail
+          cargo install cargo-deny --locked --version 0.20.2
+
+      - name: Check advisories, bans and sources
+        run: cargo deny check --deny advisory-not-detected --deny unnecessary-skip advisories bans sources

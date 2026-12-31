@@ -53,6 +53,16 @@ pub fn marked() {
 RS
 
 target_dir="${CARGO_TARGET_DIR:-$root/target/planted}"
+
+# A fresh runner has an empty cargo cache, so `--offline` alone cannot resolve `rand`/`tokio`
+# from the copied lockfile. Fetch first (offline when the cache is already warm, online only when
+# it is cold), then keep the clippy run itself offline so a missing crate fails loudly instead of
+# silently reaching the network. The copied lockfile still pins the versions used. The probe's own
+# stderr is dropped because a cold cache is expected to fail it; the fallback fetch reports.
+if ! cargo fetch --offline --quiet --manifest-path "$crate/Cargo.toml" 2>/dev/null; then
+  cargo fetch --quiet --manifest-path "$crate/Cargo.toml"
+fi
+
 CLIPPY_CONF_DIR="$root" cargo clippy --quiet --offline \
   --manifest-path "$crate/Cargo.toml" \
   --target-dir "$target_dir" --message-format=json \

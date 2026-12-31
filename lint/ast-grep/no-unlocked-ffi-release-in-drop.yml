@@ -1,0 +1,84 @@
+# `MacViewerInputTap::drop` tears the tap down under the `live_handles` mutex, and the tap
+# worker only clears `live_handles` / drops `port` and `source` while holding that same mutex.
+# Holding the `live_handles` guard across the FFI teardown is therefore what keeps both
+# `CFMachPortRef`/`CFRunLoopRef` handles alive; any other lock (including `tap_enable_lock`,
+# which only serialises `CGEventTapEnable` transitions on the live path) does not, and a guard
+# taken after the release does not cover it either.
+#
+# Any FFI call that mutates or releases a tap/run-loop handle inside `fn drop` must be preceded,
+# in the same block, by a statement that acquires `self...live_handles.lock()`. Take that guard
+# first, or hand the transition to the worker thread that owns the handle and join it.
+id: no-unlocked-ffi-release-in-drop
+language: rust
+severity: error
+message: FFI handle mutation/release in `fn drop` runs without the `live_handles` guard held; take that guard first or defer to the owning thread
+note: "Acquire `self...live_handles.lock()` before touching `CFMachPortRef`/`CFRunLoopRef` handles in `Drop` (the worker clears `live_handles` and drops the handles under that lock), or signal the owning thread and join it."
+files:
+  - "crates/plugged-in-platform/src/macos/viewer_tap.rs"
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: identifier
+        regex: "^(CFRelease|CGDisplayModeRelease|CGEventTapEnable|CFRunLoopStop|CFRunLoopWakeUp|CFRunLoopRemoveSource)$"
+    - inside:
+        stopBy: end
+        kind: function_item
+        has:
+          field: name
+          kind: identifier
+          regex: "^drop$"
+    # The guard must be a preceding sibling statement of the statement that contains this call,
+    # so a lock taken *after* the release, a differently named lock, and `let t = clock();` all
+    # still report.
+    - not:
+        any:
+          - inside:
+              stopBy: end
+              kind: expression_statement
+              follows:
+                stopBy: end
+                kind: let_declaration
+                has:
+                  stopBy: end
+                  kind: call_expression
+                  all:
+                    - has:
+                        field: function
+                        kind: field_expression
+                        has:
+                          field: field
+                          kind: field_identifier
+                          regex: "^lock$"
+                    - has:
+                        stopBy: end
+                        kind: field_expression
+                        has:
+                          field: field
+                          kind: field_identifier
+                          regex: "^live_handles$"
+          # `if let Ok(mut guard) = self.live_handles.lock() { ... }` guards its body just as well.
+          - inside:
+              stopBy: end
+              kind: if_expression
+              has:
+                kind: let_condition
+                has:
+                  stopBy: end
+                  kind: call_expression
+                  all:
+                    - has:
+                        field: function
+                        kind: field_expression
+                        has:
+                          field: field
+                          kind: field_identifier
+                          regex: "^lock$"
+                    - has:
+                        stopBy: end
+                        kind: field_expression
+                        has:
+                          field: field
+                          kind: field_identifier
+                          regex: "^live_handles$"

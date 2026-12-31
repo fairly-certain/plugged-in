@@ -37,7 +37,7 @@ install_packages() {
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
     libva-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers \
     nftables iproute2 conntrack \
-    qemu-system-x86 busybox-static cpio acl
+    qemu-system-x86 busybox-static cpio acl unzip
 }
 
 # Sets $version to the kernel that linux-image-generic names, and downloads its packages. A
@@ -53,7 +53,7 @@ download_kernel() {
 }
 
 refreshed=
-mkdir -p "$APT_KEEP"/{lists,archives}/partial "$APT_KEEP/kernel"
+mkdir -p "$APT_KEEP"/{lists,archives}/partial "$APT_KEEP/kernel" "$APT_KEEP/tools"
 [[ -n "$(find "$APT_KEEP/lists" -maxdepth 1 -name '*Release')" ]] || refresh
 
 with_lists install_packages
@@ -67,6 +67,21 @@ if ! command -v cargo-deny >/dev/null 2>&1; then
   echo "${deny_sha}  ${deny_tar}" | sha256sum -c -
   sudo tar -xzf "$deny_tar" --strip-components=1 -C /usr/local/bin "cargo-deny-${deny_ver}-x86_64-unknown-linux-musl/cargo-deny"
   rm -f "$deny_tar"
+fi
+
+# Install pinned ast-grep: scripts/check.sh runs scripts/ast-grep.sh, which hard-fails when CI is
+# set and ast-grep is missing. The release archive is kept in $APT_KEEP so a restored cache skips
+# the download. The musl build carries no glibc floor to satisfy.
+if ! command -v ast-grep >/dev/null 2>&1; then
+  ast_grep_ver="0.51.4"
+  ast_grep_sha="10a99323a6318be293dcbc3e4b796a51594153251e0731befe07d6242044b88a"
+  ast_grep_zip="$APT_KEEP/tools/ast-grep-${ast_grep_ver}-x86_64-unknown-linux-musl.zip"
+  if [[ ! -f "$ast_grep_zip" ]]; then
+    curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/${ast_grep_ver}/app-x86_64-unknown-linux-musl.zip" -o "$ast_grep_zip"
+  fi
+  echo "${ast_grep_sha}  ${ast_grep_zip}" | sha256sum -c -
+  sudo unzip -o -j "$ast_grep_zip" ast-grep -d /usr/local/bin
+  sudo chmod 0755 /usr/local/bin/ast-grep
 fi
 
 # The hosted runner kernel lacks sch_netem and sch_tbf. Boot the distro kernel under KVM for
